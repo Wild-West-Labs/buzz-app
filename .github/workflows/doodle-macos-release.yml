@@ -1,0 +1,166 @@
+name: Doodle macOS release
+
+# Builds an Apple Silicon Buzz Desktop DMG + Tauri updater bundle for the
+# Wild-West-Labs/buzz-app fork and updates the rolling `doodle-feed` manifest
+# so installed copies see Buzz's native in-app Update button automatically.
+on:
+  push:
+    branches: [doodle]
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/doodle-macos-release.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: doodle-macos-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build_and_publish:
+    if: github.repository == 'Wild-West-Labs/buzz-app'
+    name: Build macOS (aarch64) & update doodle-feed
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      CI: "true"
+      CARGO_TERM_COLOR: always
+      TARGET: aarch64-apple-darwin
+      BUZZ_UPDATER_PUBLIC_KEY: ${{ vars.BUZZ_UPDATER_PUBLIC_KEY }}
+      BUZZ_UPDATER_ENDPOINT: https://github.com/Wild-West-Labs/buzz-app/releases/download/doodle-feed/latest.json
+    steps:
+      - name: Require updater signing configuration
+        env:
+          UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          UPDATER_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$BUZZ_UPDATER_PUBLIC_KEY" || { echo "::error::Set repository variable BUZZ_UPDATER_PUBLIC_KEY"; exit 1; }
+          test -n "$UPDATER_KEY" || { echo "::error::Set repository secret TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
+          test -n "$UPDATER_PASSWORD" || { echo "::error::Set repository secret TAURI_SIGNING_PRIVATE_KEY_PASSWORD"; exit 1; }
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: doodle-macos-aarch64
+          cache-all-crates: true
+
+      - name: Compute monotonic fork version and updater config
+        id: version
+        run: |
+          node --input-type=module - <<'NODE'
+          import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
+          const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(conf.version);
+          if (!m) throw new Error(`Unexpected tauri.conf.json version: ${conf.version}`);
+          const base = `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
+          const version = `${base}-doodle.${process.env.GITHUB_RUN_NUMBER}`;
+
+          const config = {
+            version,
+            bundle: { createUpdaterArtifacts: false },
+            plugins: {
+              updater: {
+                pubkey: process.env.BUZZ_UPDATER_PUBLIC_KEY,
+                endpoints: [process.env.BUZZ_UPDATER_ENDPOINT],
+              },
+            },
+          };
+          writeFileSync(join(process.env.RUNNER_TEMP, "doodle-release.json"), JSON.stringify(config));
+          appendFileSync(process.env.GITHUB_ENV, `VERSION=${version}\n`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+          console.log(`Built version: ${version}`);
+          NODE
+
+      - name: Build macOS app bundle and DMG
+        env:
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+        run: |
+          rm -rf "target/$TARGET/release/bundle"
+          pnpm tauri build --ci --no-sign --bundles app,dmg --target "$TARGET" --config "$RUNNER_TEMP/doodle-release.json" -- --locked
+
+      - name: Sign app bundle, package updater archive, and sign updater payload
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          app="target/$TARGET/release/bundle/macos/Buzz.app"
+          test -d "$app" || { echo "::error::Missing $app"; exit 1; }
+
+          # Verify updater pubkey + endpoint are embedded in the binary.
+          for value in "$BUZZ_UPDATER_PUBLIC_KEY" "$BUZZ_UPDATER_ENDPOINT"; do
+            grep -aqF "$value" "$app/Contents/MacOS/Buzz" || { echo "::error::Buzz binary missing updater config"; exit 1; }
+          done
+
+          # Ad-hoc sign with entitlements so microphone & library-validation stay intact.
+          codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$app"
+          codesign --verify --deep --strict "$app"
+
+          mkdir -p release-assets
+          archive="$PWD/release-assets/Buzz_${VERSION}_aarch64.app.tar.gz"
+          staged=$(mktemp -d "$RUNNER_TEMP/updater-stage.XXXXXX")
+          ditto "$app" "$staged/Buzz.app"
+          (cd "$staged" && COPYFILE_DISABLE=1 tar -czf "$archive" 'Buzz.app')
+          pnpm tauri signer sign "$archive"
+          test -s "$archive" && test -s "$archive.sig" || { echo "::error::Updater signing failed"; exit 1; }
+
+          # Rebuild DMG from the ad-hoc signed app so first-time installs match the updater bundle.
+          dmg_stage=$(mktemp -d "$RUNNER_TEMP/dmg-stage.XXXXXX")
+          ditto "$staged/Buzz.app" "$dmg_stage/Buzz.app"
+          ln -s /Applications "$dmg_stage/Applications"
+          dmg="$PWD/release-assets/Buzz_${VERSION}_aarch64.dmg"
+          hdiutil create -volname "Buzz" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg" >/dev/null
+          (cd release-assets && shasum -a 256 ./*.dmg ./*.tar.gz > SHA256SUMS)
+
+      - name: Publish GitHub Release and update rolling doodle-feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          gh release create "$tag" release-assets/* \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "Buzz ${VERSION} (Wild-West-Labs)" \
+            --notes "macOS Apple Silicon build from Wild-West-Labs/buzz-app (\`${GITHUB_SHA::9}\`)."
+
+          sig=$(cat "release-assets/Buzz_${VERSION}_aarch64.app.tar.gz.sig")
+          url="https://github.com/Wild-West-Labs/buzz-app/releases/download/${tag}/Buzz_${VERSION}_aarch64.app.tar.gz"
+          pub_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          node --input-type=module - "$VERSION" "$pub_date" "$url" "$sig" "$RUNNER_TEMP/latest.json" <<'NODE'
+          import { writeFileSync } from "node:fs";
+          const [version, pub_date, url, signature, out] = process.argv.slice(2);
+          const manifest = {
+            version,
+            notes: `Wild-West-Labs Buzz Desktop ${version}`,
+            pub_date,
+            platforms: {
+              "darwin-aarch64": { signature: signature.trim(), url },
+            },
+          };
+          writeFileSync(out, JSON.stringify(manifest, null, 2) + "\n");
+          NODE
+
+          if gh release view doodle-feed >/dev/null 2>&1; then
+            gh release upload doodle-feed "$RUNNER_TEMP/latest.json" --clobber
+          else
+            gh release create doodle-feed "$RUNNER_TEMP/latest.json" \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "Buzz Wild-West-Labs updater feed" \
+              --notes "Rolling Tauri updater manifest for Wild-West-Labs/buzz-app."
+          fi

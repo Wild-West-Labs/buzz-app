@@ -1,0 +1,71 @@
+name: Sync upstream block/buzz-app
+
+# Keeps `main` mirroring block/buzz-app:main and rebases the thin `doodle`
+# patch stack cleanly on top. When new upstream commits land and tests pass,
+# pushes `doodle` and triggers a fresh macOS build + updater feed release.
+on:
+  schedule:
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: doodle-sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sync:
+    if: github.repository == 'Wild-West-Labs/buzz-app'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: doodle
+          fetch-depth: 0
+
+      - name: Fetch upstream and rebase doodle onto upstream/main
+        id: rebase
+        run: |
+          set -euo pipefail
+          git config user.name "doodle-agents"
+          git config user.email "355983462+doodle-agents@users.noreply.github.com"
+          git remote add upstream https://github.com/block/buzz-app.git
+          git fetch upstream main --tags
+          git fetch origin main
+
+          old_doodle=$(git rev-parse HEAD)
+          git checkout -B main upstream/main
+          git push origin main
+
+          git checkout doodle
+          git rebase main
+          new_doodle=$(git rev-parse HEAD)
+          if [[ "$old_doodle" == "$new_doodle" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream/main."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Rebased doodle: ${old_doodle:0:9} -> ${new_doodle:0:9}"
+          fi
+
+      - uses: ./.github/actions/setup
+        if: steps.rebase.outputs.changed == 'true'
+
+      - name: Verify focused patch tests and types
+        if: steps.rebase.outputs.changed == 'true'
+        run: |
+          ./bin/pnpm exec tsc --noEmit
+          ./bin/pnpm exec vitest run src/features/agents/service.test.ts -t "hosted type"
+          ./bin/pnpm exec vitest run src/features/agents/react.test.tsx
+
+      - name: Push rebased doodle branch and trigger macOS release
+        if: steps.rebase.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git push --force-with-lease origin doodle
+          gh workflow run doodle-macos-release.yml --ref doodle
