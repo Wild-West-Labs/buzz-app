@@ -16720,6 +16720,49 @@ it("refuses a hosted type that also runs here", async () => {
   expect(() => plugin.agents.register({ ...type, run: () => {} })).toThrow(
     /hosted agent type/,
   );
+  expect(() => plugin.agents.register({ ...type, timeoutMs: 1000 })).toThrow(
+    /hosted agent type/,
+  );
+});
+
+it("allows a hosted type to offer models for per-turn model and effort selection", async () => {
+  const { service, plugin } = await setup({
+    listed: [
+      record(sibling, {
+        content: JSON.stringify({ name: "Sky" }),
+        tags: [
+          ["d", sibling],
+          ["runtime", "example/cloud"],
+        ],
+      }),
+    ],
+  });
+  const catalog = {
+    current: "fast",
+    models: [
+      {
+        id: "fast",
+        label: "Fast",
+        effort: "medium",
+        efforts: [
+          { id: "low", label: "Low" },
+          { id: "medium", label: "Medium" },
+        ],
+      },
+      { id: "deep", label: "Deep", efforts: [] },
+    ],
+  };
+  const models = vi.fn(async () => catalog);
+  plugin.agents.register({ ...cloud().type, models });
+  await vi.waitFor(() => expect(service.find(sibling)?.place).toBe("hosted"));
+  const agent = service.find(sibling);
+  if (!agent) throw new Error("expected hosted agent");
+  const registered = service
+    .types()
+    .find((entry) => entry.key === "example/cloud");
+  expect(registered?.models).toBeTypeOf("function");
+  await expect(registered?.models?.(agent)).resolves.toEqual(catalog);
+  expect(models).toHaveBeenCalledWith(agent);
 });
 
 it("brings over no identity as a hosted type, whose key stays with its provider", async () => {
