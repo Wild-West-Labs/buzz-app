@@ -1424,8 +1424,9 @@ export type AgentType<Config = unknown> = {
     harness: string;
     mode?: "forwarding" | "attribution";
   }>;
-  /** Makes the type hosted: its provider runs each agent, so it has no `run`,
-   * `models` or `timeoutMs`, and its agents have no attention. */
+  /** Makes the type hosted: its provider runs each agent, so it has no `run`
+   * or `timeoutMs`, and its agents have no attention. It may still provide
+   * `models` so clients can offer per-turn model and effort choices. */
   remote?: RemoteAgentType;
 };
 /** A hosted type's provider: it holds each agent's key and runs it. The app
@@ -3986,14 +3987,13 @@ export class AgentsService extends Service implements Agents {
     if (
       remote &&
       (type.run ||
-        type.models ||
         type.timeoutMs !== undefined ||
         (["provision", "activate", "profile", "remove"] as const).some(
           (step) => typeof remote[step] !== "function",
         ))
     )
       throw new Error(
-        "A hosted agent type has provision, activate, profile and remove, and no run, models or timeoutMs",
+        "A hosted agent type has provision, activate, profile and remove, and no run or timeoutMs",
       );
     const voice = (type as unknown as AgentType).voice;
     const models = type.models;
