@@ -1,8 +1,8 @@
-name: Sync upstream block/buzz-app
+name: Sync upstream block/buzz-app (stable)
 
-# Keeps `main` mirroring block/buzz-app:main and rebases the thin `doodle`
-# patch stack cleanly on top. When new upstream commits land and tests pass,
-# pushes `doodle` and triggers a fresh macOS build + updater feed release.
+# Tracks block/buzz-app's latest stable `desktop-vX.Y.Z` release tag (skipping
+# `-beta.*` and `-preview.*`), rebases the thin `doodle` patch stack cleanly on
+# top, verifies focused tests, and triggers a fresh signed macOS release.
 on:
   schedule:
     - cron: "0 12 * * *"
@@ -27,7 +27,7 @@ jobs:
           ref: doodle
           fetch-depth: 0
 
-      - name: Fetch upstream and rebase doodle onto upstream/main
+      - name: Fetch upstream stable tags and rebase doodle onto latest desktop-vX.Y.Z
         id: rebase
         run: |
           set -euo pipefail
@@ -35,22 +35,41 @@ jobs:
           git config user.email "355983462+doodle-agents@users.noreply.github.com"
           git remote add upstream https://github.com/block/buzz-app.git
           git fetch upstream main --tags
-          git fetch origin main
+          git fetch origin --tags
 
-          old_doodle=$(git rev-parse HEAD)
+          latest_tag=$(git tag -l 'desktop-v*' | grep -E '^desktop-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          test -n "$latest_tag" || { echo "::error::No stable desktop-vX.Y.Z tag found"; exit 1; }
+          target_sha=$(git rev-list -n 1 "$latest_tag")
+
+          # Mirror upstream/main on fork main and push the latest stable tag to origin.
           git checkout -B main upstream/main
           git push origin main
+          git push origin "refs/tags/$latest_tag:refs/tags/$latest_tag"
 
           git checkout doodle
-          git rebase main
-          new_doodle=$(git rev-parse HEAD)
-          if [[ "$old_doodle" == "$new_doodle" ]]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Already up to date with upstream/main."
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Rebased doodle: ${old_doodle:0:9} -> ${new_doodle:0:9}"
+          old_doodle=$(git rev-parse HEAD)
+          current_base=$(git tag --merged HEAD -l 'desktop-v*' | grep -E '^desktop-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
+          current_base_sha=""
+          if [[ -n "$current_base" ]]; then
+            current_base_sha=$(git rev-list -n 1 "$current_base")
           fi
+
+          if [[ "$current_base_sha" == "$target_sha" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already based on latest stable tag $latest_tag ($target_sha)."
+            exit 0
+          fi
+
+          if [[ -n "$current_base_sha" ]]; then
+            git rebase --onto "$target_sha" "$current_base_sha" doodle
+          else
+            git rebase "$target_sha" doodle
+          fi
+
+          new_doodle=$(git rev-parse HEAD)
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
+          echo "Rebased doodle onto $latest_tag: ${old_doodle:0:9} -> ${new_doodle:0:9}"
 
       - uses: ./.github/actions/setup
         if: steps.rebase.outputs.changed == 'true'

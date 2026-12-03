@@ -64,13 +64,30 @@ jobs:
         id: version
         run: |
           node --input-type=module - <<'NODE'
+          import { execFileSync } from "node:child_process";
           import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
           import { join } from "node:path";
 
-          const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
-          const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(conf.version);
-          if (!m) throw new Error(`Unexpected tauri.conf.json version: ${conf.version}`);
-          const base = `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
+          const tags = execFileSync("git", ["tag", "--merged", "HEAD", "-l", "desktop-v*"], { encoding: "utf8" })
+            .split(/\r?\n/)
+            .map((t) => t.trim())
+            .filter((t) => /^desktop-v\d+\.\d+\.\d+$/.test(t))
+            .sort((a, b) => {
+              const pa = a.slice("desktop-v".length).split(".").map(Number);
+              const pb = b.slice("desktop-v".length).split(".").map(Number);
+              for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+              return 0;
+            });
+
+          let base;
+          if (tags.length > 0) {
+            base = tags[tags.length - 1].slice("desktop-v".length);
+          } else {
+            const conf = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(conf.version);
+            if (!m) throw new Error(`Unexpected tauri.conf.json version: ${conf.version}`);
+            base = `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
+          }
           const version = `${base}-doodle.${process.env.GITHUB_RUN_NUMBER}`;
 
           const config = {
@@ -86,15 +103,15 @@ jobs:
           writeFileSync(join(process.env.RUNNER_TEMP, "doodle-release.json"), JSON.stringify(config));
           appendFileSync(process.env.GITHUB_ENV, `VERSION=${version}\n`);
           appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
-          console.log(`Built version: ${version}`);
+          console.log(`Built version: ${version} (upstream base: ${tags[tags.length - 1] || "tauri.conf.json"})`);
           NODE
 
-      - name: Build macOS app bundle and DMG
+      - name: Build macOS app bundle
         env:
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
         run: |
           rm -rf "target/$TARGET/release/bundle"
-          pnpm tauri build --ci --no-sign --bundles app,dmg --target "$TARGET" --config "$RUNNER_TEMP/doodle-release.json" -- --locked
+          pnpm tauri build --ci --no-sign --bundles app --target "$TARGET" --config "$RUNNER_TEMP/doodle-release.json" -- --locked
 
       - name: Sign, notarize, staple, and package release assets
         env:
