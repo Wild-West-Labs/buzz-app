@@ -33,8 +33,10 @@ jobs:
       TARGET: aarch64-apple-darwin
       BUZZ_UPDATER_PUBLIC_KEY: ${{ vars.BUZZ_UPDATER_PUBLIC_KEY }}
       BUZZ_UPDATER_ENDPOINT: https://github.com/Wild-West-Labs/buzz-app/releases/download/doodle-feed/latest.json
+      BUZZ_BUILD_MANAGED_PLUGINS_URL: ${{ vars.BUZZ_BUILD_MANAGED_PLUGINS_URL }}
+      BUZZ_BUILD_MANAGED_PLUGINS_SIGNER: ${{ vars.BUZZ_BUILD_MANAGED_PLUGINS_SIGNER }}
     steps:
-      - name: Require updater signing configuration
+      - name: Require updater and managed-plugins signing configuration
         env:
           UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATER_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -42,6 +44,8 @@ jobs:
           test -n "$BUZZ_UPDATER_PUBLIC_KEY" || { echo "::error::Set repository variable BUZZ_UPDATER_PUBLIC_KEY"; exit 1; }
           test -n "$UPDATER_KEY" || { echo "::error::Set repository secret TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
           test -n "$UPDATER_PASSWORD" || { echo "::error::Set repository secret TAURI_SIGNING_PRIVATE_KEY_PASSWORD"; exit 1; }
+          test -n "$BUZZ_BUILD_MANAGED_PLUGINS_URL" || { echo "::error::Set repository variable BUZZ_BUILD_MANAGED_PLUGINS_URL"; exit 1; }
+          test -n "$BUZZ_BUILD_MANAGED_PLUGINS_SIGNER" || { echo "::error::Set repository variable BUZZ_BUILD_MANAGED_PLUGINS_SIGNER"; exit 1; }
 
       - uses: actions/checkout@v4
         with:
@@ -100,9 +104,9 @@ jobs:
           app="target/$TARGET/release/bundle/macos/Buzz.app"
           test -d "$app" || { echo "::error::Missing $app"; exit 1; }
 
-          # Verify updater pubkey + endpoint are embedded in the binary.
-          for value in "$BUZZ_UPDATER_PUBLIC_KEY" "$BUZZ_UPDATER_ENDPOINT"; do
-            grep -aqF "$value" "$app/Contents/MacOS/Buzz" || { echo "::error::Buzz binary missing updater config"; exit 1; }
+          # Verify updater and managed-plugins policy config are embedded in the binary.
+          for value in "$BUZZ_UPDATER_PUBLIC_KEY" "$BUZZ_UPDATER_ENDPOINT" "$BUZZ_BUILD_MANAGED_PLUGINS_URL" "$BUZZ_BUILD_MANAGED_PLUGINS_SIGNER"; do
+            grep -aqF "$value" "$app/Contents/MacOS/Buzz" || { echo "::error::Buzz binary missing expected build config: $value"; exit 1; }
           done
 
           # Ad-hoc sign with entitlements so microphone & library-validation stay intact.
