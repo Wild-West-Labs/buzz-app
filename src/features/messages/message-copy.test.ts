@@ -94,3 +94,30 @@ it("does not create links for pending, failed, unavailable or malformed targets"
   expect(messageCopyLink(row, undefined)).toBeUndefined();
   expect(messageCopyLink(row, "invalid")).toBeUndefined();
 });
+
+it("copies action statuses as readable named plain text without You or mention links", () => {
+  const assignee = "c".repeat(64);
+  expect(
+    messageCopyText(
+      {
+        ...row,
+        content: "Plan update",
+        mentions: [],
+        actionStatuses: [
+          { ownerPubkey: person, ownerName: "Morgan", color: "green" },
+          {
+            ownerPubkey: assignee,
+            ownerName: "Sora",
+            color: "red",
+            actionId: "e70cae86-0ec5-40c1-a078-cc4da5126931",
+            revision: 1,
+            operation: "assign",
+            requestedAction: "Review with @Morgan.",
+          },
+        ],
+      },
+      profiles,
+      [],
+    ),
+  ).toBe("Plan update\n\n- 🟢 Morgan\n- 🔴 Sora — Review with @Morgan.");
+});

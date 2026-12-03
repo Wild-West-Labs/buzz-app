@@ -132,6 +132,7 @@ export const test = base.extend({
   historyRowsPerSecond: [1, { option: true }],
   // Fixed signing keys repeat event IDs, and so where pages split a second.
   fixedKeys: [false, { option: true }],
+  viewerSeed: [4, { option: true }],
   channelIds: [channels, { option: true }],
   developmentReact: [false, { option: true, scope: "worker" }],
   builderlabLogin: [false, { option: true, scope: "worker" }],
@@ -223,6 +224,7 @@ export const test = base.extend({
       historyCounts,
       historyRowsPerSecond,
       fixedKeys,
+      viewerSeed,
       channelIds,
       pluginFixtures,
       developmentReact,
@@ -238,7 +240,7 @@ export const test = base.extend({
         : generateSecretKey();
     const relayKey = key(1);
     const typingKeys = [key(2), key(3)];
-    const userKey = key(4);
+    const userKey = key(viewerSeed);
     const viewer = getPublicKey(userKey);
     const membershipKeys = membershipActivity
       ? [generateSecretKey(), generateSecretKey()]

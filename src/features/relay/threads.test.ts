@@ -80,6 +80,17 @@ const rowValue = (): ChannelMessage => ({
   authorId: alice.pubkey,
   createdAt: 1,
   content: "Root",
+  actionStatuses: [
+    {
+      ownerPubkey: viewer.pubkey,
+      ownerName: "Viewer",
+      color: "red",
+      actionId: "e70cae86-0ec5-40c1-a078-cc4da5126931",
+      revision: 1,
+      operation: "assign",
+      requestedAction: "Check the plan.",
+    },
+  ],
   agentEnvelope: true,
   membership,
   edited: true,
@@ -115,6 +126,30 @@ it("drops shared row identity when any compared field changes", () => {
     ["authorId", (row) => ({ ...row, authorId: replacementId })],
     ["createdAt", (row) => ({ ...row, createdAt: 2 })],
     ["content", (row) => ({ ...row, content: "Edited" })],
+    [
+      "actionStatuses",
+      (row) => {
+        const { actionStatuses: _actionStatuses, ...changed } = row;
+        return changed;
+      },
+    ],
+    [
+      "actionStatuses.revision",
+      (row) => ({
+        ...row,
+        actionStatuses: [
+          {
+            ownerPubkey: viewer.pubkey,
+            ownerName: "Viewer",
+            color: "red",
+            actionId: "e70cae86-0ec5-40c1-a078-cc4da5126931",
+            revision: 2,
+            operation: "update",
+            requestedAction: "Check the plan.",
+          },
+        ],
+      }),
+    ],
     [
       "agentEnvelope",
       (row) => {

@@ -1,3 +1,5 @@
+import { extractActionStatus } from "../relay/action-status";
+import { ActionStatusList } from "./ActionStatusList";
 import { ForwardedMessage } from "./ForwardedMessage";
 import { requestWork, isSettledWork } from "../agents/request-work";
 import {
@@ -609,6 +611,7 @@ function MessageRowContent({
       : shown;
   const attachmentOnly =
     !row.content.trim() &&
+    !row.actionStatuses?.length &&
     !row.diff &&
     !row.agentEnvelope &&
     row.attachments.length > 0 &&
@@ -620,7 +623,9 @@ function MessageRowContent({
     !row.workflowOwnerId &&
     !!viewer &&
     row.authorId === viewer;
-  const emojiOnly = usesLargeEmojiPresentation(displayRow.content, row.emoji);
+  const emojiOnly =
+    !displayRow.actionStatuses?.length &&
+    usesLargeEmojiPresentation(displayRow.content, row.emoji);
   const canReact = !!(
     extensions &&
     session &&
@@ -807,12 +812,14 @@ function MessageRowContent({
   // The host's Markdown marks an edit after the caption's last line. Plugin
   // cards are marked inside their bubble; diffs and captionless rows after the
   // payload.
+  const hasBodyText = !!displayRow.content.trim();
+  const hasActionStatuses = !!displayRow.actionStatuses?.length;
   const markdownBody =
     bodyShown &&
     !row.diff &&
-    !!displayRow.content.trim() &&
+    hasBodyText &&
     (!messageRenderer || messageRenderer === failedRenderer);
-  const editedInBody = markdownBody && !row.forward;
+  const editedInBody = markdownBody && !row.forward && !hasActionStatuses;
   const linkPreviewRegistry = extensions?.linkPreviews;
   const previewUrls = useMemo(
     () =>
@@ -877,18 +884,23 @@ function MessageRowContent({
         onMedia={trackMedia}
       />
     );
-  const forwardProjection = useMemo(
-    () =>
-      row.forward
-        ? projectMarkdownAttachments(
-            row.forward.snapshot.content,
-            new Set(row.attachments.map((attachment) => attachment.url)),
-          )
-        : undefined,
-    [row.forward, row.attachments],
-  );
+  const forwardContent = useMemo(() => {
+    if (!row.forward) return undefined;
+    const status = extractActionStatus(row.forward.snapshot.content);
+    const bodySource = status ? status.content : row.forward.snapshot.content;
+    return {
+      projection: projectMarkdownAttachments(
+        bodySource,
+        new Set(row.attachments.map((attachment) => attachment.url)),
+      ),
+      actionStatuses: status?.rows,
+    };
+  }, [row.forward, row.attachments]);
   const { edited: _forwardEdited, ...forwardDisplayRow } = displayRow;
   const forwardNote = timeReply?.content ?? row.forward?.note;
+  const forwardBodyText =
+    forwardContent?.projection.content ?? row.forward?.snapshot.content ?? "";
+  const hasForwardBodyText = !!forwardBodyText.trim();
   const body =
     bodyContent ??
     (row.forward ? (
@@ -916,25 +928,33 @@ function MessageRowContent({
           onOpenLink={openLink}
           attachments={attachmentContent(true)}
         >
-          <MessageMarkdown
-            directory={directory}
-            session={references}
-            scope={scope}
-            row={{
-              ...forwardDisplayRow,
-              content:
-                forwardProjection?.content ?? row.forward.snapshot.content,
-              mentions: [],
-              mentionReferences:
-                row.forward.snapshot.mentionLabels?.map(({ id }) => id) ?? [],
-              mentionLabels: row.forward.snapshot.mentionLabels ?? [],
-              emoji: row.forward.snapshot.emoji ?? [],
-              attachmentSeams: forwardProjection?.seams ?? [],
-            }}
-            media={media}
-            onOpenLink={openLink}
-            canOpenLink={canOpenLink}
-          />
+          {(hasForwardBodyText || !forwardContent?.actionStatuses?.length) && (
+            <MessageMarkdown
+              directory={directory}
+              session={references}
+              scope={scope}
+              row={{
+                ...forwardDisplayRow,
+                content: forwardBodyText,
+                mentions: [],
+                mentionReferences:
+                  row.forward.snapshot.mentionLabels?.map(({ id }) => id) ?? [],
+                mentionLabels: row.forward.snapshot.mentionLabels ?? [],
+                emoji: row.forward.snapshot.emoji ?? [],
+                attachmentSeams: forwardContent?.projection.seams ?? [],
+              }}
+              media={media}
+              onOpenLink={openLink}
+              canOpenLink={canOpenLink}
+            />
+          )}
+          {forwardContent?.actionStatuses && (
+            <ActionStatusList
+              rows={forwardContent.actionStatuses}
+              viewer={viewer}
+              withDivider={hasForwardBodyText}
+            />
+          )}
         </ForwardedMessage>
       </>
     ) : row.diff ? (
@@ -968,6 +988,34 @@ function MessageRowContent({
         kept={detailsState}
         latestOwn={latestDetails && !!viewer && owner?.id === viewer}
         preview={
+          <>
+            {(hasBodyText || !hasActionStatuses) && (
+              <MessageMarkdown
+                directory={directory}
+                session={references}
+                scope={scope}
+                row={displayRow}
+                extensions={extensions}
+                media={media}
+                onOpenLink={openLink}
+                canOpenLink={canOpenLink}
+                participantProfiles={participantProfiles}
+                edited={editedInBody && displayRow.edited}
+              />
+            )}
+            {displayRow.actionStatuses && (
+              <ActionStatusList
+                rows={displayRow.actionStatuses}
+                viewer={viewer}
+                withDivider={hasBodyText}
+              />
+            )}
+          </>
+        }
+      />
+    ) : (
+      <>
+        {(hasBodyText || !hasActionStatuses) && (
           <MessageMarkdown
             directory={directory}
             session={references}
@@ -978,24 +1026,18 @@ function MessageRowContent({
             onOpenLink={openLink}
             canOpenLink={canOpenLink}
             participantProfiles={participantProfiles}
+            largeEmoji={emojiOnly}
             edited={editedInBody && displayRow.edited}
           />
-        }
-      />
-    ) : (
-      <MessageMarkdown
-        directory={directory}
-        session={references}
-        scope={scope}
-        row={displayRow}
-        extensions={extensions}
-        media={media}
-        onOpenLink={openLink}
-        canOpenLink={canOpenLink}
-        participantProfiles={participantProfiles}
-        largeEmoji={emojiOnly}
-        edited={editedInBody && displayRow.edited}
-      />
+        )}
+        {displayRow.actionStatuses && (
+          <ActionStatusList
+            rows={displayRow.actionStatuses}
+            viewer={viewer}
+            withDivider={hasBodyText}
+          />
+        )}
+      </>
     ));
   const avatarSize = compactAvatar && !flat ? "small" : "default";
   const authorName = (
