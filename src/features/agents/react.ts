@@ -170,9 +170,11 @@ export function useMentionModels(
             key
               .split(":")
               .map(async (pubkey): Promise<MentionModelChoice[]> => {
-                const agent = snapshot?.agents.find(
-                  (item) => item.pubkey === pubkey,
-                );
+                const agent =
+                  snapshot?.agents.find((item) => item.pubkey === pubkey) ??
+                  snapshot?.communityAgents?.find(
+                    (item) => item.pubkey === pubkey,
+                  );
                 const type =
                   agent && types?.find((item) => item.key === agent.type);
                 if (!agent || !type) return [];
@@ -232,7 +234,9 @@ export function useMentionModels(
     resolved?.retry === retry
     ? resolved.choices
     : key.split(":").flatMap((pubkey) => {
-        const agent = snapshot?.agents.find((item) => item.pubkey === pubkey);
+        const agent =
+          snapshot?.agents.find((item) => item.pubkey === pubkey) ??
+          snapshot?.communityAgents?.find((item) => item.pubkey === pubkey);
         const type = agent && types?.find((item) => item.key === agent.type);
         const session = agent && type?.sessionControls?.scope(agent);
         return agent && (type?.models || session)

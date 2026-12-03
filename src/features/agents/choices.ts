@@ -29,6 +29,21 @@ export function sameCommunityAgents(
   });
 }
 
+function sameCommunityHostedAgents(
+  agents: readonly LocalAgent[],
+  scope: string,
+) {
+  const viewer = scope.slice(-64);
+  if (!/^[0-9a-f]{64}$/.test(viewer)) return [];
+  return agents.filter((agent) => {
+    try {
+      return relayPartition(relayOrigin(agent.relayUrl), viewer) === scope;
+    } catch {
+      return false;
+    }
+  });
+}
+
 type Choice = AgentLibrarySnapshot["identities"][number] & {
   managed: boolean;
   /** Known from this community's local/hosted source, never presence. */
@@ -196,6 +211,22 @@ export function createAgentChoices({
           managedName: row.name,
           execution: row.execution ?? "local",
           ...(row.type ? { type: row.type } : {}),
+        });
+      }
+    if (local?.status === "ready")
+      for (const row of sameCommunityHostedAgents(
+        local.communityHosted ?? [],
+        scope,
+      )) {
+        if (choices.has(row.pubkey)) continue;
+        choices.set(row.pubkey, {
+          pubkey: row.pubkey,
+          name: row.name,
+          ...(row.picture ? { avatar: row.picture } : {}),
+          managed: false,
+          messageable: true,
+          execution: "remote",
+          ...(row.runtime ? { runtime: row.runtime } : {}),
         });
       }
     // After every source, so none of them offers one whose Delete started.

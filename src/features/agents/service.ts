@@ -1649,6 +1649,8 @@ export type AgentsSnapshot = Readonly<{
   classifier: ClassifierAvailability;
   /** The selected community's agents, while it is connected. */
   agents: readonly Agent[];
+  /** Read-only hosted agents listed in the selected community by other members. */
+  communityAgents?: readonly Agent[];
   /** Every agent kept running here, whichever community is selected: the
    * viewer's agents in each joined community not disconnected, but none
    * whose Delete or Remove there is unfinished. */
@@ -2617,6 +2619,46 @@ function listingsOf(events: readonly EventData[], viewer: string) {
   }
   return Object.freeze(listings);
 }
+type CommunityListing = Listing & Readonly<{ owner: string }>;
+/** The newest community kind 30177 record per agent published by other members. */
+function communityListingsOf(events: readonly EventData[], viewer: string) {
+  const heads = new Map<string, EventData>();
+  for (const event of events) {
+    const d = event.tags.find((tag) => tag[0] === "d")?.[1] ?? "";
+    if (
+      event.kind === 30177 &&
+      event.pubkey !== viewer &&
+      /^[0-9a-f]{64}$/.test(d)
+    )
+      heads.set(d, newer(heads.get(d), event));
+  }
+  const listings: CommunityListing[] = [];
+  for (const [pubkey, event] of heads) {
+    const runtime = event.tags.find((tag) => tag[0] === "runtime")?.[1] ?? "";
+    if (!RUNTIME.test(runtime)) continue;
+    let body: unknown = null;
+    try {
+      body = JSON.parse(event.content);
+    } catch {}
+    const content =
+      body && typeof body === "object" && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : {};
+    const name = typeof content.name === "string" ? content.name.trim() : "";
+    if (!name) continue;
+    const picture = recordPicture(content.picture);
+    listings.push(
+      Object.freeze({
+        pubkey,
+        name,
+        owner: event.pubkey,
+        runtime,
+        ...(picture ? { picture } : {}),
+      }),
+    );
+  }
+  return Object.freeze(listings);
+}
 /** A picture as a record carries it: an HTTPS image URL, never inline data. */
 const recordPicture = (value: unknown) => {
   const source = avatarSource(value);
@@ -2860,6 +2902,8 @@ export class AgentsService extends Service implements Agents {
   /** The viewer's agent records in each community, by origin, as last read
    * from its live session and written since. */
   private listings = new Map<string, readonly Listing[]>();
+  /** Other members' hosted agent records in each community, read-only. */
+  private communityListings = new Map<string, readonly CommunityListing[]>();
   /** Memberships whose record is being written, so a sync writes each once. */
   private listing = new Set<AgentKey>();
   /** By origin until its records are first read: the listings written or
@@ -5543,6 +5587,7 @@ export class AgentsService extends Service implements Agents {
         bindings: number;
         remote: ReadonlySet<AgentKey>;
         hosted: readonly Agent[];
+        communityHosted: readonly Agent[];
         value: LocalAgentsSnapshot;
       }
     | undefined;
@@ -5563,11 +5608,16 @@ export class AgentsService extends Service implements Agents {
         ),
       };
     const { hosted } = this.hostedCache;
+    const communityHosted = state.communityAgents ?? [];
     const cached = this.localCache;
     const unchanged =
       cached?.identities === identities &&
       cached.hosted.length === hosted.length &&
       hosted.every((agent, index) => agent === cached.hosted[index]) &&
+      cached.communityHosted.length === communityHosted.length &&
+      communityHosted.every(
+        (agent, index) => agent === cached.communityHosted[index],
+      ) &&
       cached.state.status === state.status &&
       cached.state.error === state.error;
     // Reread each agent's binding only after one may have changed.
@@ -5622,9 +5672,34 @@ export class AgentsService extends Service implements Agents {
             ),
           }
         : {}),
+      ...(communityHosted.length
+        ? {
+            communityHosted: Object.freeze(
+              communityHosted.map(
+                ({ pubkey, name, relay, owner, picture, type }) =>
+                  Object.freeze({
+                    pubkey,
+                    name,
+                    relayUrl: relay,
+                    owner,
+                    runtime: type,
+                    ...(picture ? { picture } : {}),
+                  }),
+              ),
+            ),
+          }
+        : {}),
       ...(state.error ? { error: state.error } : {}),
     });
-    this.localCache = { identities, state, bindings, remote, hosted, value };
+    this.localCache = {
+      identities,
+      state,
+      bindings,
+      remote,
+      hosted,
+      communityHosted,
+      value,
+    };
     return value;
   };
 
@@ -8665,7 +8740,10 @@ export class AgentsService extends Service implements Agents {
     const { session, viewer, controller } = binding;
     try {
       const events = await session.read(
-        [{ kinds: [30177], authors: [viewer], limit: 500 }],
+        [
+          { kinds: [30177], authors: [viewer], limit: 500 },
+          { kinds: [30177], limit: 500 },
+        ],
         { signal: controller.signal, priority: "foreground", fresh: true },
       );
       if (this.bound.get(origin)?.binding !== binding) return;
@@ -8675,6 +8753,7 @@ export class AgentsService extends Service implements Agents {
       );
       const written = [...(edits?.values() ?? [])].filter((row) => !!row);
       this.listings.set(origin, Object.freeze([...read, ...written]));
+      this.communityListings.set(origin, communityListingsOf(events, viewer));
       this.edits.delete(origin);
       // Listings read, config up and reconnect each start a run; `moving`
       // makes their overlap safe, on purpose.
@@ -8833,6 +8912,39 @@ export class AgentsService extends Service implements Agents {
             unfinished: true,
           }),
         );
+    return shown;
+  }
+  private communityHostedAgents(
+    origin: string | undefined,
+    excluded: ReadonlySet<string>,
+  ) {
+    const binding = origin ? this.bound.get(origin)?.binding : undefined;
+    if (!origin || !binding) return [];
+    const listings = this.communityListings.get(origin) ?? [];
+    if (!listings.length) return [];
+    const types = new Map(this.types().map((type) => [type.key, type]));
+    const relay = wssOf(binding.origin);
+    const shown: Agent[] = [];
+    for (const row of listings) {
+      if (
+        !row.runtime ||
+        !row.name ||
+        excluded.has(row.pubkey) ||
+        !types.get(row.runtime)?.remote
+      )
+        continue;
+      shown.push(
+        this.show({
+          pubkey: row.pubkey,
+          name: row.name,
+          ...(row.picture ? { picture: row.picture } : {}),
+          type: row.runtime,
+          owner: row.owner,
+          relay,
+          place: "hosted",
+        }),
+      );
+    }
     return shown;
   }
   /** The agent as shown, the same object while nothing about it changed. */
@@ -9609,6 +9721,7 @@ export class AgentsService extends Service implements Agents {
     if (entry?.binding) this.stranded.delete(entry.binding.scope);
     this.bound.delete(origin);
     this.listings.delete(origin);
+    this.communityListings.delete(origin);
     this.edits.delete(origin);
     entry?.stop();
     entry?.binding?.stopLive();
@@ -9646,6 +9759,7 @@ export class AgentsService extends Service implements Agents {
       entry.binding?.attending?.stop();
       entry.binding?.controller.abort();
       this.listings.delete(origin);
+      this.communityListings.delete(origin);
       this.edits.delete(origin);
       this.communityConfigs.get(origin)?.dispose();
       this.communityConfigs.delete(origin);
@@ -9837,6 +9951,10 @@ export class AgentsService extends Service implements Agents {
       ),
       ...this.listedAgents(selected),
     ];
+    const communityAgents = this.communityHostedAgents(
+      selected,
+      new Set(agents.map((agent) => agent.pubkey)),
+    );
     this.runners.reconcile(
       identities
         .filter((identity) => !identity.deleting)
@@ -9862,13 +9980,18 @@ export class AgentsService extends Service implements Agents {
     const syncsTeams = !!selected && this.communityConfigs.has(selected);
     if (
       !same(agents, this.state.agents) ||
+      !same(communityAgents, this.state.communityAgents ?? []) ||
       !same(running, this.state.running) ||
       !same(interrupted, this.state.interrupted) ||
       syncsTeams !== !!this.state.syncsTeams
     ) {
+      const { communityAgents: _dropCommunity, ...restState } = this.state;
       this.state = Object.freeze({
-        ...this.state,
+        ...restState,
         agents: Object.freeze(agents),
+        ...(communityAgents.length
+          ? { communityAgents: Object.freeze(communityAgents) }
+          : {}),
         running: Object.freeze(running),
         interrupted: Object.freeze(interrupted),
         syncsTeams,

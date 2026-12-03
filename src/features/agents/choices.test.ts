@@ -618,3 +618,59 @@ it("leaves an agent whose Delete started out of template lineups and defaults", 
     agent.pubkey,
   ]);
 });
+
+it("offers same-community shared hosted agents for selection without treating them as managed or templates", () => {
+  const shared = {
+    pubkey: "bc".repeat(32),
+    name: "Shared Remote",
+    relayUrl: "wss://relay.example.test",
+    owner: "ee".repeat(32),
+    runtime: "example/cloud",
+  };
+  const elsewhere = {
+    pubkey: "de".repeat(32),
+    name: "Other Community",
+    relayUrl: "wss://other.example.test",
+    owner: "ee".repeat(32),
+    runtime: "example/cloud",
+  };
+  const source = localAgentsFixture();
+  source.set({
+    communityHosted: [shared, elsewhere],
+  });
+  const lifetime = new AbortController();
+  const library = createAgentLibrary(undefined);
+  const choices = createAgentChoices({
+    scope,
+    library: library.queries,
+    native: source,
+    archives: archiveFixture(),
+    signal: lifetime.signal,
+  });
+  expect(choices.snapshot().identities).toEqual([
+    {
+      pubkey: shared.pubkey,
+      name: shared.name,
+      managed: false,
+      messageable: true,
+      execution: "remote",
+      runtime: shared.runtime,
+    },
+  ]);
+  expect(choices.snapshot().selectable.filter(canMessageAgent)).toHaveLength(1);
+  expect(choices.snapshot().templates.identities).toEqual([]);
+  // Viewer-owned agents always take precedence over shared community listings.
+  source.set({
+    agents: [{ ...agent, pubkey: shared.pubkey, name: "Owned Copy" }],
+    communityHosted: [shared],
+  });
+  expect(choices.snapshot().identities).toEqual([
+    expect.objectContaining({
+      pubkey: shared.pubkey,
+      name: "Owned Copy",
+      managed: true,
+    }),
+  ]);
+  lifetime.abort();
+  library.dispose();
+});

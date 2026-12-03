@@ -195,3 +195,43 @@ it("lists a mentioned agent's models again when a plugin changes its routes", as
   await waitFor(() => expect(ids()).toEqual(["GPT test"]));
   expect(result.current[0]?.loading).toBeUndefined();
 });
+
+it("lists models for a mentioned community-hosted agent not owned by the viewer", async () => {
+  const shared = {
+    pubkey: "shared-agent",
+    type: "example/remote",
+    name: "Shared Remote",
+    place: "hosted",
+  } as Agent;
+  const snapshot = {
+    status: "ready",
+    agents: [],
+    communityAgents: [shared],
+  };
+  const types = [
+    {
+      key: "example/remote",
+      models: async () => models("Remote model"),
+    },
+  ];
+  const service = {
+    subscribe: () => () => {},
+    snapshot: () => snapshot,
+    types: () => types,
+  } as unknown as Agents;
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <AgentsContext.Provider value={service}>{children}</AgentsContext.Provider>
+  );
+  const { result } = renderHook(() => useMentionModels(["shared-agent"]), {
+    wrapper,
+  });
+  await waitFor(() =>
+    expect(result.current).toEqual([
+      expect.objectContaining({
+        pubkey: "shared-agent",
+        name: "Shared Remote",
+        current: "Remote model",
+      }),
+    ]),
+  );
+});

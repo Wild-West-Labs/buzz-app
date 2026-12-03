@@ -22,6 +22,8 @@ export type LocalAgentsSnapshot = Readonly<{
   agents: readonly LocalAgent[];
   /** Completed owned hosted agents shown in the selected community. No local custody. */
   hosted?: readonly LocalAgent[];
+  /** Read-only hosted agents listed in the selected community by other members. */
+  communityHosted?: readonly LocalAgent[];
   error?: string;
 }>;
 export type LocalAgents = {

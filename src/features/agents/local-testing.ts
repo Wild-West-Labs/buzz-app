@@ -34,6 +34,9 @@ export function localAgentsFixture(
         ...((next.hosted ?? state.hosted)
           ? { hosted: next.hosted ?? state.hosted }
           : {}),
+        ...((next.communityHosted ?? state.communityHosted)
+          ? { communityHosted: next.communityHosted ?? state.communityHosted }
+          : {}),
         ...(next.error ? { error: next.error } : {}),
       };
       for (const listener of [...listeners]) listener();

@@ -27403,3 +27403,54 @@ describe("reload in place", () => {
     await expect(call).rejects.toThrow("canceled");
   });
 });
+
+it("discovers other members' remote agents without adding them to the viewer's owned agents", async () => {
+  const { service, plugin, session, connect } = await setup();
+  const { type } = cloud();
+  plugin.agents.register(type);
+  const sharedRemote = record(hostedKey, {
+    pubkey: other,
+    content: JSON.stringify({
+      name: "Shared Sky",
+      picture: "https://example.test/sky.png",
+    }),
+    tags: [
+      ["d", hostedKey],
+      ["runtime", "example/cloud"],
+    ],
+  });
+  const sharedLocal = record("f".repeat(64), {
+    pubkey: other,
+    content: JSON.stringify({ name: "Other Local" }),
+    tags: [
+      ["d", "f".repeat(64)],
+      ["runtime", "example/echo"],
+    ],
+  });
+  vi.mocked(session.read).mockResolvedValueOnce([sharedRemote, sharedLocal]);
+  connect(false);
+  connect(true);
+  await vi.waitFor(() =>
+    expect(service.snapshot().communityAgents).toEqual([
+      expect.objectContaining({
+        pubkey: hostedKey,
+        name: "Shared Sky",
+        picture: "https://example.test/sky.png",
+        type: "example/cloud",
+        owner: other,
+        place: "hosted",
+      }),
+    ]),
+  );
+  // Owned agents list stays clean; non-remote runtimes are excluded.
+  expect(service.snapshot().agents).toEqual([]);
+  expect(service.local().communityHosted).toEqual([
+    expect.objectContaining({
+      pubkey: hostedKey,
+      name: "Shared Sky",
+      picture: "https://example.test/sky.png",
+      owner: other,
+      runtime: "example/cloud",
+    }),
+  ]);
+});
