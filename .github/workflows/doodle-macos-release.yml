@@ -95,10 +95,16 @@ jobs:
           rm -rf "target/$TARGET/release/bundle"
           pnpm tauri build --ci --no-sign --bundles app,dmg --target "$TARGET" --config "$RUNNER_TEMP/doodle-release.json" -- --locked
 
-      - name: Sign app bundle, package updater archive, and sign updater payload
+      - name: Sign, notarize, staple, and package release assets
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID || secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           set -euo pipefail
           app="target/$TARGET/release/bundle/macos/Buzz.app"
@@ -109,24 +115,117 @@ jobs:
             grep -aqF "$value" "$app/Contents/MacOS/Buzz" || { echo "::error::Buzz binary missing expected build config: $value"; exit 1; }
           done
 
-          # Ad-hoc sign with entitlements so microphone & library-validation stay intact.
-          codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$app"
-          codesign --verify --deep --strict "$app"
-
           mkdir -p release-assets
+          dmg="$PWD/release-assets/Buzz_${VERSION}_aarch64.dmg"
           archive="$PWD/release-assets/Buzz_${VERSION}_aarch64.app.tar.gz"
+
+          if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_SIGNING_IDENTITY" ]]; then
+            test -n "$APPLE_CERTIFICATE_PASSWORD" || { echo "::error::Missing APPLE_CERTIFICATE_PASSWORD"; exit 1; }
+            test -n "$APPLE_API_KEY_P8" || { echo "::error::Missing APPLE_API_KEY_P8"; exit 1; }
+            test -n "$APPLE_KEY_ID" || { echo "::error::Missing APPLE_KEY_ID"; exit 1; }
+            test -n "$APPLE_API_ISSUER" || { echo "::error::Missing APPLE_API_ISSUER"; exit 1; }
+
+            KEYCHAIN_PATH="$RUNNER_TEMP/apple-signing.keychain-db"
+            KEYCHAIN_PASS=$(openssl rand -hex 24)
+            CERT_PATH="$RUNNER_TEMP/apple-cert.p12"
+            NOTARY_KEY="$RUNNER_TEMP/apple-notary.p8"
+            trap 'security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true; rm -f "$CERT_PATH" "$NOTARY_KEY"' EXIT
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+            # Add temporary keychain to user search list without dropping system keychains.
+            existing_keychains=()
+            while IFS= read -r kc; do
+              kc="${kc#"${kc%%[![:space:]]*}"}"
+              kc="${kc%\"}"
+              kc="${kc#\"}"
+              [[ -n "$kc" ]] && existing_keychains+=("$kc")
+            done < <(security list-keychains -d user)
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
+
+            # Sign nested Mach-O binaries & libraries inside-out with hardened runtime + timestamp.
+            while IFS= read -r -d '' bin; do
+              if file -b "$bin" | grep -q "Mach-O"; then
+                codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+              fi
+            done < <(find "$app/Contents" -type f -not -path "$app/Contents/MacOS/Buzz" -print0)
+
+            while IFS= read -r -d '' bundle; do
+              codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$bundle"
+            done < <(find "$app/Contents" -depth \( -name "*.framework" -o -name "*.app" -o -name "*.xpc" \) -print0)
+
+            # Sign the main Buzz.app bundle with entitlements, hardened runtime, and secure timestamp.
+            codesign --force --options runtime --timestamp \
+              --entitlements src-tauri/entitlements.plist \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$APPLE_SIGNING_IDENTITY" "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+
+            # Verify hardened runtime on bundled buzz CLI if present.
+            if [[ -x "$app/Contents/Resources/bin/buzz" ]]; then
+              codesign --display --verbose=2 "$app/Contents/Resources/bin/buzz" 2>&1 | grep -q 'flags=.*runtime' \
+                || { echo "::error::Bundled buzz CLI lacks hardened runtime"; exit 1; }
+            fi
+
+            # Build and sign the DMG, then notarize it with Apple.
+            dmg_stage=$(mktemp -d "$RUNNER_TEMP/dmg-stage.XXXXXX")
+            ditto "$app" "$dmg_stage/Buzz.app"
+            ln -s /Applications "$dmg_stage/Applications"
+            hdiutil create -volname "Buzz" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg" >/dev/null
+            codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+
+            printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$NOTARY_KEY"
+            chmod 600 "$NOTARY_KEY"
+            notary_out="$RUNNER_TEMP/notary-result.json"
+            if ! xcrun notarytool submit "$dmg" \
+              --key "$NOTARY_KEY" \
+              --key-id "$APPLE_KEY_ID" \
+              --issuer "$APPLE_API_ISSUER" \
+              --wait \
+              --output-format json | tee "$notary_out"; then
+              sub_id=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).id||"")}catch{}' "$notary_out")
+              if [[ -n "$sub_id" ]]; then
+                xcrun notarytool log "$sub_id" --key "$NOTARY_KEY" --key-id "$APPLE_KEY_ID" --issuer "$APPLE_API_ISSUER" || true
+              fi
+              exit 1
+            fi
+            notary_status=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status||"")' "$notary_out")
+            if [[ "$notary_status" != "Accepted" ]]; then
+              sub_id=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).id||"")' "$notary_out")
+              if [[ -n "$sub_id" ]]; then
+                xcrun notarytool log "$sub_id" --key "$NOTARY_KEY" --key-id "$APPLE_KEY_ID" --issuer "$APPLE_API_ISSUER" || true
+              fi
+              echo "::error::Notarization did not succeed (status=$notary_status)"
+              exit 1
+            fi
+
+            # Staple notarization ticket to both DMG and Buzz.app, then verify Gatekeeper acceptance.
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+            xcrun stapler staple "$app"
+            xcrun stapler validate "$app"
+            spctl --assess --type execute --verbose=4 "$app"
+          else
+            # Fallback ad-hoc signing when Apple Developer ID secrets are not configured.
+            codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$app"
+            codesign --verify --deep --strict "$app"
+            dmg_stage=$(mktemp -d "$RUNNER_TEMP/dmg-stage.XXXXXX")
+            ditto "$app" "$dmg_stage/Buzz.app"
+            ln -s /Applications "$dmg_stage/Applications"
+            hdiutil create -volname "Buzz" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg" >/dev/null
+          fi
+
+          # Package the verified (and stapled) Buzz.app for Tauri's in-app auto-updater.
           staged=$(mktemp -d "$RUNNER_TEMP/updater-stage.XXXXXX")
           ditto "$app" "$staged/Buzz.app"
+          codesign --verify --deep --strict "$staged/Buzz.app"
           (cd "$staged" && COPYFILE_DISABLE=1 tar -czf "$archive" 'Buzz.app')
           pnpm tauri signer sign "$archive"
           test -s "$archive" && test -s "$archive.sig" || { echo "::error::Updater signing failed"; exit 1; }
-
-          # Rebuild DMG from the ad-hoc signed app so first-time installs match the updater bundle.
-          dmg_stage=$(mktemp -d "$RUNNER_TEMP/dmg-stage.XXXXXX")
-          ditto "$staged/Buzz.app" "$dmg_stage/Buzz.app"
-          ln -s /Applications "$dmg_stage/Applications"
-          dmg="$PWD/release-assets/Buzz_${VERSION}_aarch64.dmg"
-          hdiutil create -volname "Buzz" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg" >/dev/null
           (cd release-assets && shasum -a 256 ./*.dmg ./*.tar.gz > SHA256SUMS)
 
       - name: Publish GitHub Release and update rolling doodle-feed
