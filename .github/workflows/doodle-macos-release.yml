@@ -12,6 +12,7 @@ on:
       - "package.json"
       - "pnpm-lock.yaml"
       - ".github/workflows/doodle-macos-release.yml"
+      - ".github/doodle-dmg/**"
   workflow_dispatch:
 
 concurrency:
@@ -119,6 +120,26 @@ jobs:
           dmg="$PWD/release-assets/Buzz_${VERSION}_aarch64.dmg"
           archive="$PWD/release-assets/Buzz_${VERSION}_aarch64.app.tar.gz"
 
+          build_styled_dmg() {
+            local src_app="$1"
+            local out_dmg="$2"
+            local venv="$RUNNER_TEMP/dmg-venv"
+            local bg_tiff="$RUNNER_TEMP/dmg-background.tiff"
+            python3 -m venv "$venv"
+            "$venv/bin/pip" install --quiet dmgbuild
+            tiffutil -cathidpicheck \
+              .github/doodle-dmg/background.png \
+              .github/doodle-dmg/background@2x.png \
+              -out "$bg_tiff"
+            rm -f "$out_dmg"
+            "$venv/bin/dmgbuild" \
+              -s .github/doodle-dmg/settings.py \
+              -D "app=$src_app" \
+              -D "background=$bg_tiff" \
+              -D "icon=src-tauri/icons/icon.icns" \
+              "Buzz" "$out_dmg"
+          }
+
           if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_SIGNING_IDENTITY" ]]; then
             test -n "$APPLE_CERTIFICATE_PASSWORD" || { echo "::error::Missing APPLE_CERTIFICATE_PASSWORD"; exit 1; }
             test -n "$APPLE_API_KEY_P8" || { echo "::error::Missing APPLE_API_KEY_P8"; exit 1; }
@@ -171,11 +192,8 @@ jobs:
                 || { echo "::error::Bundled buzz CLI lacks hardened runtime"; exit 1; }
             fi
 
-            # Build and sign the DMG, then notarize it with Apple.
-            dmg_stage=$(mktemp -d "$RUNNER_TEMP/dmg-stage.XXXXXX")
-            ditto "$app" "$dmg_stage/Buzz.app"
-            ln -s /Applications "$dmg_stage/Applications"
-            hdiutil create -volname "Buzz" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg" >/dev/null
+            # Build and sign the styled drag-to-Applications DMG, then notarize it with Apple.
+            build_styled_dmg "$app" "$dmg"
             codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
 
             printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$NOTARY_KEY"
@@ -213,10 +231,7 @@ jobs:
             # Fallback ad-hoc signing when Apple Developer ID secrets are not configured.
             codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$app"
             codesign --verify --deep --strict "$app"
-            dmg_stage=$(mktemp -d "$RUNNER_TEMP/dmg-stage.XXXXXX")
-            ditto "$app" "$dmg_stage/Buzz.app"
-            ln -s /Applications "$dmg_stage/Applications"
-            hdiutil create -volname "Buzz" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg" >/dev/null
+            build_styled_dmg "$app" "$dmg"
           fi
 
           # Package the verified (and stapled) Buzz.app for Tauri's in-app auto-updater.
