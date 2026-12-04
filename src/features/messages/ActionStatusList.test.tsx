@@ -133,26 +133,29 @@ describe("MessageRow action status rendering", () => {
           />,
         );
         expect(view.getByText("The rollout plan is ready.")).toBeTruthy();
+        expect(view.getAllByRole("list")).toHaveLength(1);
         const list = view.getByRole("list", { name: "Action statuses" });
         const [firstItem, secondItem] = within(list).getAllByRole("listitem");
         const [firstOwner, secondOwner] = expectedOwners;
         if (!firstItem || !secondItem || !firstOwner || !secondOwner)
           throw new Error("Expected two action status items");
 
-        expect(within(firstItem).getByText("No action")).toBeTruthy();
-        expect(within(firstItem).getByText(firstOwner)).toBeTruthy();
-
-        expect(within(secondItem).getByText("Action needed")).toBeTruthy();
-        expect(within(secondItem).getByText(secondOwner)).toBeTruthy();
+        expect(firstItem.textContent).toBe(`${firstOwner}: 🟢`);
         expect(
-          within(secondItem).getByText(
-            "Verify the rollout plan before release.",
-          ),
+          within(firstItem).getByRole("img", { name: "No action" }),
         ).toBeTruthy();
+        expect(within(firstItem).queryByText("No action")).toBeNull();
+
+        expect(secondItem.textContent).toBe(
+          `${secondOwner}: 🔴 Verify the rollout plan before release.`,
+        );
+        expect(
+          within(secondItem).getByRole("img", { name: "Action needed" }),
+        ).toBeTruthy();
+        expect(within(secondItem).queryByText("Action needed")).toBeNull();
 
         // Fallback bullet list was stripped from the rendered body.
-        expect(view.queryByText(/🟢/)).toBeNull();
-        expect(view.queryByText(/🔴/)).toBeNull();
+        expect(view.queryByText(/—/)).toBeNull();
         view.unmount();
       }
     },
@@ -219,25 +222,37 @@ describe("MessageRow action status rendering", () => {
       throw new Error("Expected four action status items");
 
     // Action text renders as plain text: no anchor or script elements created.
-    expect(within(firstItem).getByText(literalAction)).toBeTruthy();
+    expect(firstItem.textContent).toBe(`Noah: 🔴 ${literalAction}`);
     expect(firstItem.querySelector("a")).toBeNull();
     expect(firstItem.querySelector("script")).toBeNull();
-    expect(within(firstItem).getByText("Action needed")).toBeTruthy();
+    expect(
+      within(firstItem).getByRole("img", { name: "Action needed" }),
+    ).toBeTruthy();
+    expect(within(firstItem).queryByText("Action needed")).toBeNull();
 
     // Missing profile still uses signed ownerName fallback.
-    expect(within(secondItem).getByText("Sora")).toBeTruthy();
-    expect(within(secondItem).getByText("Action needed")).toBeTruthy();
+    expect(secondItem.textContent).toBe(
+      "Sora: 🔴 Confirm database backup before cutover.",
+    );
+    expect(
+      within(secondItem).getByRole("img", { name: "Action needed" }),
+    ).toBeTruthy();
 
     // Yellow optional row matches signed-in viewer Riley -> You.
-    expect(within(thirdItem).getByText("Optional")).toBeTruthy();
-    expect(within(thirdItem).getByText("You")).toBeTruthy();
+    expect(thirdItem.textContent).toBe(
+      "You: 🟡 Share theme preference if any.",
+    );
+    expect(
+      within(thirdItem).getByRole("img", { name: "Optional" }),
+    ).toBeTruthy();
+    expect(within(thirdItem).queryByText("Optional")).toBeNull();
 
     // Completed green row exposes Completed status without relying on color alone.
-    expect(within(fourthItem).getByText("Completed")).toBeTruthy();
-    expect(within(fourthItem).getByText("Maya")).toBeTruthy();
+    expect(fourthItem.textContent).toBe("Maya: 🟢 Prepare release checklist.");
     expect(
-      within(fourthItem).getByText("Prepare release checklist."),
+      within(fourthItem).getByRole("img", { name: "Completed" }),
     ).toBeTruthy();
+    expect(within(fourthItem).queryByText("Completed")).toBeNull();
   });
 
   it("renders structured rows inside a forwarded message card and falls back on malformed footers", () => {
@@ -266,8 +281,10 @@ describe("MessageRow action status rendering", () => {
     const [firstItem, secondItem] = within(list).getAllByRole("listitem");
     if (!firstItem || !secondItem)
       throw new Error("Expected two forwarded status items");
-    expect(within(firstItem).getByText("Maya")).toBeTruthy();
-    expect(within(secondItem).getByText("You")).toBeTruthy();
+    expect(firstItem.textContent).toBe("Maya: 🟢");
+    expect(secondItem.textContent).toBe(
+      "You: 🔴 Verify the rollout plan before release.",
+    );
     view.unmount();
 
     // Unsupported version falls back to ordinary Markdown list.

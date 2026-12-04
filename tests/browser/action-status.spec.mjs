@@ -162,16 +162,21 @@ async function expectViewerMatrix(
   );
   const channelList = channelRow.getByRole("list", { name: "Action statuses" });
   const channelItems = channelList.getByRole("listitem");
+  await expect(channelRow.getByRole("list")).toHaveCount(1);
   await expect(channelItems).toHaveCount(2);
-  await expect(channelItems.nth(0)).toContainText("No action");
-  await expect(channelItems.nth(0)).toContainText(firstOwner);
-  await expect(channelItems.nth(1)).toContainText("Action needed");
-  await expect(channelItems.nth(1)).toContainText(secondOwner);
-  await expect(channelItems.nth(1)).toContainText(
-    "Verify the rollout plan before the release.",
+  await expect(channelItems.nth(0)).toHaveText(`${firstOwner}: 🟢`);
+  await expect(
+    channelItems.nth(0).getByRole("img", { name: "No action" }),
+  ).toBeVisible();
+  await expect(channelItems.nth(0)).not.toContainText("No action");
+  await expect(channelItems.nth(1)).toHaveText(
+    `${secondOwner}: 🔴 Verify the rollout plan before the release.`,
   );
-  await expect(channelRow).not.toContainText("🟢");
-  await expect(channelRow).not.toContainText("🔴");
+  await expect(
+    channelItems.nth(1).getByRole("img", { name: "Action needed" }),
+  ).toBeVisible();
+  await expect(channelItems.nth(1)).not.toContainText("Action needed");
+  await expect(channelRow).not.toContainText("—");
 
   // Open the thread and verify the exact same viewer semantics in thread replies.
   const threadRootRow = page.locator(
@@ -193,11 +198,19 @@ async function expectViewerMatrix(
   });
   const threadItems = threadList.getByRole("listitem");
   await expect(threadItems).toHaveCount(2);
-  await expect(threadItems.nth(0)).toContainText("No action");
-  await expect(threadItems.nth(0)).toContainText(firstOwner);
-  await expect(threadItems.nth(1)).toContainText("Action needed");
-  await expect(threadItems.nth(1)).toContainText(secondOwner);
+  await expect(threadItems.nth(0)).toHaveText(`${firstOwner}: 🟢`);
+  await expect(
+    threadItems.nth(0).getByRole("img", { name: "No action" }),
+  ).toBeVisible();
+  await expect(threadItems.nth(1)).toHaveText(
+    `${secondOwner}: 🔴 Verify the rollout plan before the release.`,
+  );
+  await expect(
+    threadItems.nth(1).getByRole("img", { name: "Action needed" }),
+  ).toBeVisible();
 
+  // Move pointer away from timeline rows so hover toolbars never obscure message text.
+  await page.mouse.move(10, 10);
   await page.screenshot({
     path: testInfo.outputPath(`viewer-${tag}-channel-and-thread.png`),
   });
@@ -300,14 +313,29 @@ test.describe("viewer 2 (red owner -> Maya / You + edge cases + live notificatio
       .getByRole("list", { name: "Action statuses" })
       .getByRole("listitem");
     await expect(multiItems).toHaveCount(3);
-    await expect(multiItems.nth(0)).toContainText("Action needed");
-    await expect(multiItems.nth(0)).toContainText("You");
-    await expect(multiItems.nth(0)).toContainText(literalAction);
+    await expect(multiItems.nth(0)).toHaveText(`You: 🔴 ${literalAction}`);
+    await expect(
+      multiItems.nth(0).getByRole("img", { name: "Action needed" }),
+    ).toBeVisible();
     await expect(multiItems.nth(0).locator("a")).toHaveCount(0);
-    await expect(multiItems.nth(1)).toContainText("Action needed");
-    await expect(multiItems.nth(1)).toContainText("Sora");
-    await expect(multiItems.nth(2)).toContainText("Optional");
-    await expect(multiItems.nth(2)).toContainText("Riley");
+    await expect(multiItems.nth(1)).toHaveText(
+      "Sora: 🔴 Verify staging metrics before cutover.",
+    );
+    await expect(
+      multiItems.nth(1).getByRole("img", { name: "Action needed" }),
+    ).toBeVisible();
+    await expect(multiItems.nth(2)).toHaveText(
+      "Riley: 🟡 Pick a release note headline if preferred.",
+    );
+    await expect(
+      multiItems.nth(2).getByRole("img", { name: "Optional" }),
+    ).toBeVisible();
+    await expect(multiItems.nth(2)).not.toContainText("Optional");
+
+    await page.mouse.move(10, 10);
+    await page.screenshot({
+      path: testInfo.outputPath("viewer-noah-multi-red-and-yellow.png"),
+    });
 
     // 2. Unsupported version and malformed payload fall back to ordinary Markdown.
     const unsupportedEvent = publishEvent(
@@ -388,8 +416,13 @@ test.describe("viewer 2 (red owner -> Maya / You + edge cases + live notificatio
     const editedItems = editedRow
       .getByRole("list", { name: "Action statuses" })
       .getByRole("listitem");
-    await expect(editedItems.nth(1)).toContainText("Completed");
-    await expect(editedItems.nth(1)).toContainText("You");
+    await expect(editedItems.nth(1)).toHaveText(
+      "You: 🟢 Verify the rollout plan before the release.",
+    );
+    await expect(
+      editedItems.nth(1).getByRole("img", { name: "Completed" }),
+    ).toBeVisible();
+    await expect(editedItems.nth(1)).not.toContainText("Completed");
 
     const plainEdit = finalizeEvent(
       {
@@ -453,14 +486,17 @@ test.describe("viewer 2 (red owner -> Maya / You + edge cases + live notificatio
       .getByRole("list", { name: "Action statuses" })
       .getByRole("listitem");
     await expect(forwardedItems).toHaveCount(2);
-    await expect(forwardedItems.nth(0)).toContainText("Maya");
-    await expect(forwardedItems.nth(1)).toContainText("You");
+    await expect(forwardedItems.nth(0)).toHaveText("Maya: 🟢");
+    await expect(forwardedItems.nth(1)).toHaveText(
+      "You: 🔴 Verify the rollout plan before the release.",
+    );
 
     // Verify dark theme presentation cleanly too.
     await page.evaluate(() => {
       document.documentElement.classList.add("dark");
       document.documentElement.dataset.colorMode = "dark";
     });
+    await page.mouse.move(10, 10);
     await page.screenshot({
       path: testInfo.outputPath("noah-dark-edge-cases.png"),
     });
