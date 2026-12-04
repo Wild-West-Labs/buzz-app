@@ -1,23 +1,20 @@
-import {
-  CheckCircleIcon,
-  QuestionIcon,
-  WarningCircleIcon,
-} from "../../shared/design-system/icons";
-import type { ActionStatusRow } from "../relay/action-status";
+import type {
+  ActionStatusColor,
+  ActionStatusRow,
+} from "../relay/action-status";
 import styles from "./ActionStatusList.module.css";
+
+const STATUS_INDICATOR: Record<ActionStatusColor, string> = {
+  green: "🟢",
+  yellow: "🟡",
+  red: "🔴",
+};
 
 function statusLabel(row: ActionStatusRow): string {
   if (row.color === "green")
     return row.operation === "complete" ? "Completed" : "No action";
   if (row.color === "yellow") return "Optional";
   return "Action needed";
-}
-
-function StatusIcon({ color }: { color: ActionStatusRow["color"] }) {
-  if (color === "green")
-    return <CheckCircleIcon size={14} aria-hidden="true" />;
-  if (color === "yellow") return <QuestionIcon size={14} aria-hidden="true" />;
-  return <WarningCircleIcon size={14} aria-hidden="true" />;
 }
 
 /** Display-only action status rows derived from a validated signed v1 footer.
@@ -52,22 +49,27 @@ export function ActionStatusList({
         return (
           <li
             key={key}
-            className={styles.row}
+            className={`${styles.row} text-body-sm`}
             data-action-status={row.color}
             data-action-status-self={isViewer ? "" : undefined}
           >
+            <strong className={`${styles.owner} text-label-sm`}>
+              {owner}:
+            </strong>{" "}
             <span
-              className={`${styles.badge} text-caption`}
+              className={styles.indicator}
               data-status={row.color}
+              role="img"
+              aria-label={label}
+              title={label}
             >
-              <StatusIcon color={row.color} />
-              <span>{label}</span>
+              <span aria-hidden="true">{STATUS_INDICATOR[row.color]}</span>
             </span>
-            <strong className={`${styles.owner} text-label-sm`}>{owner}</strong>
             {row.requestedAction && (
-              <span className={`${styles.action} text-body-sm`}>
-                {row.requestedAction}
-              </span>
+              <>
+                {" "}
+                <span className={styles.action}>{row.requestedAction}</span>
+              </>
             )}
           </li>
         );

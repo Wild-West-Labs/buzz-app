@@ -1504,14 +1504,21 @@ export const test = base.extend({
         });
         return [];
       }
-      // The Agents service's read of the owner's agent list.
+      // The Agents service's read of the owner's and community's agent lists.
       if (
         filter.kinds?.length === 1 &&
         filter.kinds[0] === 30177 &&
         !filter["#d"]
       ) {
+        if (filter.authors) {
+          expect(filter).toEqual({
+            authors: [viewer],
+            kinds: [30177],
+            limit: 500,
+          });
+          return [...agentRecords.get(community).values()];
+        }
         expect(filter).toEqual({
-          authors: [viewer],
           kinds: [30177],
           limit: 500,
         });

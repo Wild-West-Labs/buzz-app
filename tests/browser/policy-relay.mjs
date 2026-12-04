@@ -485,6 +485,33 @@ export function policyRelay({
             filters.flatMap((filter) => answer(communityOf(url), filter)),
           );
         }
+        if (
+          filters.length === 2 &&
+          filters.every(
+            (filter) =>
+              filter.kinds?.length === 1 &&
+              filter.kinds[0] === 30177 &&
+              !filter["#d"],
+          )
+        ) {
+          expect(filters).toEqual([
+            { kinds: [30177], authors: [viewer], limit: 500 },
+            { kinds: [30177], limit: 500 },
+          ]);
+          for (const filter of filters)
+            report.queries.push({
+              community: communityOf(url),
+              filter,
+              at: performance.now(),
+            });
+          return Response.json([
+            ...new Map(
+              filters
+                .flatMap((filter) => answer(communityOf(url), filter))
+                .map((event) => [event.id, event]),
+            ).values(),
+          ]);
+        }
         if (filters.length !== 1) {
           const legacySortAndFilter =
             filters.length === 2 &&
