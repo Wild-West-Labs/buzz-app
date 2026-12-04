@@ -1,3 +1,4 @@
+import type { ActionStatusRow } from "./action-status";
 import type { ForwardSnapshot } from "./forwarded-message";
 import type { VerifiedProfile } from "./verified-profile";
 import type { ReadFilter } from "./events";
@@ -141,8 +142,11 @@ export type ChannelMessage = Readonly<{
   /** Effective send ms (valid `ms` tag, else createdAt * 1000); ordered by `compareMessages`. */
   createdAtMs?: number;
   content: string;
-  /** Unprojected current body when attachment presentation removed Markdown. */
+  /** Unprojected current body when attachment or status presentation removed Markdown. */
   sourceContent?: string;
+  /** Validated structured action status rows from a signed v1 Markdown footer.
+   * Display metadata only; never grants permission or creates notification recipients. */
+  actionStatuses?: readonly ActionStatusRow[];
   /** Unverified forwarded copy; the ordinary content remains readable on older clients. */
   forward?: Readonly<{ snapshot: ForwardSnapshot; note: string }>;
   /** Original kind 40002, regardless of edits; self-declared display evidence, not authority. */

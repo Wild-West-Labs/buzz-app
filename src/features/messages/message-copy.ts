@@ -1,3 +1,4 @@
+import { formatActionStatusPlainText } from "../relay/action-status";
 import type { ChannelMessage } from "../relay/contracts";
 import { scanMarkdown, MAX_MARKDOWN_LENGTH } from "../relay/message-content";
 import { parseOpenTarget } from "../navigation/targets";
@@ -42,8 +43,14 @@ export function messageCopyText(
         .join("");
     }
   }
-  // Projection separates attachments from prose. Keep their original destinations.
-  return [content, ...row.attachments.map((attachment) => attachment.url)]
+  // Projection separates attachments and action statuses from prose.
+  return [
+    content,
+    row.actionStatuses?.length
+      ? formatActionStatusPlainText(row.actionStatuses)
+      : "",
+    ...row.attachments.map((attachment) => attachment.url),
+  ]
     .filter(Boolean)
     .join("\n\n");
 }

@@ -27,6 +27,18 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     left.createdAtMs === right.createdAtMs &&
     left.content === right.content &&
     left.sourceContent === right.sourceContent &&
+    sameArray(
+      left.actionStatuses,
+      right.actionStatuses,
+      (a, b) =>
+        a.ownerPubkey === b.ownerPubkey &&
+        a.ownerName === b.ownerName &&
+        a.color === b.color &&
+        a.actionId === b.actionId &&
+        a.revision === b.revision &&
+        a.operation === b.operation &&
+        a.requestedAction === b.requestedAction,
+    ) &&
     left.agentEnvelope === right.agentEnvelope &&
     left.audience === right.audience &&
     left.relayedFrom?.agent === right.relayedFrom?.agent &&

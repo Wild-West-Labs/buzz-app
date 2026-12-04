@@ -1,3 +1,4 @@
+import { extractActionStatus } from "./action-status";
 import { readForward } from "./forwarded-message";
 import { workflowOwner } from "./workflow-attribution";
 import type { CustomEmoji } from "./emoji";
@@ -396,6 +397,12 @@ export function foldMessages(
       const body = objectBody(content);
       if (typeof body?.content === "string") content = body.content;
     }
+    const forward = readForward({ ...event, content });
+    const actionStatus =
+      event.kind !== 40008 && !forward
+        ? extractActionStatus(content)
+        : undefined;
+    const bodySource = actionStatus ? actionStatus.content : content;
     const attachmentEvent =
       edits.find((edit) => edit.tags.some(([name]) => name === "imeta")) ??
       event;
@@ -403,10 +410,10 @@ export function foldMessages(
     // Every CommonMark image begins with `![`, and every attachment title link
     // needs an imeta URL match; avoid parsing ordinary messages.
     const projected =
-      event.kind !== 40008 && (content.includes("![") || imetaUrls.size)
-        ? projectMarkdownAttachments(content, imetaUrls)
+      event.kind !== 40008 && (bodySource.includes("![") || imetaUrls.size)
+        ? projectMarkdownAttachments(bodySource, imetaUrls)
         : {
-            content,
+            content: bodySource,
             seams: Object.freeze([] as number[]),
             urls: Object.freeze([] as string[]),
             names: Object.freeze([]),
@@ -437,7 +444,6 @@ export function foldMessages(
         ? reply.pubkey
         : author;
     });
-    const forward = readForward({ ...event, content });
     const audience = messageAudience(event);
     const relayed = relayedFromClaim(event);
     rows.push(
@@ -469,6 +475,7 @@ export function foldMessages(
         content: projected.content,
         ...(forward ? { forward } : {}),
         ...(projected.content !== content ? { sourceContent: content } : {}),
+        ...(actionStatus ? { actionStatuses: actionStatus.rows } : {}),
         ...(event.kind === 40002 ? { agentEnvelope: true as const } : {}),
         ...(audience ? { audience } : {}),
         // Only the signer's own agent: an attributed author signed nothing here.
