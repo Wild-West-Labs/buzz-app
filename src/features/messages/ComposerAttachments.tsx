@@ -279,7 +279,7 @@ function AttachmentItem({
     ) : undefined;
   const status = {
     queued: "Queued",
-    preparing: "Preparing…",
+    preparing: item.preparingVideo ? "Preparing video…" : "Preparing…",
     uploading: "Uploading…",
     ready: "Ready",
     error: "Upload failed",
@@ -498,7 +498,13 @@ function AttachmentItem({
                   <span
                     className={styles.progress}
                     role="progressbar"
-                    aria-label={`${item.status === "queued" ? "Queued" : "Uploading"} ${item.file.name}`}
+                    aria-label={`${
+                      item.status === "queued"
+                        ? "Queued"
+                        : item.preparingVideo
+                          ? "Preparing video"
+                          : "Uploading"
+                    } ${item.file.name}`}
                     aria-valuemin={0}
                     aria-valuemax={100}
                     aria-valuenow={
@@ -515,7 +521,9 @@ function AttachmentItem({
                           : undefined
                         : item.status === "queued"
                           ? "Queued"
-                          : "Preparing upload"
+                          : item.preparingVideo
+                            ? "Preparing video"
+                            : "Preparing upload"
                     }
                   >
                     <svg

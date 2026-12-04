@@ -3,9 +3,14 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef } from "react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, assert, expect, it, vi } from "vitest";
 import type { ComposerSession } from "./composer-session";
 import type { DraftAttachment } from "./attachment-draft";
+import type {
+  UploadedAttachment,
+  UploadProgress,
+  UploadStageListener,
+} from "../relay/attachments";
 import { sendInBackground } from "./background-upload";
 import { BackgroundUploadStatus } from "./BackgroundUploadStatus";
 
@@ -86,4 +91,148 @@ it("leaves cancelled sends out of the count and disables Cancel once nothing is 
   });
   await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
   expect(focusTarget.current).toHaveFocus();
+});
+
+it("shows Preparing video during native video preparation and transitions to Uploading even before byte progress arrives", async () => {
+  let activeUpload:
+    | {
+        signal: AbortSignal;
+        progress: UploadProgress | undefined;
+        onStage: UploadStageListener | undefined;
+        resolve: (value: UploadedAttachment) => void;
+        reject: (error: unknown) => void;
+      }
+    | undefined;
+  const session = {
+    attachments: {
+      upload: vi.fn(
+        (
+          _file: File,
+          _channel: string,
+          signal: AbortSignal,
+          progress?: UploadProgress,
+          onStage?: UploadStageListener,
+        ) =>
+          new Promise<UploadedAttachment>((resolve, reject) => {
+            activeUpload = { signal, progress, onStage, resolve, reject };
+          }),
+      ),
+    },
+  } as unknown as ComposerSession;
+  const focusTarget = createRef<HTMLTextAreaElement>();
+  render(
+    <>
+      <textarea ref={focusTarget} aria-label="Message" />
+      <BackgroundUploadStatus session={session} focusTarget={focusTarget} />
+    </>,
+  );
+  const video = new File(
+    [new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50])],
+    "recording.mp4",
+    { type: "video/mp4" },
+  );
+  const publishGate = deferred();
+  act(() =>
+    sendInBackground(
+      session,
+      "general",
+      "general",
+      { name: "#General", link: "buzz://channel/general" },
+      [{ id: crypto.randomUUID(), file: video, status: "queued" }],
+      () => publishGate.promise,
+      () => true,
+    ),
+  );
+  await waitFor(() => expect(activeUpload).toBeDefined());
+  expect(screen.getByText("Preparing video for #General")).toHaveAttribute(
+    "role",
+    "status",
+  );
+  const bar = screen.getByRole("progressbar", {
+    name: "Preparing video for #General",
+  });
+  expect(bar).not.toHaveAttribute("aria-valuenow");
+
+  // Network upload starts while progress is initially indeterminate.
+  act(() => activeUpload?.onStage?.("uploading"));
+  expect(screen.getByText("Uploading to #General")).toBeVisible();
+  expect(
+    screen.getByRole("progressbar", { name: "Uploading to #General" }),
+  ).not.toHaveAttribute("aria-valuenow");
+
+  // Byte progress turns the bar determinate.
+  act(() => activeUpload?.progress?.(6, 12));
+  expect(
+    screen.getByRole("progressbar", { name: "Uploading to #General" }),
+  ).toHaveAttribute("aria-valuenow", "50");
+
+  await act(async () => {
+    activeUpload?.resolve({
+      name: "recording.mp4",
+      url: `https://relay.test/media/${"b".repeat(64)}.mp4`,
+      type: "video/mp4",
+      size: 12,
+      sha256: "b".repeat(64),
+    });
+  });
+  expect(screen.getByText("Finishing upload to #General")).toBeVisible();
+  await act(async () => {
+    publishGate.resolve();
+  });
+  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+});
+
+it("cancels a background send while preparing video and restores its draft", async () => {
+  let uploadSignal: AbortSignal | undefined;
+  const session = {
+    attachments: {
+      upload: vi.fn(
+        (_file: File, _channel: string, signal: AbortSignal) =>
+          new Promise<UploadedAttachment>(() => {
+            uploadSignal = signal;
+          }),
+      ),
+    },
+  } as unknown as ComposerSession;
+  const recovered: DraftAttachment[][] = [];
+  const focusTarget = createRef<HTMLTextAreaElement>();
+  render(
+    <>
+      <textarea ref={focusTarget} aria-label="Message" />
+      <BackgroundUploadStatus session={session} focusTarget={focusTarget} />
+    </>,
+  );
+  const video = new File(
+    [new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50])],
+    "recording.mp4",
+    { type: "video/mp4" },
+  );
+  act(() =>
+    sendInBackground(
+      session,
+      "general",
+      "general",
+      { name: "#General", link: "buzz://channel/general" },
+      [{ id: crypto.randomUUID(), file: video, status: "queued" }],
+      () => {},
+      (files) => {
+        recovered.push([...files]);
+        return true;
+      },
+    ),
+  );
+  await waitFor(() =>
+    expect(screen.getByText("Preparing video for #General")).toBeVisible(),
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Cancel upload to #General" }),
+  );
+  await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  assert.exists(uploadSignal);
+  expect(uploadSignal.aborted).toBe(true);
+  expect(recovered).toHaveLength(1);
+  expect(recovered[0]?.[0]).toMatchObject({
+    status: "error",
+    preparingVideo: undefined,
+  });
 });

@@ -12,7 +12,11 @@ import {
 import { assert, afterEach, expect, it, vi } from "vitest";
 import { ComposerAttachments } from "./ComposerAttachments";
 import type { RelaySession } from "../relay/session";
-import { UploadError, type UploadedAttachment } from "../relay/attachments";
+import {
+  UploadError,
+  type UploadedAttachment,
+  type UploadStage,
+} from "../relay/attachments";
 import {
   useAttachmentDraft,
   attachmentDraft,
@@ -34,12 +38,19 @@ const file = (name = "notes.txt", size = 5) =>
   Object.defineProperty(new File(["notes"], name), "size", {
     value: size,
   }) as unknown as globalThis.File;
+const videoFile = (name = "clip.mp4") =>
+  new File(
+    [new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50])],
+    name,
+    { type: "video/mp4" },
+  ) as unknown as globalThis.File;
 function fixture() {
   const calls: {
     file: globalThis.File;
     channel: string;
     signal: AbortSignal;
     progress: ((sent: number, total: number) => void) | undefined;
+    onStage: ((stage: UploadStage) => void) | undefined;
     result: ReturnType<typeof deferred<UploadedAttachment>>;
   }[] = [];
   const upload = vi.fn(
@@ -48,9 +59,10 @@ function fixture() {
       channel: string,
       signal: AbortSignal,
       progress?: (sent: number, total: number) => void,
+      onStage?: (stage: UploadStage) => void,
     ) => {
       const result = deferred<UploadedAttachment>();
-      calls.push({ file, channel, signal, progress, result });
+      calls.push({ file, channel, signal, progress, onStage, result });
       return result.promise;
     },
   );
@@ -744,4 +756,121 @@ it("a new chat's draft uploads before its channel exists", async () => {
   await expect(
     store.prepareForSend(new AbortController().signal),
   ).resolves.toEqual([uploaded()]);
+});
+
+it("shows Preparing video during host preparation, transitions on upload start before bytes arrive, and preserves cancel/fail/retry", async () => {
+  const h = fixture();
+  const observedStatuses: string[] = [];
+  function Draft() {
+    const draft = useAttachmentDraft(h.session, "video-stage", "one");
+    const item = draft.items[0];
+    if (item) {
+      const tag = `${item.status}${item.preparingVideo ? ":video" : ""}`;
+      if (observedStatuses.at(-1) !== tag) observedStatuses.push(tag);
+    }
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => draft.store.add([videoFile("demo.mp4")])}
+        >
+          Attach video
+        </button>
+        <ComposerAttachments
+          items={draft.items}
+          disabled={false}
+          remove={draft.store.remove}
+          retry={draft.store.retry}
+          media={() => undefined}
+        />
+      </>
+    );
+  }
+  render(<Draft />);
+  fireEvent.click(screen.getByRole("button", { name: "Attach video" }));
+  await waitFor(() => expect(h.calls).toHaveLength(1));
+  const first = h.calls[0];
+  assert.exists(first);
+  // Video stays in preparing (never flashes uploading) while spool/ffmpeg/hashing run.
+  expect(observedStatuses).not.toContain("uploading");
+  expect(screen.getByRole("status").textContent).toContain("Preparing video…");
+  const ring = screen.getByRole("progressbar", {
+    name: "Preparing video demo.mp4",
+  });
+  expect(ring.getAttribute("aria-valuetext")).toBe("Preparing video");
+  expect(ring.hasAttribute("aria-valuenow")).toBe(false);
+
+  // Network upload starts while progress is initially indeterminate.
+  act(() => first.onStage?.("uploading"));
+  expect(screen.getByRole("status").textContent).toContain("Uploading…");
+  const uploadingRing = screen.getByRole("progressbar", {
+    name: "Uploading demo.mp4",
+  });
+  expect(uploadingRing.hasAttribute("aria-valuenow")).toBe(false);
+
+  // Determinate progress updates follow once bytes move.
+  act(() => first.progress?.(3, 10));
+  expect(uploadingRing.getAttribute("aria-valuenow")).toBe("30");
+
+  // Failure during upload clears preparingVideo and offers Retry.
+  await act(async () => {
+    first.result.reject(new UploadError("video"));
+  });
+  expect(screen.getByRole("alert").textContent).toContain(
+    "Video preparation failed",
+  );
+  // Late stage/progress callbacks after failure are ignored.
+  act(() => {
+    first.onStage?.("uploading");
+    first.progress?.(10, 10);
+  });
+  expect(screen.queryByRole("progressbar")).toBeNull();
+
+  // Retry re-enters Preparing video, then completes cleanly.
+  fireEvent.click(screen.getByRole("button", { name: "Retry demo.mp4" }));
+  await waitFor(() => expect(h.calls).toHaveLength(2));
+  const second = h.calls[1];
+  assert.exists(second);
+  expect(screen.getByRole("status").textContent).toContain("Preparing video…");
+  act(() => second.onStage?.("uploading"));
+  expect(screen.getByRole("status").textContent).toContain("Uploading…");
+  await act(async () => {
+    second.result.resolve({
+      ...uploaded("demo.mp4"),
+      type: "video/mp4",
+      size: 12,
+    });
+  });
+  await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
+  expect(screen.getByRole("status").textContent).toContain("Ready");
+});
+
+it("cancels an active video preparation cleanly and ignores late host callbacks", async () => {
+  const h = fixture();
+  const draft = renderHook(() =>
+    useAttachmentDraft(h.session, "cancel-vid", "one"),
+  );
+  act(() => draft.result.current.store.add([videoFile("clip.mov")]));
+  await waitFor(() => expect(h.calls).toHaveLength(1));
+  expect(draft.result.current.items[0]).toMatchObject({
+    status: "preparing",
+    preparingVideo: true,
+  });
+  const call = h.calls[0];
+  assert.exists(call);
+  act(() => draft.result.current.store.cancel());
+  expect(call.signal.aborted).toBe(true);
+  expect(draft.result.current.items[0]).toMatchObject({
+    status: "queued",
+    preparingVideo: undefined,
+  });
+  act(() => {
+    call.onStage?.("uploading");
+    call.progress?.(1, 2);
+  });
+  expect(draft.result.current.items[0]).toMatchObject({
+    status: "queued",
+    preparingVideo: undefined,
+    transfer: undefined,
+  });
 });

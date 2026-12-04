@@ -3350,7 +3350,19 @@ async fn upload(
     let path = directory.path().join("source");
     std::fs::write(&path, bytes).unwrap();
     let hash = upload_spool::hash_file(&path)?;
-    upload_file(host, None, url, kind, path, hash, progress).await
+    upload_file(
+        host,
+        None,
+        url,
+        kind,
+        path,
+        hash,
+        UploadChannels {
+            progress,
+            stage: None,
+        },
+    )
+    .await
 }
 
 fn upload_descriptor(bytes: &[u8]) -> serde_json::Value {
@@ -3506,6 +3518,100 @@ async fn upload_reports_bytes_handed_to_the_connection() {
         [UPLOAD_CHUNK, 2 * UPLOAD_CHUNK, 3 * UPLOAD_CHUNK, total]
             .map(|sent| serde_json::json!({ "sent": sent, "total": total }))
     );
+}
+
+#[tokio::test]
+async fn upload_stage_emits_only_when_network_upload_begins_and_before_byte_progress() {
+    // 1. Preparation failure never emits the uploading stage.
+    let parent = tempfile::tempdir().unwrap();
+    let spools = Spools::new(Ok(parent.path().to_owned()));
+    let uploads = Uploads::default();
+    spools.begin(&uploads, "prep-fail", 3).unwrap();
+    spools.append("prep-fail", 0, b"bad").unwrap();
+    let (spool, mut cancel) = spools.take("prep-fail").unwrap();
+    let failed_stages = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failed_sink = failed_stages.clone();
+    let failed_channel = tauri::ipc::Channel::new(move |message| {
+        let tauri::ipc::InvokeResponseBody::Json(json) = message else {
+            panic!("stage must be JSON");
+        };
+        failed_sink.lock().unwrap().push(json);
+        Ok(())
+    });
+    let response = process_spool(
+        &IdentityHost::fixture(),
+        None,
+        Url::parse("http://127.0.0.1:1/upload").unwrap(),
+        spool,
+        (None, Some("video:avi")),
+        UploadChannels {
+            progress: None,
+            stage: Some(failed_channel),
+        },
+        &mut cancel,
+    )
+    .await
+    .unwrap();
+    assert!(response.status >= 400);
+    assert!(failed_stages.lock().unwrap().is_empty());
+    uploads.finish("prep-fail");
+
+    // 2. Successful network upload emits "uploading" before any byte progress chunks.
+    let body = vec![b'a'; UPLOAD_CHUNK + 1];
+    let (base, task) = fixture_server(upload_reply(
+        "200 OK",
+        &upload_descriptor(&body).to_string(),
+    ));
+    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stage_sink = events.clone();
+    let progress_sink = events.clone();
+    let stage = tauri::ipc::Channel::new(move |message| {
+        let tauri::ipc::InvokeResponseBody::Json(json) = message else {
+            panic!("stage must be JSON");
+        };
+        stage_sink.lock().unwrap().push(format!("stage:{json}"));
+        Ok(())
+    });
+    let progress = tauri::ipc::Channel::new(move |message| {
+        let tauri::ipc::InvokeResponseBody::Json(json) = message else {
+            panic!("progress must be JSON");
+        };
+        progress_sink
+            .lock()
+            .unwrap()
+            .push(format!("progress:{json}"));
+        Ok(())
+    });
+    spools.begin(&uploads, "ok-upload", body.len()).unwrap();
+    for (index, chunk) in body.chunks(UPLOAD_CHUNK).enumerate() {
+        spools
+            .append("ok-upload", index * UPLOAD_CHUNK, chunk)
+            .unwrap();
+    }
+    let (spool, mut cancel) = spools.take("ok-upload").unwrap();
+    let response = process_spool(
+        &IdentityHost::fixture(),
+        None,
+        base.join("/upload").unwrap(),
+        spool,
+        (Some("video/mp4"), None),
+        UploadChannels {
+            progress: Some(progress),
+            stage: Some(stage),
+        },
+        &mut cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status, 200);
+    task.join().unwrap();
+    let events = events.lock().unwrap();
+    assert_eq!(
+        events.first().map(String::as_str),
+        Some(r#"stage:"uploading""#)
+    );
+    assert!(events.len() >= 2);
+    assert!(events[1].starts_with("progress:"));
 }
 
 #[tokio::test]
@@ -4223,7 +4329,7 @@ async fn spool_processing_cleans_after_upstream_and_conversion_failures() {
             url,
             spool,
             (None, preparation),
-            None,
+            UploadChannels::default(),
             &mut cancel,
         )
         .await;
@@ -4253,7 +4359,7 @@ async fn cancelled_spool_processing_never_starts_upstream_and_cleans() {
         Url::parse("https://relay.test/upload").unwrap(),
         spool,
         (None, None),
-        None,
+        UploadChannels::default(),
         &mut cancel
     )
     .await
@@ -4338,7 +4444,7 @@ async fn converted_spool_streams_signed_output_then_removes_both_files() {
         url,
         spool,
         (None, Some("video:avi")),
-        None,
+        UploadChannels::default(),
         &mut cancel,
     )
     .await
@@ -4386,7 +4492,15 @@ async fn running_upstream_cancellation_closes_request_and_cleans_spool() {
         socket.read(&mut block).unwrap()
     });
     let host = IdentityHost::fixture();
-    let work = process_spool(&host, None, url, spool, (None, None), None, &mut cancel);
+    let work = process_spool(
+        &host,
+        None,
+        url,
+        spool,
+        (None, None),
+        UploadChannels::default(),
+        &mut cancel,
+    );
     tokio::pin!(work);
     tokio::select! {
         _ = ready => uploads.cancel("running"),
@@ -4776,7 +4890,7 @@ mod federated_header {
             Some("image/png"),
             path,
             hash,
-            None,
+            UploadChannels::default(),
         )
         .await
         .unwrap();
@@ -4829,7 +4943,7 @@ mod federated_header {
             Some("image/png"),
             path,
             hash,
-            None,
+            UploadChannels::default(),
         )
         .await;
         assert_eq!(

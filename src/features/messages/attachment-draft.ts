@@ -7,7 +7,9 @@ import {
   isUploadedAttachment,
   type UploadedAttachment,
   type UploadProgress,
+  type UploadStageListener,
 } from "../relay/attachments";
+import { isHeic, isVoiceNote, videoDemuxer } from "../relay/video-preparation";
 import { prepareAttachment } from "./prepare-attachment";
 import { clearView, readView, writeView } from "../../shared/view-state";
 
@@ -16,6 +18,8 @@ export type DraftAttachment = Readonly<{
   file: File;
   voice?: UploadedAttachment["voice"];
   status: "queued" | "preparing" | "uploading" | "ready" | "error";
+  /** True while video preparation (spool, transcode, hash) runs before upload. */
+  preparingVideo?: true | undefined;
   uploaded?: UploadedAttachment;
   error?: string | undefined;
   missingEncoder?: boolean | undefined;
@@ -24,6 +28,16 @@ export type DraftAttachment = Readonly<{
   /** Host-reported bytes for the current prepared transfer. */
   transfer?: Readonly<{ sent: number; total: number }> | undefined;
 }>;
+
+async function needsVideoPreparation(
+  file: File,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (isVoiceNote(file.name)) return false;
+  const header = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+  signal.throwIfAborted();
+  return !isHeic(header, file.name) && Boolean(videoDemuxer(header));
+}
 export type AttachmentDraft = {
   snapshot(): readonly DraftAttachment[];
   subscribe(listener: () => void): () => void;
@@ -211,6 +225,7 @@ export function attachmentDraft(
         ? {
             ...item,
             status: retryRequired ? "error" : "queued",
+            preparingVideo: undefined,
             error: retryRequired
               ? "Upload paused. Retry to continue."
               : undefined,
@@ -252,8 +267,12 @@ export function attachmentDraft(
     const upload = newChat
       ? attachments?.uploadForNewChat
       : attachments &&
-        ((file: File, signal: AbortSignal, progress: UploadProgress) =>
-          attachments.upload(file, channelId, signal, progress));
+        ((
+          file: File,
+          signal: AbortSignal,
+          progress: UploadProgress,
+          onStage: UploadStageListener,
+        ) => attachments.upload(file, channelId, signal, progress, onStage));
     if (!attachments || !upload) throw new UploadError("unavailable");
     const controller = new AbortController();
     const combined = AbortSignal.any([signal, controller.signal]);
@@ -262,6 +281,7 @@ export function attachmentDraft(
     owner.set(item.id, task);
     task.update(item.id, {
       status: "preparing",
+      preparingVideo: undefined,
       error: undefined,
       transfer: undefined,
     });
@@ -271,37 +291,72 @@ export function attachmentDraft(
         combined,
       );
       combined.throwIfAborted();
-      task.update(item.id, { status: "uploading" });
+      const videoPreparation = await needsVideoPreparation(prepared, combined);
+      combined.throwIfAborted();
+      task.update(
+        item.id,
+        videoPreparation
+          ? { status: "preparing", preparingVideo: true, transfer: undefined }
+          : { status: "uploading", preparingVideo: undefined },
+      );
       const result = await abortable(
-        upload(prepared, combined, (sent, total) => {
-          if (
-            !combined.aborted &&
-            owner.get(item.id) === task &&
-            Number.isSafeInteger(sent) &&
-            Number.isSafeInteger(total) &&
-            total > 0 &&
-            sent >= 0 &&
-            sent <= total
-          )
-            task.update(item.id, { transfer: { sent, total } });
-        }),
+        upload(
+          prepared,
+          combined,
+          (sent, total) => {
+            if (
+              !combined.aborted &&
+              owner.get(item.id) === task &&
+              Number.isSafeInteger(sent) &&
+              Number.isSafeInteger(total) &&
+              total > 0 &&
+              sent >= 0 &&
+              sent <= total
+            )
+              task.update(item.id, {
+                status: "uploading",
+                preparingVideo: undefined,
+                transfer: { sent, total },
+              });
+          },
+          (stage) => {
+            if (combined.aborted || owner.get(item.id) !== task) return;
+            if (stage === "preparing-video")
+              task.update(item.id, {
+                status: "preparing",
+                preparingVideo: true,
+                transfer: undefined,
+              });
+            else
+              task.update(item.id, {
+                status: "uploading",
+                preparingVideo: undefined,
+              });
+          },
+        ),
         combined,
       );
       combined.throwIfAborted();
       const uploaded = item.voice ? { ...result, voice: item.voice } : result;
-      task.update(item.id, { status: "ready", uploaded });
+      task.update(item.id, {
+        status: "ready",
+        preparingVideo: undefined,
+        uploaded,
+      });
       return uploaded;
     } catch (error) {
       if (combined.aborted) {
         if (signal.aborted && !controller.signal.aborted)
           task.update(item.id, {
             status: "queued",
+            preparingVideo: undefined,
             error: undefined,
             transfer: undefined,
           });
       } else
         task.update(item.id, {
           status: "error",
+          preparingVideo: undefined,
           transfer: undefined,
           error:
             error instanceof Error
@@ -490,6 +545,7 @@ export function attachmentDraft(
         return;
       replace(id, {
         status: "queued",
+        preparingVideo: undefined,
         error: undefined,
         transfer: undefined,
         missingEncoder: undefined,

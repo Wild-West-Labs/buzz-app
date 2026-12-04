@@ -1596,8 +1596,16 @@ pub(crate) async fn relay_upload<R: tauri::Runtime>(
             .map(|value| {
                 value
                     .parse::<tauri::ipc::JavaScriptChannelId>()
-                    .map(|channel| channel.channel_on(webview))
+                    .map(|channel| channel.channel_on(webview.clone()))
                     .map_err(|_| "Invalid upload progress channel".to_string())
+            })
+            .transpose()?;
+        let stage = header("x-buzz-upload-stage")
+            .map(|value| {
+                value
+                    .parse::<tauri::ipc::JavaScriptChannelId>()
+                    .map(|channel| channel.channel_on(webview))
+                    .map_err(|_| "Invalid upload stage channel".to_string())
             })
             .transpose()?;
         let url = origin(header("x-buzz-community").unwrap_or_default())?
@@ -1610,7 +1618,7 @@ pub(crate) async fn relay_upload<R: tauri::Runtime>(
             url,
             spool,
             (header("x-buzz-content-type"), header("x-buzz-preparation")),
-            progress,
+            UploadChannels { progress, stage },
             &mut cancelled,
         )
         .await
@@ -1627,7 +1635,7 @@ async fn process_spool(
     url: Url,
     spool: upload_spool::Spool,
     (kind, preparation): (Option<&str>, Option<&str>),
-    progress: Option<UploadProgress>,
+    channels: UploadChannels,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<RelayResponse> {
     if cancelled.try_recv().is_ok() {
@@ -1668,7 +1676,7 @@ async fn process_spool(
             .map_err(|_| "Upload hashing could not complete")??
     };
     tokio::select! {
-        result = upload_file(host, fi, url, kind, path, hash, progress) => result,
+        result = upload_file(host, fi, url, kind, path, hash, channels) => result,
         _ = &mut *cancelled => Err("Upload cancelled".into()),
     }
 }
@@ -1698,6 +1706,17 @@ pub(crate) struct UploadSent {
     total: u64,
 }
 type UploadProgress = tauri::ipc::Channel<UploadSent>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum UploadStage {
+    Uploading,
+}
+type UploadStageChannel = tauri::ipc::Channel<UploadStage>;
+#[derive(Default)]
+struct UploadChannels {
+    progress: Option<UploadProgress>,
+    stage: Option<UploadStageChannel>,
+}
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
 fn file_chunks(
@@ -1745,7 +1764,7 @@ async fn upload_file(
     kind: Option<&str>,
     path: std::path::PathBuf,
     (size, hash): (usize, String),
-    progress: Option<UploadProgress>,
+    channels: UploadChannels,
 ) -> Result<RelayResponse> {
     let community = url.clone();
     let result = async {
@@ -1760,7 +1779,7 @@ async fn upload_file(
             kind,
             path,
             (size, hash),
-            progress,
+            channels,
         )
         .await
     }
@@ -1778,7 +1797,7 @@ async fn upload_file_authorized(
     kind: Option<&str>,
     path: std::path::PathBuf,
     (size, hash): (usize, String),
-    progress: Option<UploadProgress>,
+    channels: UploadChannels,
 ) -> Result<RelayResponse> {
     validate_upload_size(size)?;
     let kind = kind
@@ -1797,7 +1816,11 @@ async fn upload_file_authorized(
     if let Some(header) = authorization.assertion.and_then(Authorization::header) {
         request = request.header(HEADER, header);
     }
+    let UploadChannels { progress, stage } = channels;
     let operation = async {
+        if let Some(channel) = stage {
+            let _ = channel.send(UploadStage::Uploading);
+        }
         let response = request
             .timeout(Duration::from_secs(600))
             .header("Authorization", auth)
