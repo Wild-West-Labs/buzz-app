@@ -365,12 +365,18 @@ it("uploads prepared video bytes rather than the original, preserving the prepar
       size: converted.length,
     });
   });
+  const stages: string[] = [];
   const result = await brokerUpload("/api/relay", origin)(
     source,
     new AbortController().signal,
+    undefined,
+    (stage) => {
+      stages.push(`${stage}:${calls.length}`);
+    },
   );
   expect(result.size).toBe(converted.length);
   expect(calls).toEqual(["/api/relay/prepare-media", "/api/relay/upload"]);
+  expect(stages).toEqual(["preparing-video:0", "uploading:1"]);
 });
 
 it("cancellation during preparation cannot start a later upload", async () => {

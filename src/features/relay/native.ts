@@ -27,6 +27,7 @@ import {
   UPLOAD_MAX_BYTES,
   validateUploadResult,
   type UploadProgress,
+  type UploadStageListener,
 } from "./attachments";
 import {
   createEventVerifier,
@@ -236,6 +237,7 @@ async function nativeUpload(
   signal: AbortSignal,
   preparation?: string,
   progress?: UploadProgress,
+  onStage?: UploadStageListener,
 ) {
   signal.throwIfAborted();
   const id = crypto.randomUUID();
@@ -290,6 +292,12 @@ async function nativeUpload(
                 if (!signal.aborted) progress(sent, total);
               }).toJSON(),
             }),
+            ...(onStage && {
+              "x-buzz-upload-stage": new Channel<string>((stage) => {
+                if (!signal.aborted && stage === "uploading")
+                  onStage("uploading");
+              }).toJSON(),
+            }),
           },
         },
       );
@@ -318,6 +326,7 @@ async function nativeAttachmentUpload(
   file: File,
   signal: AbortSignal,
   progress?: UploadProgress,
+  onStage?: UploadStageListener,
 ) {
   signal.throwIfAborted();
   if (!file.size || file.size > UPLOAD_MAX_BYTES) throw new UploadError("size");
@@ -337,8 +346,10 @@ async function nativeAttachmentUpload(
       (item, bounded, report) =>
         nativeUpload(origin, item, bounded, undefined, report),
       origin,
-    )(file, signal, progress);
+    )(file, signal, progress, onStage);
   }
+  const video = !heic && !voice;
+  if (video) onStage?.("preparing-video");
   // Native preparation has its own 600 s deadline; leave a separate upload
   // budget, as broker prepareMedia + hostUpload do.
   const bounded = AbortSignal.any([
@@ -351,6 +362,7 @@ async function nativeAttachmentUpload(
     bounded,
     `${heic ? "image" : voice ? "voice" : "video"}:${demuxer}`,
     progress,
+    video ? onStage : undefined,
   );
   bounded.throwIfAborted();
   const body = await readUploadResponse(response);
@@ -1063,8 +1075,8 @@ export async function connectNativeTransport(
         "background",
       );
     },
-    uploadAttachment: (file, signal, progress) =>
-      nativeAttachmentUpload(origin, file, signal, progress),
+    uploadAttachment: (file, signal, progress, onStage) =>
+      nativeAttachmentUpload(origin, file, signal, progress, onStage),
     ...(channelIdentity ? { channelIdentity: true as const } : {}),
     ...(searchSort ? { searchSort: true as const } : {}),
     ...(artifactSync ? { artifactSync: true as const } : {}),

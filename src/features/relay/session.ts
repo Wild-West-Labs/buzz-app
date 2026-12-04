@@ -117,6 +117,7 @@ import {
   UploadError,
   type UploadedAttachment,
   type UploadProgress,
+  type UploadStageListener,
 } from "./attachments";
 import { PRODUCT_FEEDBACK_KIND } from "./product-feedback";
 import { attemptEnded } from "./withdraw";
@@ -3060,6 +3061,7 @@ export function createRelaySession(
               channelId: string,
               signal: AbortSignal,
               progress?: UploadProgress,
+              onStage?: UploadStageListener,
             ) {
               const combined = AbortSignal.any([
                 signal,
@@ -3069,7 +3071,12 @@ export function createRelaySession(
               combined.throwIfAborted();
               if (!channelId || closed || !channels.canWrite(channelId))
                 throw new UploadError("denied");
-              const result = await uploadAttachment(file, combined, progress);
+              const result = await uploadAttachment(
+                file,
+                combined,
+                progress,
+                onStage,
+              );
               combined.throwIfAborted();
               if (!channels.canWrite(channelId))
                 throw new UploadError("denied");
@@ -3083,6 +3090,7 @@ export function createRelaySession(
                     file: File,
                     signal: AbortSignal,
                     progress?: UploadProgress,
+                    onStage?: UploadStageListener,
                   ) {
                     const combined = AbortSignal.any([
                       signal,
@@ -3095,6 +3103,7 @@ export function createRelaySession(
                       file,
                       combined,
                       progress,
+                      onStage,
                     );
                     combined.throwIfAborted();
                     if (closed) throw new UploadError("denied");

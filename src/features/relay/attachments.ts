@@ -41,10 +41,14 @@ export function isUploadedAttachment(a: unknown): a is UploadedAttachment {
 }
 /** Bytes of the transferred file handed to the connection so far. */
 export type UploadProgress = (sent: number, total: number) => void;
+/** Host-reported lifecycle stage when preparation runs inside the host. */
+export type UploadStage = "preparing-video" | "uploading";
+export type UploadStageListener = (stage: UploadStage) => void;
 export type AttachmentUpload = (
   file: File,
   signal: AbortSignal,
   progress?: UploadProgress,
+  onStage?: UploadStageListener,
 ) => Promise<UploadedAttachment>;
 export const UPLOAD_FAILURES = {
   unavailable: "Uploads are unavailable on this connection.",
@@ -157,6 +161,7 @@ async function prepareMedia(
   file: File,
   endpoint: string,
   signal: AbortSignal,
+  onStage?: UploadStageListener,
 ): Promise<File> {
   const header = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
   signal.throwIfAborted();
@@ -167,6 +172,7 @@ async function prepareMedia(
     if (file.type.startsWith("video/")) throw new UploadError("video");
     return file;
   }
+  if (!heic && !voice) onStage?.("preparing-video");
   const bounded = AbortSignal.any([
     signal,
     AbortSignal.timeout(VIDEO_PREPARATION_MS),
@@ -232,7 +238,7 @@ export function brokerUpload(
         signal,
       }),
     origin,
-    (file, signal) => prepareMedia(file, endpoint, signal),
+    (file, signal, onStage) => prepareMedia(file, endpoint, signal, onStage),
   );
 }
 
@@ -245,14 +251,19 @@ export function hostUpload(
     progress?: UploadProgress,
   ) => Promise<Response>,
   origin: string,
-  prepare?: (file: File, signal: AbortSignal) => Promise<File>,
+  prepare?: (
+    file: File,
+    signal: AbortSignal,
+    onStage?: UploadStageListener,
+  ) => Promise<File>,
 ): AttachmentUpload {
-  return async (file, signal, progress) => {
+  return async (file, signal, progress, onStage) => {
     signal.throwIfAborted();
     if (!file.size || file.size > UPLOAD_MAX_BYTES)
       throw new UploadError("size");
-    if (prepare) file = await prepare(file, signal);
+    if (prepare) file = await prepare(file, signal, onStage);
     signal.throwIfAborted();
+    onStage?.("uploading");
     const bounded = AbortSignal.any([
       signal,
       AbortSignal.timeout(UPLOAD_TIMEOUT_MS),

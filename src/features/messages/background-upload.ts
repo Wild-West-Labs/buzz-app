@@ -27,7 +27,11 @@ type Notice = Readonly<{
 }>;
 export type BackgroundUploads = Readonly<{
   uploading: boolean;
-  phase: "Preparing upload" | "Uploading" | "Finishing upload";
+  phase:
+    | "Preparing upload"
+    | "Preparing video"
+    | "Uploading"
+    | "Finishing upload";
   /** Fraction of bytes sent, or null while the host reports no byte counts. */
   progress: number | null;
   /** The send Cancel stops, and how many other sends are running. */
@@ -113,7 +117,11 @@ function update(queue: Queue) {
       ? "Uploading"
       : files.every((item) => item.status === "ready")
         ? "Finishing upload"
-        : "Preparing upload",
+        : files.some(
+              (item) => item.status === "preparing" && item.preparingVideo,
+            )
+          ? "Preparing video"
+          : "Preparing upload",
     progress: known && total ? sent / total : null,
     destination: named?.destination,
     others: running.filter((job) => job !== named).length,

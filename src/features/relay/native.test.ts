@@ -2108,6 +2108,107 @@ it("prepares HEIC and video in the native upload without dev-broker fetches", as
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it("reports preparing-video across native spool/ffmpeg/hashing and uploading only when the native upload stage starts", async () => {
+  const transport = await connectNativeTransport(community);
+  assert(transport.uploadAttachment);
+  const original = vi.mocked(invoke).getMockImplementation();
+  assert(original);
+  const chunkGate = deferred<null>();
+  const uploadGate = deferred<{
+    status: number;
+    headers: Record<string, string>;
+    body: string;
+  }>();
+  let stageChannelId = "";
+  let progressChannelId = "";
+  const events: string[] = [];
+  vi.mocked(invoke).mockImplementation(async (command, args, options) => {
+    if (command === "relay_upload_begin") events.push("begin");
+    if (command === "relay_upload_chunk") {
+      events.push("chunk");
+      await chunkGate.promise;
+    }
+    if (command === "relay_upload") {
+      const headers = (options as { headers: Record<string, string> }).headers;
+      stageChannelId = headers["x-buzz-upload-stage"] ?? "";
+      progressChannelId = headers["x-buzz-upload-progress"] ?? "";
+      events.push("relay_upload");
+      return uploadGate.promise;
+    }
+    return original(command, args, options);
+  });
+  const avi = new File(
+    [new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0, 65, 86, 73, 32])],
+    "b.avi",
+    { type: "video/avi" },
+  );
+  const progress = vi.fn((sent: number, total: number) =>
+    events.push(`progress:${sent}/${total}`),
+  );
+  const onStage = vi.fn((stage: string) => events.push(`stage:${stage}`));
+  const pending = transport.uploadAttachment(
+    avi,
+    new AbortController().signal,
+    progress,
+    onStage,
+  );
+  await vi.waitFor(() => expect(events).toContain("chunk"));
+  // Stage switches to preparing-video before spooling starts, and stays there during chunks.
+  expect(events).toEqual(["stage:preparing-video", "begin", "chunk"]);
+  chunkGate.resolve(null);
+  await vi.waitFor(() => expect(events).toContain("relay_upload"));
+  expect(stageChannelId).toMatch(/^__CHANNEL__:\d+$/);
+  expect(progressChannelId).toMatch(/^__CHANNEL__:\d+$/);
+  expect(events).toEqual([
+    "stage:preparing-video",
+    "begin",
+    "chunk",
+    "relay_upload",
+  ]);
+  // Native signals upload start before any bytes move (indeterminate start).
+  progressChannels.get(stageChannelId)?.("uploading");
+  expect(events.at(-1)).toBe("stage:uploading");
+  expect(progress).not.toHaveBeenCalled();
+  // Then byte progress streams.
+  progressChannels.get(progressChannelId)?.({ sent: 4, total: 7 });
+  expect(events.at(-1)).toBe("progress:4/7");
+  uploadGate.resolve({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({
+      url: `${community}/media/${hash}.mp4`,
+      type: "video/mp4",
+      size: 7,
+      sha256: hash,
+    }),
+  });
+  await expect(pending).resolves.toMatchObject({
+    name: "b.mp4",
+    type: "video/mp4",
+    size: 7,
+  });
+
+  // Non-video uploads do not report preparing-video or attach an upload-stage channel.
+  vi.mocked(invoke).mockImplementation(original);
+  uploadResponse = () => ({
+    body: {
+      url: `${community}/media/${hash}.png`,
+      type: "image/png",
+      size: 3,
+      sha256: hash,
+    },
+  });
+  const nonVideoStages: string[] = [];
+  await transport.uploadAttachment(
+    new File([new Uint8Array([1, 2, 3])], "a.png", { type: "image/png" }),
+    new AbortController().signal,
+    undefined,
+    (stage) => nonVideoStages.push(stage),
+  );
+  expect(nonVideoStages).toEqual(["uploading"]);
+  expect(uploads.at(-1)?.headers).not.toHaveProperty("x-buzz-upload-stage");
+});
+
 it.each([
   [403, { error: "no access" }, "denied"],
   [400, { code: "io" }, "io"],
