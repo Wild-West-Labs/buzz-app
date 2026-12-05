@@ -2404,6 +2404,9 @@ export function relayBrokerPlugin({
                   error instanceof UploadError ? error.status : 502,
                   {
                     code: error instanceof UploadError ? error.code : "failed",
+                    ...(error instanceof UploadError && error.maxDurationSecs
+                      ? { maxDurationSecs: error.maxDurationSecs }
+                      : {}),
                   },
                 );
             } finally {
