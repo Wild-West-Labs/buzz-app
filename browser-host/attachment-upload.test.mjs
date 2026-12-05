@@ -198,19 +198,28 @@ test.each([
   [
     422,
     "video resolution too high: maximum is 2160 on the short edge and 3840 on the long edge",
-    "resolution",
+    { code: "resolution" },
   ],
-  [422, "video too long: duration exceeds 600 seconds", "duration"],
-  [415, "unsupported container: only MP4 is accepted", "type"],
-  [415, "disallowed content type: application/x-msdownload", "type"],
+  [
+    422,
+    "video too long: duration exceeds 600 seconds",
+    { code: "duration", maxDurationSecs: 600 },
+  ],
+  [
+    422,
+    "video too long: duration exceeds 1800 seconds",
+    { code: "duration", maxDurationSecs: 1800 },
+  ],
+  [415, "unsupported container: only MP4 is accepted", { code: "type" }],
+  [415, "disallowed content type: application/x-msdownload", { code: "type" }],
   // Relays older than block/buzz#2006 answer this one with 400.
-  [400, "unknown content type", "type"],
-])("names the relay's %i content rule: %s", async (status, error, code) => {
+  [400, "unknown content type", { code: "type" }],
+])("names the relay's %i content rule: %s", async (status, error, expected) => {
   const h = await harness(() => Response.json({ error }, { status }));
   try {
     const response = await h.post();
     expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({ code });
+    expect(await response.json()).toEqual(expected);
   } finally {
     await h.close();
   }

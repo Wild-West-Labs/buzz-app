@@ -7,7 +7,9 @@ import {
 import { IMETA_DIM, safeAttachmentName } from "./message-content.ts";
 
 import {
+  formatDurationLimitFailure,
   mediaByteLimit,
+  relayDurationLimitSecs,
   relayRejection,
   UPLOAD_MAX_BYTES,
   UPLOAD_TIMEOUT_MS,
@@ -65,7 +67,7 @@ export const UPLOAD_FAILURES = {
   resolution:
     "This video is larger than 4K (3840×2160). Export it at a smaller size, then retry.",
   duration:
-    "Videos can be at most 10 minutes long. Trim this recording, then retry.",
+    "This video is longer than the relay allows. Trim this recording, then retry.",
   codec:
     "This file’s codec isn’t supported. Use H.264 video and AAC audio, then retry.",
   type: "This file type isn’t supported.",
@@ -78,8 +80,11 @@ export const UPLOAD_FAILURES = {
 } as const;
 export type UploadCode = keyof typeof UPLOAD_FAILURES;
 export class UploadError extends Error {
-  constructor(readonly code: UploadCode) {
-    super(UPLOAD_FAILURES[code]);
+  constructor(
+    readonly code: UploadCode,
+    message: string = UPLOAD_FAILURES[code],
+  ) {
+    super(message);
   }
 }
 export function validateUploadResult(
@@ -315,19 +320,35 @@ export async function readUploadResponse(response: Response): Promise<unknown> {
   }
   if (!response.ok) {
     let code: unknown;
+    let maxDurationSecs: number | undefined;
     try {
-      code = (JSON.parse(text) as { code?: unknown } | null)?.code;
+      const parsed = JSON.parse(text) as {
+        code?: unknown;
+        maxDurationSecs?: unknown;
+      } | null;
+      code = parsed?.code;
+      if (
+        typeof parsed?.maxDurationSecs === "number" &&
+        Number.isSafeInteger(parsed.maxDurationSecs) &&
+        parsed.maxDurationSecs > 0
+      ) {
+        maxDurationSecs = parsed.maxDurationSecs;
+      }
     } catch {
       /* A relay error body is `{ error }` or plain text. */
     }
-    throw new UploadError(
+    const uploadCode: UploadCode =
       typeof code === "string" && Object.hasOwn(UPLOAD_FAILURES, code)
         ? (code as UploadCode)
         : // The relay's own content rejections (the broker maps these the same way).
           [400, 415, 422].includes(response.status)
           ? relayRejection(text)
-          : "failed",
-    );
+          : "failed";
+    if (uploadCode === "duration") {
+      const limitSecs = maxDurationSecs ?? relayDurationLimitSecs(text);
+      throw new UploadError("duration", formatDurationLimitFailure(limitSecs));
+    }
+    throw new UploadError(uploadCode);
   }
   let body: unknown;
   try {

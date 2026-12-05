@@ -466,3 +466,43 @@ it("takes the broker's name for a refused type", async () => {
     readUploadResponse(Response.json({ code: "type" }, { status: 400 })),
   ).rejects.toMatchObject({ code: "type" });
 });
+
+it.each([
+  [
+    { error: "video too long: duration exceeds 1800 seconds" },
+    422,
+    "Videos can be at most 30 minutes long. Trim this recording, then retry.",
+  ],
+  [
+    { error: "video too long: duration exceeds 600 seconds" },
+    422,
+    "Videos can be at most 10 minutes long. Trim this recording, then retry.",
+  ],
+  [
+    { error: "video too long: duration exceeds 90 seconds" },
+    422,
+    "Videos can be at most 90 seconds long. Trim this recording, then retry.",
+  ],
+  [
+    { error: "video too long" },
+    422,
+    "This video is longer than the relay allows. Trim this recording, then retry.",
+  ],
+  [
+    { code: "duration", maxDurationSecs: 1800 },
+    400,
+    "Videos can be at most 30 minutes long. Trim this recording, then retry.",
+  ],
+  [
+    { code: "duration" },
+    400,
+    "This video is longer than the relay allows. Trim this recording, then retry.",
+  ],
+])(
+  "formats relay duration rejections from the server limit: %j",
+  async (body, status, message) => {
+    await expect(
+      readUploadResponse(Response.json(body, { status })),
+    ).rejects.toMatchObject({ code: "duration", message });
+  },
+);
