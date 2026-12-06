@@ -34,3 +34,24 @@ export function relayRejection(text: string) {
     RELAY_REJECTIONS.find(([pattern]) => pattern.test(text))?.[1] ?? "rejected"
   );
 }
+const DURATION_LIMIT = /video too long: duration exceeds (\d+) seconds/i;
+export function relayDurationLimitSecs(text: string): number | undefined {
+  const match = DURATION_LIMIT.exec(text);
+  if (!match) return undefined;
+  const seconds = Number(match[1]);
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : undefined;
+}
+export function formatDurationLimitFailure(seconds?: number): string {
+  if (
+    typeof seconds !== "number" ||
+    !Number.isSafeInteger(seconds) ||
+    seconds <= 0
+  ) {
+    return "This video is longer than the relay allows. Trim this recording, then retry.";
+  }
+  if (seconds % 60 === 0) {
+    const minutes = seconds / 60;
+    return `Videos can be at most ${minutes} ${minutes === 1 ? "minute" : "minutes"} long. Trim this recording, then retry.`;
+  }
+  return `Videos can be at most ${seconds} ${seconds === 1 ? "second" : "seconds"} long. Trim this recording, then retry.`;
+}

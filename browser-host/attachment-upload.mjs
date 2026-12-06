@@ -5,6 +5,7 @@ import { receiveAttachment } from "./attachment-file.mjs";
 import {
   imageType,
   mediaByteLimit,
+  relayDurationLimitSecs,
   relayRejection,
   UPLOAD_MAX_BYTES,
   UPLOAD_TIMEOUT_MS,
@@ -12,10 +13,11 @@ import {
 import { videoDemuxer } from "../src/features/relay/video-preparation.ts";
 export { UPLOAD_MAX_BYTES, UPLOAD_TIMEOUT_MS };
 export class UploadError extends Error {
-  constructor(code, status = 400) {
+  constructor(code, status = 400, maxDurationSecs = undefined) {
     super(`Attachment upload: ${code}`);
     this.code = code;
     this.status = status;
+    this.maxDurationSecs = maxDurationSecs;
   }
 }
 
@@ -116,7 +118,14 @@ export async function uploadAttachment(req, relay, key, fetchUpstream, signal) {
     }
     bounded.throwIfAborted();
     const text = Buffer.concat(parts).toString("utf8");
-    if (!response.ok) throw new UploadError(relayRejection(text));
+    if (!response.ok) {
+      const code = relayRejection(text);
+      throw new UploadError(
+        code,
+        400,
+        code === "duration" ? relayDurationLimitSecs(text) : undefined,
+      );
+    }
     let v, url;
     try {
       v = JSON.parse(text);
