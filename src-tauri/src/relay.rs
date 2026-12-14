@@ -1257,6 +1257,45 @@ pub(crate) fn watch_refusals<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
     });
 }
 
+/// Signs a body digest with the native identity. A nonce makes repeated bodies
+/// independently usable within the same second.
+pub(crate) async fn nip98_authorization(
+    host: &IdentityHost,
+    url: &Url,
+    method: &str,
+    payload: Option<String>,
+    viewer: Option<&str>,
+) -> Result<String> {
+    let mut tags = vec![
+        vec!["u".into(), url.to_string()],
+        vec!["method".into(), method.into()],
+    ];
+    if let Some(hash) = payload {
+        tags.push(vec!["payload".into(), hash]);
+    }
+    tags.push(vec!["nonce".into(), uuid::Uuid::new_v4().to_string()]);
+    let auth = host
+        .sign(EventTemplate {
+            kind: 27235,
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "System clock is unavailable")?
+                .as_secs(),
+            content: String::new(),
+            tags,
+        })
+        .await?;
+    if viewer.is_some_and(|key| auth["pubkey"].as_str() != Some(key)) {
+        return Err("The active Buzz identity changed".into());
+    }
+    Ok(format!(
+        "Nostr {}",
+        STANDARD.encode(
+            serde_json::to_vec(&auth).map_err(|_| "Could not encode relay authentication")?
+        )
+    ))
+}
+
 async fn send_authorized(
     host: &IdentityHost,
     authorization: AuthorizationContext<'_>,
@@ -1274,37 +1313,10 @@ async fn send_authorized(
         let payload = body
             .as_ref()
             .map(|body| format!("{:x}", Sha256::digest(body.as_bytes())));
-        let auth = host
-            .sign(EventTemplate {
-                kind: 27235,
-                created_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|_| "System clock is unavailable")?
-                    .as_secs(),
-                content: String::new(),
-                tags: [
-                    vec![
-                        vec!["u".into(), url.to_string()],
-                        vec!["method".into(), method.into()],
-                    ],
-                    payload
-                        .map(|hash| vec![vec!["payload".into(), hash]])
-                        .unwrap_or_default(),
-                    vec![vec!["nonce".into(), uuid::Uuid::new_v4().to_string()]],
-                ]
-                .concat(),
-            })
-            .await?;
         request = request
             .header(
                 "Authorization",
-                format!(
-                    "Nostr {}",
-                    STANDARD.encode(
-                        serde_json::to_vec(&auth)
-                            .map_err(|_| "Could not encode relay authentication")?
-                    )
-                ),
+                nip98_authorization(host, &url, method, payload, None).await?,
             )
             .header("Content-Type", "application/json");
         if let Some(body) = body {

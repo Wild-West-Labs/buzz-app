@@ -271,6 +271,79 @@ pub(crate) async fn plugin_host_request<R: tauri::Runtime>(
         .map_err(|_| "Host request timed out")?
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PostProof {
+    url: String,
+    community: String,
+    viewer: String,
+    sha256: String,
+}
+
+fn post_proof_url(proof: &PostProof, plugin_id: &str) -> Result<reqwest::Url, String> {
+    let (url, _, _) = validate_request(&HostRequest {
+        url: proof.url.clone(),
+        method: "POST".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: None,
+    })?;
+    let own_route = format!("/plugins/{plugin_id}/");
+    let valid_hex = |value: &str| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let valid_path = |path: &str| {
+        path.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+            && path.split('/').skip(1).all(|part| !part.is_empty())
+    };
+    if url.origin().ascii_serialization() != proof.community
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !valid_path(url.path())
+        || !(url.path() == "/query" || url.path().starts_with(&own_route))
+        || !valid_hex(&proof.sha256)
+        || !valid_hex(&proof.viewer)
+    {
+        return Err("Invalid community POST proof".into());
+    }
+    Ok(url)
+}
+
+/// Signs a digest for a declared community origin. The scope is the plugin's
+/// own path or the relay's read-only query path. The body stays with the caller.
+#[tauri::command]
+pub(crate) async fn plugin_host_authorize_post<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    manager: tauri::State<'_, PluginManager>,
+    host: tauri::State<'_, crate::identity::IdentityHost>,
+    id: String,
+    revision: String,
+    proof: PostProof,
+) -> Result<String, String> {
+    if webview.label() != "main" {
+        return Err("Community proofs require the main view".into());
+    }
+    let url = post_proof_url(&proof, &id)?;
+    let grants = with_manager(manager, move |manager| manager.host_grants(&id, &revision))
+        .await
+        .map_err(|_| "Host request is unavailable")?;
+    if !allows_origin(&grants, &url) {
+        return Err("Host request origin is not declared".into());
+    }
+    crate::relay::nip98_authorization(
+        host.inner(),
+        &url,
+        "POST",
+        Some(proof.sha256),
+        Some(&proof.viewer),
+    )
+    .await
+}
+
 const MAX_UPLOAD_METADATA: usize = 16 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -947,6 +1020,32 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn community_post_proofs_only_cover_the_relay_and_the_installed_plugin_route() {
+        let mut proof = PostProof {
+            community: "https://community.example".to_string(),
+            url: String::new(),
+            viewer: "a".repeat(64),
+            sha256: "b".repeat(64),
+        };
+        for endpoint in ["/query", "/plugins/example.plugin/submit"] {
+            proof.url = format!("{}{endpoint}", proof.community);
+            assert!(post_proof_url(&proof, "example.plugin").is_ok());
+        }
+        for url in [
+            "https://elsewhere.example/query",
+            "https://community.example/events",
+            "https://community.example/query?scope=all",
+            "https://community.example/query#anchor",
+            "https://community.example/plugins/other.plugin/submit",
+            "https://community.example/plugins/example.plugin/%2fquery",
+            "https://community.example/plugins/example.plugin/../other.plugin/submit",
+        ] {
+            proof.url = url.to_string();
+            assert!(post_proof_url(&proof, "example.plugin").is_err());
+        }
+    }
 
     #[test]
     fn a_declared_origin_keeps_its_reach_and_public_images_cover_the_rest() {

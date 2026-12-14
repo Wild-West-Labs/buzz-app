@@ -2,7 +2,7 @@
 // `contract.ts`, so plugins (usually plain JS) cannot come to depend on internal
 // variants or on Base UI's event details.
 import { isValidElement, type RefObject, useRef } from "react";
-import { DotsThreeIcon } from "../../shared/design-system/icons";
+import { DotsThreeIcon, LockIcon } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { Field } from "../../shared/design-system/ui/Field";
@@ -20,6 +20,7 @@ import type {
   PluginDialogProps,
   PluginFieldProps,
   PluginInputProps,
+  PluginIconButtonProps,
   PluginMenuProps,
   PluginSwitchProps,
   PluginUi,
@@ -95,6 +96,24 @@ function oneOf<T extends string>(
  * every read would remount on every render. Keys are the public names.
  */
 export const pluginUi: PluginUi = Object.freeze({
+  IconButton: ({
+    icon,
+    onClick,
+    disabled,
+    ...props
+  }: PluginIconButtonProps) => (
+    <IconButton
+      icon={
+        icon === "lock" ? <LockIcon size={16} /> : <DotsThreeIcon size={16} />
+      }
+      size="toolbar"
+      type="button"
+      aria-label={props["aria-label"]}
+      title={props["aria-label"]}
+      disabled={disabled === true}
+      onClick={fn(onClick)}
+    />
+  ),
   Button: ({ children, ...props }: PluginButtonProps) => {
     const onClick = fn(props.onClick);
     return (
@@ -137,6 +156,7 @@ export const pluginUi: PluginUi = Object.freeze({
           Number.isInteger(props.maxLength) ? props.maxLength : undefined
         }
         aria-label={str(props["aria-label"])}
+        autoComplete={oneOf(props.autoComplete, ["off"])}
       />
     );
   },

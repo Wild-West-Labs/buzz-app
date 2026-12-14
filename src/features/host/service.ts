@@ -249,6 +249,9 @@ export interface Host {
     signal: AbortSignal,
   ) => Promise<readonly HostRepositoryFolder[]>;
   request(input: HostRequest): Promise<HostResponse>;
+  /** Native NIP-98 POST proof for a declared origin in the active community.
+   * Signs a lowercase SHA-256 digest for /query or /plugins/<own id>/…. */
+  authorizePost?: (url: string, sha256: string) => Promise<string>;
   /** POST-only, desktop and compatible native host required. A repeated call
    * authority rejects with unknown outcome, never resubmits or caches success.
    * Blocks IPC-fallback resends only, not fresh calls or upstream retries.
@@ -703,6 +706,40 @@ export class HostService extends Service implements Host {
         },
       ).catch(rethrow),
     );
+  }
+
+  async authorizePost(url: string, sha256: string): Promise<string> {
+    const owner = this.ctx.pluginOwner;
+    const relay = this.ctx.reflect.get("relay");
+    const current = relay?.snapshot();
+    if (
+      !owner ||
+      !isTauri() ||
+      !relay ||
+      !current?.origin ||
+      !current.viewer ||
+      current.status !== "ready" ||
+      current.cached
+    ) {
+      throw new Error(
+        "Community proofs require an installed plugin and an active desktop session",
+      );
+    }
+    const proof = await invoke<string>("plugin_host_authorize_post", {
+      id: owner.id,
+      revision: owner.revision,
+      proof: { url, sha256, community: current.origin, viewer: current.viewer },
+    }).catch(rethrow);
+    const next = relay.snapshot();
+    if (
+      next.status !== "ready" ||
+      next.cached ||
+      next.session !== current.session ||
+      next.generation !== current.generation
+    ) {
+      throw new Error("The active Buzz session changed");
+    }
+    return proof;
   }
 
   async request(input: HostRequest): Promise<HostResponse> {
