@@ -60,6 +60,7 @@
     "allow-relay-socket-send",
     "allow-relay-socket-close",
     "allow-relay-sign",
+    "allow-relay-shared-secret-event",
     "allow-identity-prepare-remote-agent-authorization",
     "allow-identity-sign-builderlab-binding",
     "allow-relay-decode-read-state",

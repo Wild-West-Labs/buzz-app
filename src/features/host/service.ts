@@ -1,3 +1,5 @@
+import { isManagedOwner } from "../../plugins/provenance";
+import { sharedSecretWriters } from "../relay/shared-secret";
 import { runtimePerformance } from "../developer/runtime-performance";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { Service, type Context } from "@deepseek-ai/cordis";
@@ -294,6 +296,14 @@ export interface Host {
     agentPubkey: string,
     signal?: AbortSignal,
   ) => Promise<NipOaAuthorization>;
+  /** Purpose-bound encrypted save through the selected Desktop relay, for
+   * artifacts pinned by the distributor's signed managed policy. */
+  sharedSecretStore?: (
+    origin: string,
+    recipient: string,
+  ) =>
+    | ((name: string, value: string) => Promise<"saved" | "denied" | "retry">)
+    | undefined;
   /** Copies plain text as Buzz itself does: natively on macOS, where WebKit
    * often rejects `navigator.clipboard` writes. Needs no manifest grant. */
   writeClipboardText?: (text: string) => Promise<void>;
@@ -389,6 +399,35 @@ export class HostService extends Service implements Host {
 
   writeClipboardText(text: string) {
     return writeClipboardText(text);
+  }
+
+  sharedSecretStore(origin: string, recipient: string) {
+    const ctx = this.ctx;
+    const owner = ctx.pluginOwner;
+    if (!isTauri() || !owner || !isManagedOwner(owner)) return;
+    const current = ctx.relay.snapshot();
+    if (
+      current.status !== "ready" ||
+      current.cached ||
+      current.origin !== origin
+    )
+      return;
+    const save = sharedSecretWriters.get(current.session);
+    if (
+      !save ||
+      !/^[0-9a-f]{64}$/.test(recipient) ||
+      recipient === current.viewer
+    )
+      return;
+    return async (name: string, value: string) => {
+      if (
+        ctx.fiber.uid === null ||
+        !isManagedOwner(owner) ||
+        ctx.relay.snapshot().session !== current.session
+      )
+        throw new Error("Private relay submission unavailable");
+      return save(recipient, name, value);
+    };
   }
 
   async runCommand(id: string, input?: string): Promise<string | null> {

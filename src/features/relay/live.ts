@@ -1,4 +1,8 @@
 import {
+  SHARED_SECRET_RECEIPT,
+  type SharedSecretReceiptSink,
+} from "./shared-secret.ts";
+import {
   VERIFIED_PROFILE_MAX_SYNCS,
   verifiedProfileFilter,
   type VerifiedProfileFilter,
@@ -302,6 +306,10 @@ export type LiveSubscription = {
     signal: AbortSignal,
   ): Promise<boolean | null | { retryAfterMs: number }>;
   watchPresence?(authors: readonly string[]): void;
+  watchSharedSecretReceipt?(
+    service: string,
+    sink: SharedSecretReceiptSink,
+  ): () => void;
   /** One NIP-AR sync REQ on this socket. Sent once authenticated; a lost
    * socket ends it with `disconnected:`. The caller owns restart. */
   syncArtifacts?(
@@ -543,6 +551,16 @@ export function subscribeRelayTraffic(
   type SyncWire = (
     | { filter: ArtifactSyncFilter; sink: ArtifactSyncSink; resumable?: never }
     | {
+        filter: {
+          kinds: [typeof SHARED_SECRET_RECEIPT];
+          authors: [string];
+          "#p": [string];
+          limit: 0;
+        };
+        sink: SharedSecretReceiptSink;
+        resumable?: never;
+      }
+    | {
         filter: VerifiedProfileFilter;
         sink: VerifiedProfileSink;
         /** An ordinary REQ (NIP-FI), not a NIP-AR sync, which has no resume. */
@@ -558,12 +576,14 @@ export function subscribeRelayTraffic(
   // from separate pools, so a large roster cannot refuse an artifact view.
   const profileSyncs = new Set<SyncWire>();
   const syncWires = new Map<string, SyncWire>();
+  let secretReceipt: SyncWire | undefined;
   function endSync(
     sync: SyncWire,
     reason: string,
     resume?: Readonly<{ since: number }>,
   ) {
     profileSyncs.delete(sync);
+    if (secretReceipt === sync) secretReceipt = undefined;
     if (!syncs.delete(sync)) return;
     if (sync.wire) syncWires.delete(sync.wire);
     // A NIP-AR sink keeps its one-argument contract; only a resume adds one.
@@ -1489,7 +1509,9 @@ export function subscribeRelayTraffic(
     // Every sent sync ends; unsent ones wait for the next socket. A NIP-AR
     // sync has no resume. A resumable one that reached EOSE was delivered live
     // until `liveUntil`, so its owner can resume it with the routes' overlap.
-    const lost = [...syncs].filter((sync) => sync.wire);
+    const lost = [...syncs].filter(
+      (sync) => sync.wire || sync === secretReceipt,
+    );
     syncWires.clear();
     for (const sync of lost)
       endSync(
@@ -1874,6 +1896,7 @@ export function subscribeRelayTraffic(
         if (!authenticated) return;
         if (data[0] === "EVENT") {
           if (!checked) {
+            if (sync === secretReceipt) return;
             send(["CLOSE", data[1]]);
             endSync(sync, "error: relay supplied an invalid event");
             return;
@@ -2221,7 +2244,10 @@ export function subscribeRelayTraffic(
         );
         return () => {};
       }
-      if (syncs.size - profileSyncs.size >= ARTIFACT_SYNC_MAX_VIEWS) {
+      if (
+        syncs.size - profileSyncs.size - Number(!!secretReceipt) >=
+        ARTIFACT_SYNC_MAX_VIEWS
+      ) {
         queueMicrotask(() =>
           sink.closed("error: artifact sync capacity reached"),
         );
@@ -2263,6 +2289,36 @@ export function subscribeRelayTraffic(
       return () => {
         profileSyncs.delete(sync);
         if (!syncs.delete(sync)) return;
+        if (sync.wire) {
+          syncWires.delete(sync.wire);
+          send(["CLOSE", sync.wire]);
+        }
+        syncInterests();
+      };
+    },
+    watchSharedSecretReceipt(service, sink) {
+      if (closed || !authenticated || secretReceipt) {
+        queueMicrotask(() =>
+          sink.closed("Private relay submission unavailable"),
+        );
+        return () => {};
+      }
+      const sync: SyncWire = {
+        filter: {
+          kinds: [SHARED_SECRET_RECEIPT],
+          authors: [service],
+          "#p": [viewer],
+          limit: 0,
+        },
+        sink,
+      };
+      secretReceipt = sync;
+      syncs.add(sync);
+      syncInterests();
+      return () => {
+        if (secretReceipt !== sync) return;
+        secretReceipt = undefined;
+        syncs.delete(sync);
         if (sync.wire) {
           syncWires.delete(sync.wire);
           send(["CLOSE", sync.wire]);

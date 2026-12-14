@@ -136,6 +136,7 @@ fn main() {
             "relay_socket_send",
             "relay_socket_close",
             "relay_sign",
+            "relay_shared_secret_event",
             "relay_decode_read_state",
             "relay_sign_read_state",
             "relay_publish_read_state",

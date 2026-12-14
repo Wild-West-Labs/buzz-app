@@ -579,6 +579,11 @@ export async function connectNativeTransport(
   return {
     ...transport,
     observeRefusal,
+    async sealSharedSecret(service, submission) {
+      return eventDto(
+        await invoke("relay_shared_secret_event", { service, submission }),
+      );
+    },
     ...(artifactIncrementalCapability(info)
       ? {
           artifactIncremental: createArtifactIncrementalReader(

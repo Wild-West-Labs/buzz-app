@@ -90,6 +90,21 @@ export function createPluginManager(
     () =>
       configuration.status === "loading" ||
       (configuration.status === "recovery" && !configuration.canReset),
+    (plugin) => {
+      const policy = configuration.status === "ready" && configuration.managed;
+      return !!(
+        policy &&
+        policy.status === "ready" &&
+        policy.signed &&
+        policy.plugins.some(
+          (entry) =>
+            entry.state === "current" &&
+            entry.id === plugin.manifest.id &&
+            "url" in entry &&
+            entry.sha256 === plugin.revision,
+        )
+      );
+    },
   );
   let busy = false;
   let catalogPending = false;

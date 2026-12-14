@@ -14,3 +14,11 @@ export function bundledContribution(entry: object) {
   entries.add(entry);
 }
 export const isBundledContribution = (entry: object) => entries.has(entry);
+
+// The predicate reads the current signed distributor policy on each use.
+const managedOwners = new WeakMap<object, () => boolean>();
+export function managedOwner(owner: object, allowed: () => boolean) {
+  managedOwners.set(owner, allowed);
+}
+export const isManagedOwner = (owner: object) =>
+  managedOwners.get(owner)?.() === true;
