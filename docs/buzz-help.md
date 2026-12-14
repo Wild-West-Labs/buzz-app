@@ -63,6 +63,13 @@ if that desktop app is up and running.
   schedule or webhook.
 - **Plugins** add features, pages, settings and agent tools.
 
+## Private secret requests
+
+An agent can ask its owner for a named secret in a conversation. In Buzz
+Desktop, check the name and requesting agent on the card, then enter the
+value in its masked field. The agent's runtime can use the value once within
+10 minutes. After sending, wait for the agent to confirm it finished.
+
 ## Where things are
 
 - **Left nav**: the icons at the top of the far left switch between

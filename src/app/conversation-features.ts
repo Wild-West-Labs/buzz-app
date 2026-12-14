@@ -5,6 +5,7 @@ import mentionsManifest from "../bundled/mentions/manifest.json";
 import * as mentions from "../bundled/mentions";
 import { PLUGIN_REQUEST_REVIEWER } from "../plugins/review-access";
 import * as pluginRequests from "./plugin-request-feature";
+import * as secretRequests from "./secret-request-feature";
 
 // Host-owned features use the shared contribution lifecycle, without catalog
 // entries or saved enablement. Keep their keys for composer and huddle consumers.
@@ -19,5 +20,14 @@ export const conversationFeatures: readonly BundledPlugin[] = [
       description: "Review agents' plugin requests in their conversations.",
     },
     module: pluginRequests,
+  },
+  {
+    manifest: {
+      id: "buzz.secret-requests",
+      name: "Private secret requests",
+      apiVersion: 1,
+      description: "Enter a named secret for an agent in its conversation.",
+    },
+    module: secretRequests,
   },
 ];
