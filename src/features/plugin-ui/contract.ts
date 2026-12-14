@@ -40,6 +40,7 @@ export type PluginInputProps = Readonly<{
   disabled?: boolean | undefined;
   readOnly?: boolean | undefined;
   maxLength?: number | undefined;
+  autoComplete?: "off" | undefined;
   /** Needed only outside a `Field`, which labels its control. */
   "aria-label"?: string | undefined;
 }>;
@@ -121,7 +122,16 @@ export type PluginMenuProps = Readonly<
   )
 >;
 
+export type PluginIconButtonProps = Readonly<{
+  icon: "lock";
+  "aria-label": string;
+  disabled?: boolean | undefined;
+  onClick: () => void;
+}>;
+
 export type PluginUi = Readonly<{
+  /** A host-styled composer-sized control. Older hosts may omit it. */
+  IconButton?: ((props: PluginIconButtonProps) => ReactElement) | undefined;
   Button: (props: PluginButtonProps) => ReactElement;
   Input: (props: PluginInputProps) => ReactElement;
   Field: (props: PluginFieldProps) => ReactElement;
