@@ -669,6 +669,7 @@ test("local previews stay interactive during eager upload and removal collapses 
   });
   await server.listen();
   try {
+    await warmUp(server, "/tests/fixtures/relay-composer.html");
     await page.goto(
       `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/relay-composer.html?attachments&uploadRequests`,
     );
