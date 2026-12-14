@@ -255,7 +255,10 @@ jobs:
           else
             pnpm tauri signer sign --app-version "$VERSION" "$archive"
           fi
-          test -s "$archive" && test -s "$archive.sig" || { echo "::error::Updater signing failed"; exit 1; }
+          if [[ ! -s "$archive" || ! -s "$archive.sig" ]]; then
+            echo "::error::Updater signing failed"
+            exit 1
+          fi
           (cd release-assets && shasum -a 256 ./*.dmg ./*.tar.gz > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
@@ -403,7 +406,10 @@ jobs:
           else
             pnpm tauri signer sign --app-version "$VERSION" "$installer"
           fi
-          test -s "$installer" && test -s "$installer.sig" || { echo "::error::Windows updater signing failed"; exit 1; }
+          if [[ ! -s "$installer" || ! -s "$installer.sig" ]]; then
+            echo "::error::Windows updater signing failed"
+            exit 1
+          fi
           (cd release-assets && sha256sum ./*.exe > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
