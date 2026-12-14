@@ -1,4 +1,5 @@
 import type { ActionStatusRow } from "./action-status";
+import type { SecretRequest } from "./secret-request";
 import type { ForwardSnapshot } from "./forwarded-message";
 import type { VerifiedProfile } from "./verified-profile";
 import type { ReadFilter } from "./events";
@@ -185,6 +186,8 @@ export type ChannelMessage = Readonly<{
   /** Signed `plugin-request` tag: an agent's plugin change request, by id.
    * Untrusted display metadata; the device that holds the request decides. */
   pluginRequest?: Readonly<{ id: string }>;
+  /** Public request metadata signed by the original message's author. */
+  secretRequest?: SecretRequest;
   huddle?: Readonly<{
     room: string;
     state: "started" | "ended";

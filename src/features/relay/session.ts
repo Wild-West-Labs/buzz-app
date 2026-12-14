@@ -124,12 +124,18 @@ import { attemptEnded } from "./withdraw";
 import type { ReadTransport } from "./transport";
 import type { LiveGlobal, LiveSnapshot, LiveSubscription } from "./live";
 import {
+  eventDto,
   hasTag,
   type ReadFilter,
   type RelayEvent,
   type EventData,
 } from "./events";
 import { accessOnce, eventVisibility } from "./event-access";
+import {
+  isSecretCiphertext,
+  SECRET_SUBMISSION_KIND,
+  type SecretRequest,
+} from "./secret-request";
 import { isTransientFailure, ReadError, readErrorKind } from "./errors";
 import {
   PublishRejected,
@@ -2925,6 +2931,42 @@ export function createRelaySession(
       return () => {
         listeners.delete(listener);
       };
+    },
+    /** Private submission uses the live socket only. It never enters the message outbox. */
+    async publishSecretSubmission(
+      sealed: unknown,
+      channelId: string,
+      request: SecretRequest,
+    ) {
+      const channel = channels.queries
+        .list()
+        .channels.find((item) => item.id === channelId);
+      if (
+        closed ||
+        !channel?.viewerMembership?.joined ||
+        channel.cached ||
+        channel.readOnly ||
+        channel.archived ||
+        !traffic?.publish ||
+        !canReadRemote(channelId) ||
+        !channels.canWrite(channelId) ||
+        liveSnapshot.status !== "connected"
+      )
+        throw new Error("Private delivery requires a live connection");
+      const event = eventDto(sealed);
+      if (
+        request.expires * 1000 <= Date.now() ||
+        event.kind !== SECRET_SUBMISSION_KIND ||
+        !isSecretCiphertext(event.content) ||
+        event.pubkey !== transport?.viewer ||
+        event.pubkey !== request.submitter ||
+        JSON.stringify(event.tags) !== JSON.stringify([["p", request.delivery]])
+      )
+        throw new Error("Invalid private submission");
+      await traffic.publish(
+        event,
+        AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]),
+      );
     },
     typing: {
       ...typing.capability,

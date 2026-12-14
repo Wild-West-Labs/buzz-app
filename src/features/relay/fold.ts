@@ -8,6 +8,7 @@ import { messageAudience } from "./audience";
 import { relayedFromClaim, relayNotice } from "./relayed-from";
 import { threadTitleClaim } from "./thread-title";
 import { pluginRequestId } from "./plugin-request";
+import { readSecretRequest } from "./secret-request";
 import { emojiTags } from "./emoji";
 import { objectBody } from "./body";
 import { huddleRoom } from "../huddle/lifecycle";
@@ -430,6 +431,7 @@ export function foldMessages(
         ? safeMessageUrl(mediaTargets[0]?.[1] ?? "")
         : undefined;
     const pluginRequest = pluginRequestId(event);
+    const secretRequest = edits.length === 0 && readSecretRequest(event);
     const summary = parseSummary(summaries.get(event.id));
     const pending = includeReplies
       ? []
@@ -516,6 +518,7 @@ export function foldMessages(
           ? { notice: "execution-failure" as const }
           : {}),
         ...(pluginRequest ? { pluginRequest: { id: pluginRequest } } : {}),
+        ...(secretRequest ? { secretRequest } : {}),
         ...(event.kind === 40008
           ? {
               diff: Object.freeze({

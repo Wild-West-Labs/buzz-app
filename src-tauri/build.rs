@@ -144,6 +144,7 @@ fn main() {
             "relay_publish_thread_follows",
             "relay_http",
             "relay_http_cancel",
+            "relay_seal_secret",
             "relay_verify_signatures",
             "relay_workflow_runs",
             "relay_admin_discover",

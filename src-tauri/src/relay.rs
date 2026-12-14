@@ -36,6 +36,8 @@ pub(crate) use media_cache::MediaCache;
 pub(crate) use media_cache::DIR as MEDIA_CACHE_DIR;
 pub(crate) mod media_preparation;
 mod media_spool;
+mod secret_request;
+pub(crate) use secret_request::relay_seal_secret;
 mod reminders;
 pub(crate) use reminders::{relay_decode_reminders, relay_sign_reminder};
 mod upload_spool;

@@ -1,6 +1,8 @@
+import { encrypt, getConversationKey } from "nostr-tools/nip44";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "./session";
 import type { LiveCallbacks } from "./live";
+import { SECRET_SUBMISSION_KIND } from "./secret-request";
 import { keypair, roster, signed, scriptedTransport } from "./testing";
 
 afterEach(() => vi.useRealTimers());
@@ -469,3 +471,57 @@ it.each(["none", "cache", "access", "dispose"] as const)(
     expect(vi.getTimerCount()).toBe(0);
   },
 );
+
+it("publishes a sealed private submission on the live socket with no channel routing or outbox entry", async () => {
+  const h = sender();
+  const delivery = keypair().pubkey;
+  const request = {
+    name: "TEST_SECRET",
+    submitter: h.viewer.pubkey,
+    delivery,
+    expires: Math.floor(Date.now() / 1000) + 60,
+    attestation: [],
+  };
+  const ciphertext = encrypt(
+    "dummy fixture value",
+    getConversationKey(h.viewer.secret, delivery),
+  );
+  const template = {
+    kind: SECRET_SUBMISSION_KIND,
+    content: ciphertext,
+    tags: [["p", delivery]],
+  };
+  try {
+    const submit = h.owner.session.publishSecretSubmission;
+    const sealed = signed(h.viewer, template);
+    await expect(submit(sealed, "other-channel", request)).rejects.toThrow();
+    await expect(
+      submit(
+        signed(h.viewer, {
+          ...template,
+          tags: [...template.tags, ["h", "dm"]],
+        }),
+        "dm",
+        request,
+      ),
+    ).rejects.toThrow();
+    await expect(
+      submit(
+        signed(h.viewer, {
+          ...template,
+          content: "dummy fixture value",
+        }),
+        "dm",
+        request,
+      ),
+    ).rejects.toThrow();
+    await submit(sealed, "dm", request);
+    expect(h.publish.mock.calls.map(([event]) => event.id)).toEqual([
+      sealed.id,
+    ]);
+    expect(h.owner.session.outbox?.snapshot()).toEqual([]);
+    expect(h.durable).not.toHaveBeenCalled();
+  } finally {
+    h.owner.dispose();
+  }
+});
