@@ -2,6 +2,7 @@
 // Encryption and signing stay in the host; this owner sees only decoded intent.
 import { retryRead } from "./read-retry";
 import type { ReadFilter, RelayEvent } from "./events";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export const REMINDER_KIND = 30300;
 
@@ -23,6 +24,8 @@ export type Reminder = Readonly<{
   status: ReminderStatus;
   target?: ReminderTarget;
   note?: string;
+  /** A saved item's label id, such as `reply`; absent when unlabeled. */
+  label?: string;
 }>;
 export type RemindersState = Readonly<{
   status: "loading" | "ready" | "error";
@@ -41,6 +44,7 @@ export type ReminderIntent = Readonly<{
     target?: ReminderTarget;
     note?: string;
     status: ReminderStatus;
+    label?: string;
   }>;
 }>;
 /** Purpose-bound host codec: decode only own 30300s, sign only reminder intent. */
@@ -73,6 +77,9 @@ export function parseNotBefore(raw: string | undefined): number | undefined {
 }
 
 const text = (value: unknown): value is string => typeof value === "string";
+/** Mirrors the native validator: 1-64 of `a-z`, `0-9` and `-`. */
+export const isLabelId = (value: unknown): value is string =>
+  text(value) && /^[a-z0-9-]{1,64}$/.test(value);
 
 /** Off-shape plaintext fails closed, as NIP-ER requires. */
 export function parseReminder(
@@ -87,6 +94,7 @@ export function parseReminder(
   if (status !== "pending" && status !== "done" && status !== "cancelled")
     return undefined;
   if (data.note !== undefined && !text(data.note)) return undefined;
+  if (data.label !== undefined && !isLabelId(data.label)) return undefined;
   let target: ReminderTarget | undefined;
   if (data.target !== undefined) {
     const t = data.target as Record<string, unknown> | null;
@@ -118,6 +126,7 @@ export function parseReminder(
     ...(notBefore !== undefined ? { notBefore } : {}),
     ...(target ? { target } : {}),
     ...(text(data.note) ? { note: data.note } : {}),
+    ...(isLabelId(data.label) ? { label: data.label } : {}),
   });
 }
 
@@ -180,7 +189,7 @@ export function createReminders(options: {
     state = Object.freeze({
       ...next,
       hydrated,
-      reminders: Object.freeze([...heads.values()]),
+      reminders: freezeArray([...heads.values()]),
     });
     for (const listener of listeners) listener();
   };
@@ -260,6 +269,8 @@ export function createReminders(options: {
     ...(current.target ? { target: current.target } : {}),
     ...(current.note !== undefined ? { note: current.note } : {}),
     status,
+    // Edits keep a label this build does not write yet.
+    ...(current.label !== undefined ? { label: current.label } : {}),
   });
   const capability: Reminders = Object.freeze({
     snapshot: () => state,

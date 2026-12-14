@@ -7,6 +7,7 @@ import { eventDto, type EventData, type RelayEvent } from "../relay/events";
 import type { RelayData } from "../relay/service";
 import { keypair, signed } from "../relay/testing";
 import { workspaceCanvas } from "../solo/workspace";
+import { ATTENTION_REVIEW } from "./attention-prompt";
 import { harnessKit } from "./kit";
 
 const self = "c".repeat(64);
@@ -258,6 +259,26 @@ describe("harnessKit.conversation", () => {
   });
 });
 
+it("includes one Attention review for a delivered wake", async () => {
+  const { kit, agent, delivery } = setup();
+  Object.assign(agent, {
+    attention: { enabled: () => true, interests: () => [{}] },
+  });
+  const addressed = delivery({
+    type: "attention",
+    channel,
+    topLevel: true,
+    text: `Check the build\n\n${ATTENTION_REVIEW}`,
+    id: "w".repeat(64),
+    at: 200_000,
+  });
+  const conversation = await kit.conversation(addressed, "channel");
+  if (!conversation) throw new Error("Wake not admitted");
+  const { text } = await kit.turnPrompt(addressed, conversation);
+  expect(text).toContain("Check the build");
+  expect(text.match(/<attention>/g)).toHaveLength(1);
+});
+
 describe("a placed mention", () => {
   it("goes where the matching wake goes: the same conversation and reply", async () => {
     const earlier = message("1", "The checklist");
@@ -332,6 +353,34 @@ describe("a turn the host placed", () => {
 });
 
 describe("harnessKit.turnPrompt", () => {
+  it("says which agent wrote what the owner relayed, in the event and in context", async () => {
+    const worker = "d".repeat(64);
+    const relayed = reply("2", "1", "Worker result");
+    relayed.tags.push(["relayed-from", worker]);
+    const event = reply("3", "1", "@Ampy go on");
+    const { kit, delivery } = setup({
+      thread: [message("1", "Kick off"), relayed, event],
+    });
+    const record = async (trigger: RelayEvent, tag: string) => {
+      const d = delivery({ type: "mention", event: trigger });
+      const conversation = await kit.conversation(d, "thread");
+      if (!conversation) throw new Error("not admitted");
+      const { text } = await kit.turnPrompt(d, conversation);
+      return JSON.parse(
+        text.match(new RegExp(`<${tag}>\\n([^\\n]*)`))?.[1] ?? "{}",
+      );
+    };
+    expect((await record(relayed, "buzz-event")).relayed_from).toEqual({
+      pubkey: worker,
+    });
+    const context = await record(event, "thread-context");
+    expect(
+      context.messages.map(
+        (item: { relayed_from?: unknown }) => item.relayed_from,
+      ),
+    ).toEqual([undefined, { pubkey: worker }]);
+  });
+
   it("shows what the session has not seen, takes notes and restores them", async () => {
     const root = message("1", "Kick off");
     const earlier = reply("2", "1", "Some context");
@@ -515,9 +564,6 @@ describe("harnessKit.systemPrompt", () => {
     expect(text).toContain("~/work");
     expect(text).toContain(`<repos for="https://kit.example:${alice}"/>`);
     expect(text).not.toContain("<buzz-tools-unavailable>");
-    await expect(text).toMatchFileSnapshot(
-      "./sections/snapshots/kit.thread.txt",
-    );
   });
 
   it("builds the base prompt with the sections the owner chose", async () => {

@@ -40,13 +40,16 @@ export function nextDelay(reminders: readonly Reminder[], now: number) {
 }
 
 const pendingIds = new WeakMap<RemindersState, ReadonlySet<string>>();
-/** Message ids with a pending reminder, derived once per reminders snapshot. */
+/** Message ids with a pending reminder, derived once per reminders snapshot.
+ * An undated saved item is pending too, but has no reminder to mark. */
 export function pendingMessageIds(state: RemindersState) {
   let ids = pendingIds.get(state);
   if (!ids) {
     ids = new Set(
       state.reminders.flatMap((reminder) =>
-        reminder.status === "pending" && reminder.target
+        reminder.status === "pending" &&
+        reminder.notBefore !== undefined &&
+        reminder.target
           ? [reminder.target.eventId]
           : [],
       ),
@@ -116,11 +119,16 @@ export const TIME_PRESETS: readonly TimePreset[] = [
   },
 ];
 
+const localDateString = (day: Date) =>
+  `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}-${String(day.getDate()).padStart(2, "0")}`;
+
 /** Today as local `YYYY-MM-DD`, for the custom date input. */
-export function todayDateString() {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-}
+export const todayDateString = () => localDateString(new Date());
+
+/** The custom fields start at the next 9am, so they open valid. */
+export const CUSTOM_DEFAULT_TIME = "09:00";
+export const customDefaultDate = () =>
+  localDateString(new Date(nextDayAt9am(0) * 1000));
 
 /** A strictly future local date and time in unix seconds, or null. */
 export function parseCustomDateTime(date: string, time: string) {

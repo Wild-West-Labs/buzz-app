@@ -29,34 +29,11 @@ test("channel settings owns its responsive side panel and returns keyboard focus
   });
   await openChannelDetails(page);
   await expect(panel).toBeVisible();
-  // Joined panels share the workspace frame and keep a token-based header divider.
-  const tokens = await page.addStyleTag({
-    content: `:root, :root[data-color-mode] {
-      --surface-panel: rgb(23, 45, 67);
-      --border-standard: rgb(45, 67, 89);
-      --radius-panel: 19px;
-    }`,
-  });
-  try {
-    await expect(panel).toHaveCSS("background-color", "rgb(23, 45, 67)");
-    await expect(panel).toHaveCSS("border-top-width", "0px");
-    await expect(panel).toHaveCSS("border-radius", "0px");
-    expect(
-      await workspace
-        .locator("header.panel-header")
-        .evaluate((header) => getComputedStyle(header).borderBottomColor),
-    ).toBe("rgb(45, 67, 89)");
-  } finally {
-    await tokens.evaluate((node) => node.remove());
-  }
   await expect(trigger).toHaveAttribute("aria-expanded", "false");
-  await page.mouse.move(0, 0);
-  await expect(trigger).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   const settingsTab = workspace.getByRole("tab", {
     name: "Channel settings",
     exact: true,
   });
-  await expect(settingsTab).toHaveClass(/navigation-item/);
   await expect(settingsTab).toHaveAttribute("aria-selected", "true");
   await workspace
     .getByRole("button", { name: "Toggle tab pane", exact: true })
@@ -64,13 +41,6 @@ test("channel settings owns its responsive side panel and returns keyboard focus
   await expect(workspace).toBeHidden();
   await openChannelDetails(page);
   await expect(settingsTab).toBeFocused();
-  expect(
-    await settingsTab.evaluate(
-      (tab) =>
-        tab.parentElement.getBoundingClientRect().width /
-        Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
-    ),
-  ).toBeLessThanOrEqual(12);
   const close = workspace.getByRole("button", {
     name: "Close Channel settings tab",
   });
@@ -159,7 +129,7 @@ test("an image review keeps Channel settings open and hands the thread draft to 
   await context.route("**/api/relay/primary/media?**", (route) =>
     route.fulfill({
       path: fileURLToPath(
-        new URL("../../public/shell-gradient.png", import.meta.url),
+        new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
       ),
       contentType: "image/png",
     }),

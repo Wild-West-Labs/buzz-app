@@ -32,7 +32,7 @@ import {
 import { withMentionedIds } from "../../features/messages/PreviewText";
 import { activityConversation, useActivityMutes } from "./useActivityMutes";
 import {
-  useChannelList,
+  useChannelRoster,
   useProfileGeneration,
   useRelayConnection,
 } from "../../features/relay/react";
@@ -58,6 +58,7 @@ import {
   EnvelopeIcon,
   EnvelopeOpenIcon,
 } from "../../shared/design-system/icons";
+import { LoadStatusIndicator } from "../../shared/LoadStatusIndicator";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import {
   ContextMenuRoot,
@@ -279,6 +280,7 @@ export function InboxView({ tabs: Tabs, ...props }: InboxViewProps) {
       scope={props.session.scope}
       label="Activity"
       icon={<BellIcon size="1rem" />}
+      navigation={props.navigation}
       // Opening reveals a conversation; reading is earned as it is seen.
       visits={false}
     >
@@ -301,7 +303,14 @@ function InboxList({
   isOpen(target: PageTabTarget): boolean;
 }) {
   const previewId = useId();
-  const list = useChannelList(session.channels);
+  const list = useChannelRoster(session.channels);
+  // This page shows activity from every conversation: hear it at once.
+  useEffect(() => session.foreground?.(), [session]);
+  // Rows and filters look channels up by id on every render.
+  const channelById = useMemo(
+    () => new Map(list.channels.map((channel) => [channel.id, channel])),
+    [list.channels],
+  );
   const muted = useActivityMutes(session);
   const inbox = useSyncExternalStore(
     session.unread.subscribeInbox,
@@ -495,10 +504,7 @@ function InboxList({
         matchesActivity(
           item,
           activity,
-          list.channels.some(
-            (channel) =>
-              channel.id === item.channelId && channel.channelType === "dm",
-          ),
+          channelById.get(item.channelId)?.channelType === "dm",
         ),
     )
     .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
@@ -519,11 +525,13 @@ function InboxList({
   const selectedId =
     selected?.id ?? (selectedReaction ? selectedTarget?.reaction : undefined);
   // A room reclassified as a Huddle belongs to its Huddle composer, not Inbox.
-  const selectedRetired = list.channels.some(
-    (channel) =>
-      channel.id === selectedTarget?.channelId &&
-      (channel.archived || channel.huddle || channel.metadataPending),
-  );
+  const selectedChannel =
+    selectedTarget && channelById.get(selectedTarget.channelId);
+  const selectedRetired =
+    !!selectedChannel &&
+    (selectedChannel.archived ||
+      selectedChannel.huddle ||
+      selectedChannel.metadataPending);
   useEffect(() => {
     if (
       selectedTarget &&
@@ -575,10 +583,7 @@ function InboxList({
   const activityReactions = reactionFeed.items.filter(
     (item) =>
       !muted.has(item.channelId) ||
-      list.channels.some(
-        (channel) =>
-          channel.id === item.channelId && channel.channelType === "dm",
-      ),
+      channelById.get(item.channelId)?.channelType === "dm",
   );
   const candidateIds = [
     ...activityItems.slice(0, 50).map((item) => item.authorId),
@@ -683,18 +688,14 @@ function InboxList({
   const profileKey = withMentionedIds(
     [
       ...authorIds,
-      ...reactionItems.slice(0, 50).flatMap((item) =>
-        rowProfileIds(
-          {},
-          list.channels.find((entry) => entry.id === item.channelId),
+      ...reactionItems
+        .slice(0, 50)
+        .flatMap((item) => rowProfileIds({}, channelById.get(item.channelId))),
+      ...visible
+        .slice(0, 50)
+        .flatMap((item) =>
+          rowProfileIds(item, channelById.get(item.channelId)),
         ),
-      ),
-      ...visible.slice(0, 50).flatMap((item) =>
-        rowProfileIds(
-          item,
-          list.channels.find((entry) => entry.id === item.channelId),
-        ),
-      ),
     ],
     [
       ...reactionItems.slice(0, 50).map((item) => item.message),
@@ -987,9 +988,12 @@ function InboxList({
   useLayoutEffect(() => {
     if (!retryFocus.current) return;
     retryFocus.current = false;
-    if (failure || pending || document.activeElement !== document.body) return;
+    // Refresh leaves while its read runs: move focus in the commit that
+    // removes it, before the page falls back to its tab.
+    if (failure || document.activeElement !== document.body) return;
     focusToolbar();
-  }, [failure, pending, focusToolbar]);
+  });
+  const stale = inbox.freshness === "stale";
   const filtered =
     activity !== "all" || senderFilter !== "everyone" || unreadOnly;
   // Nothing unread anywhere: say so, rather than suggest a filter hid it.
@@ -1015,13 +1019,41 @@ function InboxList({
         }
         status={
           <div className={styles.refreshSlot}>
-            {loading && (
+            {failure ? (
+              <LoadStatusIndicator
+                key="failure"
+                className={styles.refreshIndicator}
+                state="error"
+                label="Retry activity"
+                reason={failure}
+                pending={pending}
+                buttonRef={retryButton}
+                onRetry={retry}
+              />
+            ) : loading ? (
               <span
                 className={`${styles.refreshStatus} text-caption text-subtle`}
                 role="status"
               >
                 Checking recent activity…
               </span>
+            ) : (
+              (stale || inbox.status === "idle" || feed.status === "idle") && (
+                <LoadStatusIndicator
+                  key="refresh"
+                  className={styles.refreshIndicator}
+                  state={stale ? "reconnecting" : "idle"}
+                  label="Refresh"
+                  reason={
+                    stale
+                      ? "Reconnecting. Activity refreshes when the connection is back."
+                      : "Check recent activity"
+                  }
+                  pending={pending}
+                  buttonRef={retryButton}
+                  onRetry={() => refresh()}
+                />
+              )
             )}
           </div>
         }
@@ -1030,14 +1062,6 @@ function InboxList({
   );
   return (
     <div data-buzz-ui="" className={styles.page}>
-      {failure && (
-        <div className={styles.notice} role="alert">
-          <p className="text-body">{failure}</p>
-          <Button ref={retryButton} size="sm" loading={pending} onClick={retry}>
-            Retry activity
-          </Button>
-        </div>
-      )}
       <div ref={workspace} className={styles.workspace}>
         <div className={styles.listPane}>
           {toolbar}
@@ -1058,38 +1082,6 @@ function InboxList({
               });
             }}
           >
-            {inbox.freshness === "stale" && !failure && (
-              <div className={styles.notice} role="status">
-                <span className="text-body text-subtle">
-                  Showing retained activity.
-                </span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  loading={pending}
-                  onClick={() => refresh()}
-                >
-                  Refresh
-                </Button>
-              </div>
-            )}
-            {(inbox.status === "idle" || feed.status === "idle") &&
-              !loading &&
-              !failure && (
-                <div className={styles.notice} role="status">
-                  <span className="text-body text-subtle">
-                    Check recent activity.
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    loading={pending}
-                    onClick={() => refresh()}
-                  >
-                    Refresh
-                  </Button>
-                </div>
-              )}
             {!rows.length &&
               (inbox.status === "ready" || feed.status === "ready") &&
               !loading &&
@@ -1158,9 +1150,7 @@ function InboxList({
                         session={session}
                         profiles={profiles}
                         name={name}
-                        channel={list.channels.find(
-                          (channel) => channel.id === item.channelId,
-                        )}
+                        channel={channelById.get(item.channelId)}
                         selected={selectedId === item.id}
                         onClick={() => {
                           const target: PageTabTarget = {
@@ -1173,9 +1163,7 @@ function InboxList({
                                 }),
                                 thread: !!item.message.threadRootId,
                               },
-                              list.channels.find(
-                                (channel) => channel.id === item.channelId,
-                              ),
+                              channelById.get(item.channelId),
                             ),
                             messageId: item.message.id,
                           };
@@ -1204,9 +1192,7 @@ function InboxList({
                   );
                 }
                 const item = row.item;
-                const channel = list.channels.find(
-                  (candidate) => candidate.id === item.channelId,
-                );
+                const channel = channelById.get(item.channelId);
                 const identity = rowIdentity(item, channel, profiles, name);
                 const { sender, context } = identity;
                 const unread = hasUnread(item);

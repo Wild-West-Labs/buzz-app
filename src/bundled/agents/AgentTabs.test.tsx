@@ -23,7 +23,6 @@ function DraftSettings({
   save,
   settingsSection,
   settingsHost,
-  settingsContent,
 }: AgentViewProps<{ reply: string }>) {
   const form = useId();
   const [value, setValue] = useState(agent.config.reply);
@@ -55,7 +54,6 @@ function DraftSettings({
         />
       </label>
       {error && <p role="alert">{error}</p>}
-      {settingsSection !== "identity" && settingsContent}
       <AgentSaveButton
         form={form}
         disabled={
@@ -459,49 +457,6 @@ it.each(["here", "hosted"] as const)(
   },
 );
 
-it("leaves History out of the agent page tabs", () => {
-  const agent: Agent = {
-    key: "a".repeat(64),
-    pubkey: "a".repeat(64),
-    name: "Ada",
-    place: "here",
-    type: "test",
-    owner: "c".repeat(64),
-    relay: "wss://example.com",
-    config: {},
-    attention: {},
-    skipped: {},
-    timers: {},
-    attentionEnabled: true,
-  };
-  const history = { read: async () => [], sides: [], revise: vi.fn() };
-  render(
-    <AgentTabs
-      agents={
-        {
-          save: vi.fn(),
-          configHistory: () => history,
-          addedTabs: () => [],
-          registerTab: () => {},
-          controlAttention: () => {},
-          snapshot: () => ({ agents: [agent] }),
-          subscribe: () => () => {},
-        } as unknown as Agents
-      }
-      agent={agent}
-      type={undefined}
-      channels={[]}
-      memories={undefined}
-      settingsHost={{ typeControl: () => <p>Provider</p> }}
-      settingsContent={<p>Agent settings</p>}
-    />,
-    { wrapper: ToastProvider },
-  );
-  expect(
-    screen.queryByRole("tab", { name: "History" }),
-  ).not.toBeInTheDocument();
-});
-
 it("places plugin tabs after Activity and before Settings", () => {
   const { props } = editingFixture(true);
   const Page = () => <p />;
@@ -684,3 +639,12 @@ it.each([false, true])(
     ).toBeEnabled();
   },
 );
+
+it("shows the host's rows once, on Settings, for a type without split settings", async () => {
+  const user = userEvent.setup();
+  const { props } = editingFixture(false);
+  render(<AgentTabs {...props} />);
+  expect(screen.queryByText("Agent settings")).toBeNull();
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
+  expect(screen.getAllByText("Agent settings")).toHaveLength(1);
+});

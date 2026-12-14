@@ -1,5 +1,5 @@
 /** Only the URLs `nativeMediaUrl` emits: convertFileSrc(relayMediaUrl,
- * "buzz-media"), optionally with the `channel` that shows the image. */
+ * "buzz-media"), optionally with a cache policy for the image. */
 export function isNativeMediaSource(source: string): boolean {
   try {
     const url = new URL(source);
@@ -11,7 +11,10 @@ export function isNativeMediaSource(source: string): boolean {
       url.port ||
       url.username ||
       url.password ||
-      [...url.searchParams.keys()].some((key) => key !== "channel") ||
+      [...url.searchParams].some(
+        ([key, value]) =>
+          key !== "channel" && (key !== "cache" || value !== "no-store"),
+      ) ||
       url.hash
     )
       return false;
@@ -38,13 +41,11 @@ export function isNativeMediaSource(source: string): boolean {
 export function isProxySource(source: string): boolean {
   try {
     const hasWindow = typeof window !== "undefined";
-    const url = new URL(
-      source,
-      hasWindow ? window.location.href : "https://app.test",
-    );
+    const base = hasWindow ? window.location.href : "https://app.test";
+    const url = new URL(source, base);
     const sameOrigin =
-      source.startsWith("/") ||
-      (hasWindow && url.origin === window.location.origin);
+      url.origin === new URL(base).origin &&
+      (hasWindow || source.startsWith("/"));
     return (
       sameOrigin &&
       url.pathname.startsWith("/api/relay") &&

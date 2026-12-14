@@ -41,6 +41,7 @@ test.beforeEach(async ({ page }) => {
 const systemCount = (page) =>
   page.evaluate(() => window.notificationEvents.length);
 async function settings(page) {
+  await page.waitForFunction(() => !!window.fixtureNavigation);
   expect(
     await page.evaluate(() =>
       window.fixtureNavigation.open({
@@ -214,10 +215,8 @@ test("explicit Allow releases the first fresh alert; master off preserves catego
   await ready(page, app);
   await page.evaluate(() => {
     window.Notification.permission = "default";
+    window.dispatchEvent(new Event("focus"));
   });
-  await page
-    .getByRole("button", { name: "Check permission", exact: true })
-    .click();
   const row = liveMessage(app, "Permission wait");
   await observed(page, row.id);
   expect(await systemCount(page)).toBe(0);
@@ -242,7 +241,7 @@ test("explicit Allow releases the first fresh alert; master off preserves catego
 });
 
 // Layout and real focus retention need an engine; Vitest covers check ordering.
-test("keyboard permission check keeps focus and geometry while busy", async ({
+test("keyboard permission check keeps focus and geometry while busy, then hands it to Desktop alerts", async ({
   page,
   app,
 }) => {
@@ -250,14 +249,15 @@ test("keyboard permission check keeps focus and geometry while busy", async ({
   await ready(page, app);
   const status = page.locator("#setting-delivery").getByRole("status");
   await expect(status).toHaveCount(0);
+  await page.evaluate(() => {
+    window.Notification.permission = "denied";
+    window.dispatchEvent(new Event("focus"));
+  });
   const button = page.getByRole("button", {
     name: "Check permission",
     exact: true,
   });
   const before = await button.boundingBox();
-  await page.evaluate(() => {
-    window.Notification.permission = "denied";
-  });
   await button.focus();
   await pauseClock(page, 1_000);
   await page.keyboard.press("Enter");
@@ -274,6 +274,15 @@ test("keyboard permission check keeps focus and geometry while busy", async ({
   await expect(status).toHaveText(
     "Notifications are off. Turn them on in your browser or system settings.",
   );
+  await page.evaluate(() => {
+    window.Notification.permission = "granted";
+  });
+  await page.keyboard.press("Enter");
+  await page.clock.runFor(500);
+  await expect(status).toHaveCount(0);
+  await expect(
+    page.getByRole("switch", { name: "Desktop alerts", exact: true }),
+  ).toBeFocused();
 });
 
 test("a fully visible incoming row stays quiet without publishing read intent", async ({
@@ -403,7 +412,7 @@ test("a fully visible incoming row stays quiet without publishing read intent", 
 });
 
 for (const kind of ["mention", "thread reply"]) {
-  test(`live ${kind} notification focuses its exact row in the normal conversation, then ordinary dwell reads it`, async ({
+  test(`live ${kind} notification reveals its exact row and focuses the composer, then ordinary dwell reads it`, async ({
     page,
     app,
   }) => {
@@ -452,8 +461,19 @@ for (const kind of ["mention", "thread reply"]) {
       exact: true,
     });
     const row = surface.locator(`[data-message-id="${incoming.id}"]`);
-    await expect(row).toBeFocused();
     await expect(row).toBeVisible();
+    // The alert opens ready to reply: a thread reply in the thread's box.
+    await expect(
+      page.getByRole("textbox", {
+        name: root ? "Reply to thread" : "Message #Beta",
+        exact: true,
+      }),
+    ).toBeFocused();
+    // Focus no longer reads the message, so a status region reads its author
+    // and text, as the alert did.
+    await expect(
+      page.getByRole("status").filter({ hasText: `Selected ${kind}` }),
+    ).toHaveText(`${incoming.pubkey.slice(0, 10)}: Selected ${kind}`);
     await expect(row.locator("strong").filter({ hasText: kind })).toHaveText(
       kind,
     );
@@ -513,6 +533,28 @@ for (const kind of ["mention", "thread reply"]) {
         ),
       )
       .toBe(false);
+    // Another alert for the conversation already shown, as a repeat Solo
+    // timer wake sends, is a new opening: it takes focus back to the reply box.
+    const reply = page.getByRole("textbox", {
+      name: root ? "Reply to thread" : "Message #Beta",
+      exact: true,
+    });
+    await row.click();
+    await expect(reply).not.toBeFocused();
+    const shown = await page.evaluate(
+      () => window.fixtureNavigation.snapshot().entry,
+    );
+    expect(
+      await page.evaluate(
+        (target) =>
+          window.fixtureNavigation.open(target, { focus: "composer" }),
+        shown.target,
+      ),
+    ).toEqual({ status: "opened" });
+    expect(
+      await page.evaluate(() => window.fixtureNavigation.snapshot().entry.id),
+    ).toBe(shown.id);
+    await expect(reply).toBeFocused();
     if (!root) {
       // Fractional reflow must not leave the last row clipped at maximum scroll.
       await row.evaluate((element) => {
@@ -535,6 +577,136 @@ for (const kind of ["mention", "thread reply"]) {
     }
   });
 }
+
+for (const [kind, input] of [
+  ["mention", "click"],
+  ["thread reply", "click"],
+  ["thread reply", "Tab"],
+]) {
+  test(`${input} while an alerted ${kind} loads keeps focus where the person put it`, async ({
+    page,
+    app,
+  }) => {
+    const root =
+      kind === "thread reply"
+        ? app.append("primary", "beta", "My prior thread", false)
+        : undefined;
+    await ready(page, app);
+    const incoming = liveMessage(app, `Held ${kind}`, {
+      mentioned: !root,
+      replyTo: root?.id,
+    });
+    await expect.poll(() => systemCount(page)).toBe(1);
+    // Hold message reads so the opening cannot place its message yet.
+    app.relay.holdContent();
+    const reply = page.getByRole("textbox", {
+      name: root ? "Reply to thread" : "Message #Beta",
+      exact: true,
+    });
+    try {
+      await page.evaluate(() => window.notificationEvents[0].onclick());
+      await expect(page.getByText("Loading messages…").first()).toBeAttached();
+      expect(
+        await page.evaluate(() => window.fixtureNavigation.snapshot().status),
+      ).toBe("opening");
+      // A live thread reply's thread is ready at once, so only the channel's
+      // history waits; the channel composer must wait for its message.
+      if (!root) await expect(reply).not.toBeFocused();
+      // The person moves focus while the message loads.
+      if (input === "click")
+        await page
+          .getByRole("region", { name: "Channel history", exact: true })
+          .click();
+      else await page.keyboard.press("Tab");
+      await page.evaluate(() => {
+        document.activeElement?.setAttribute("data-chosen-focus", "");
+      });
+    } finally {
+      app.relay.releaseContent();
+    }
+    await expect(
+      page
+        .getByRole("region", {
+          name: root ? "Thread messages" : "Channel message history",
+          exact: true,
+        })
+        .locator(`[data-message-id="${incoming.id}"]`),
+    ).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.fixtureNavigation.snapshot().status),
+      )
+      .toBe("opened");
+    await expect(reply).toBeVisible();
+    await expect(reply).not.toBeFocused();
+    if (root)
+      // Placing the thread can move the control they used, which returns
+      // focus to the page's tab; the opening itself takes none.
+      await expect(
+        page
+          .getByRole("region", { name: "Thread messages", exact: true })
+          .locator(`[data-message-id="${incoming.id}"]`),
+      ).not.toBeFocused();
+    else
+      expect(
+        await page.evaluate(() =>
+          document.activeElement?.hasAttribute("data-chosen-focus"),
+        ),
+      ).toBe(true);
+    // Focus stayed with the person, so nothing is read out over it.
+    await expect(
+      page.getByRole("status").filter({ hasText: `Held ${kind}` }),
+    ).toHaveCount(0);
+  });
+}
+
+test.describe("inline thread alerts", () => {
+  test.use({ threadPlacement: "inline" });
+
+  test("a thread reply alert focuses the inline thread's reply box and reads the reply", async ({
+    page,
+    app,
+  }) => {
+    const root = app.append("primary", "beta", "My prior thread", false);
+    await ready(page, app);
+    const incoming = liveMessage(app, "Inline reply", {
+      mentioned: false,
+      replyTo: root.id,
+    });
+    await expect.poll(() => systemCount(page)).toBe(1);
+    await page.evaluate(() => window.notificationEvents[0].onclick());
+    const thread = page.getByRole("dialog", { name: "Thread", exact: true });
+    const row = thread.locator(`[data-message-id="${incoming.id}"]`);
+    await expect(row).toBeVisible();
+    const reply = thread.getByRole("textbox", {
+      name: "Reply to thread",
+      exact: true,
+    });
+    await expect(reply).toBeFocused();
+    await expect(
+      page.getByRole("status").filter({ hasText: "Inline reply" }),
+    ).toHaveText(`${incoming.pubkey.slice(0, 10)}: Inline reply`);
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.fixtureNavigation.snapshot().status),
+      )
+      .toBe("opened");
+    // The same alert again is a new opening: focus goes back to the box.
+    await row.click();
+    await expect(reply).not.toBeFocused();
+    const shown = await page.evaluate(
+      () => window.fixtureNavigation.snapshot().entry,
+    );
+    expect(
+      await page.evaluate(
+        (target) =>
+          window.fixtureNavigation.open(target, { focus: "composer" }),
+        shown.target,
+      ),
+    ).toEqual({ status: "opened" });
+    await expect(reply).toBeFocused();
+  });
+});
 
 test("an installed producer shares policy and OS click navigation, including after producer disable", async ({
   page,
@@ -599,9 +771,7 @@ test("asynchronous browser display failure reaches Settings once without redeliv
       };
     }),
   ).toEqual({ closed: true, click: null, error: null, close: null });
-  await page
-    .getByRole("button", { name: "Check permission", exact: true })
-    .click();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await page.clock.runFor(100);
   expect(await systemCount(page)).toBe(1);
 });
