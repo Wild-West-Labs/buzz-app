@@ -233,6 +233,7 @@ it("lists the host-owned features' real manifests on the plugin manager's snapsh
     ["buzz.emoji", "Emoji"],
     ["buzz.mentions", "Mentions"],
     ["buzz.plugin-requests", "Plugin requests"],
+    ["buzz.secret-requests", "Private secret requests"],
   ]);
 });
 
