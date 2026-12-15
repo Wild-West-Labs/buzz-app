@@ -1,5 +1,5 @@
-import type { RelayEvent } from "./events";
-import type { LiveSubscription } from "./live";
+import type { RelayEvent } from "./events.ts";
+import type { LiveSubscription } from "./live.ts";
 
 export const SHARED_SECRET_RECEIPT = 24973;
 const REQUEST = 24972;
