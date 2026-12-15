@@ -36,7 +36,7 @@ on:
 
 concurrency:
   group: doodle-macos-release-${{ github.event_name == 'pull_request' && github.ref || 'publish' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -89,11 +89,13 @@ jobs:
         run: |
           set -euo pipefail
           pnpm tauri signer generate --ci --password '' --write-keys "$RUNNER_TEMP/doodle-rehearsal.key"
+          # A repeated-byte string can be compiled into a fill instead of stored literally.
+          signer=$(node --input-type=module -e 'import { generateSecretKey, getPublicKey } from "nostr-tools"; console.log(getPublicKey(generateSecretKey()))')
           {
             echo "BUZZ_UPDATER_PUBLIC_KEY=$(tr -d '\r\n' < "$RUNNER_TEMP/doodle-rehearsal.key.pub")"
             echo "BUZZ_UPDATER_ENDPOINT=https://example.invalid/doodle-feed/latest.json"
             echo "BUZZ_BUILD_MANAGED_PLUGINS_URL=https://example.invalid/managed-plugins.json"
-            echo "BUZZ_BUILD_MANAGED_PLUGINS_SIGNER=1111111111111111111111111111111111111111111111111111111111111111"
+            echo "BUZZ_BUILD_MANAGED_PLUGINS_SIGNER=$signer"
           } >> "$GITHUB_ENV"
 
       - name: Compute monotonic fork version and updater config
@@ -349,11 +351,13 @@ jobs:
         run: |
           set -euo pipefail
           pnpm tauri signer generate --ci --password '' --write-keys "$RUNNER_TEMP/doodle-rehearsal.key"
+          # A repeated-byte string can be compiled into a fill instead of stored literally.
+          signer=$(node --input-type=module -e 'import { generateSecretKey, getPublicKey } from "nostr-tools"; console.log(getPublicKey(generateSecretKey()))')
           {
             echo "BUZZ_UPDATER_PUBLIC_KEY=$(tr -d '\r\n' < "$RUNNER_TEMP/doodle-rehearsal.key.pub")"
             echo "BUZZ_UPDATER_ENDPOINT=https://example.invalid/doodle-feed/latest.json"
             echo "BUZZ_BUILD_MANAGED_PLUGINS_URL=https://example.invalid/managed-plugins.json"
-            echo "BUZZ_BUILD_MANAGED_PLUGINS_SIGNER=1111111111111111111111111111111111111111111111111111111111111111"
+            echo "BUZZ_BUILD_MANAGED_PLUGINS_SIGNER=$signer"
           } >> "$GITHUB_ENV"
 
       - name: Compute monotonic fork version and updater config
