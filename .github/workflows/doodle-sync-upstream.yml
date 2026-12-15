@@ -2,7 +2,7 @@ name: Sync upstream block/buzz-app (stable)
 
 # Tracks block/buzz-app's latest stable `desktop-vX.Y.Z` release tag (skipping
 # `-beta.*` and `-preview.*`), rebases the thin `doodle` patch stack cleanly on
-# top, verifies focused tests, and triggers a fresh signed macOS release.
+# top, verifies focused tests, and ensures a fresh signed desktop release runs.
 on:
   schedule:
     - cron: "0 12 * * *"
@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
   actions: write
 
 jobs:
@@ -26,13 +26,12 @@ jobs:
         with:
           ref: doodle
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Fetch upstream stable tags and rebase doodle onto latest desktop-vX.Y.Z
-        id: rebase
+      - name: Fetch upstream stable tags and prepare mirrored main
+        id: fetch
         run: |
           set -euo pipefail
-          git config user.name "doodle-agents"
-          git config user.email "355983462+doodle-agents@users.noreply.github.com"
           git remote add upstream https://github.com/block/buzz-app.git
           git fetch upstream main --tags
           git fetch origin --tags
@@ -41,10 +40,60 @@ jobs:
           test -n "$latest_tag" || { echo "::error::No stable desktop-vX.Y.Z tag found"; exit 1; }
           target_sha=$(git rev-list -n 1 "$latest_tag")
 
-          # Mirror upstream/main on fork main and push the latest stable tag to origin.
-          git checkout -B main upstream/main
-          git push origin main
-          git push origin "refs/tags/$latest_tag:refs/tags/$latest_tag"
+          # Prepare fork main mirror without checking out upstream/main into the worktree.
+          git branch -f main upstream/main
+
+          echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
+          echo "target_sha=$target_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Push mirrored main branch and latest stable tag
+        env:
+          BUZZ_UPSTREAM_SYNC_TOKEN: ${{ secrets.BUZZ_UPSTREAM_SYNC_TOKEN }}
+          LATEST_TAG: ${{ steps.fetch.outputs.latest_tag }}
+        run: |
+          set -euo pipefail
+          test -n "${BUZZ_UPSTREAM_SYNC_TOKEN:-}" || {
+            echo "::error::Set repository secret BUZZ_UPSTREAM_SYNC_TOKEN with repo and workflow scopes"
+            exit 1
+          }
+          [[ "$LATEST_TAG" =~ ^desktop-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Unexpected stable tag format: $LATEST_TAG"
+            exit 1
+          }
+          origin_url=$(git remote get-url --push origin)
+          [[ "$origin_url" =~ ^https://github\.com/Wild-West-Labs/buzz-app(\.git)?$ ]] || {
+            echo "::error::Unexpected origin push URL: $origin_url"
+            exit 1
+          }
+
+          askpass=$(mktemp "${RUNNER_TEMP:-/tmp}/doodle-sync-askpass.XXXXXX")
+          trap 'rm -f "$askpass"' EXIT
+          chmod 700 "$askpass"
+          cat <<'EOF' > "$askpass"
+          #!/usr/bin/env bash
+          case "${1:-}" in
+            Username*"'https://github.com'"*) printf '%s\n' "x-access-token" ;;
+            Password*"'https://x-access-token@github.com'"*|Password*"'https://github.com'"*) printf '%s\n' "$BUZZ_UPSTREAM_SYNC_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" \
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
+              push origin refs/heads/main:refs/heads/main
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" \
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
+              push origin "refs/tags/${LATEST_TAG}:refs/tags/${LATEST_TAG}"
+
+      - name: Rebase doodle onto latest desktop-vX.Y.Z
+        id: rebase
+        env:
+          LATEST_TAG: ${{ steps.fetch.outputs.latest_tag }}
+          TARGET_SHA: ${{ steps.fetch.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "doodle-agents"
+          git config user.email "355983462+doodle-agents@users.noreply.github.com"
 
           git checkout doodle
           old_doodle=$(git rev-parse HEAD)
@@ -54,22 +103,24 @@ jobs:
             current_base_sha=$(git rev-list -n 1 "$current_base")
           fi
 
-          if [[ "$current_base_sha" == "$target_sha" ]]; then
+          if [[ "$current_base_sha" == "$TARGET_SHA" ]]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Already based on latest stable tag $latest_tag ($target_sha)."
+            echo "Already based on latest stable tag $LATEST_TAG ($TARGET_SHA)."
             exit 0
           fi
 
           if [[ -n "$current_base_sha" ]]; then
-            git rebase --onto "$target_sha" "$current_base_sha" doodle
+            git rebase --onto "$TARGET_SHA" "$current_base_sha" doodle
           else
-            git rebase "$target_sha" doodle
+            git rebase "$TARGET_SHA" doodle
           fi
 
           new_doodle=$(git rev-parse HEAD)
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          echo "tag=$latest_tag" >> "$GITHUB_OUTPUT"
-          echo "Rebased doodle onto $latest_tag: ${old_doodle:0:9} -> ${new_doodle:0:9}"
+          echo "tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          echo "old_doodle=$old_doodle" >> "$GITHUB_OUTPUT"
+          echo "new_doodle=$new_doodle" >> "$GITHUB_OUTPUT"
+          echo "Rebased doodle onto $LATEST_TAG: ${old_doodle:0:9} -> ${new_doodle:0:9}"
 
       - uses: ./.github/actions/setup
         if: steps.rebase.outputs.changed == 'true'
@@ -81,10 +132,64 @@ jobs:
           ./bin/pnpm exec vitest run src/features/agents/service.test.ts -t "hosted type"
           ./bin/pnpm exec vitest run src/features/agents/react.test.tsx
 
-      - name: Push rebased doodle branch and trigger macOS release
+      - name: Push rebased doodle branch
+        if: steps.rebase.outputs.changed == 'true'
+        env:
+          BUZZ_UPSTREAM_SYNC_TOKEN: ${{ secrets.BUZZ_UPSTREAM_SYNC_TOKEN }}
+          OLD_DOODLE: ${{ steps.rebase.outputs.old_doodle }}
+        run: |
+          set -euo pipefail
+          test -n "${BUZZ_UPSTREAM_SYNC_TOKEN:-}" || {
+            echo "::error::Set repository secret BUZZ_UPSTREAM_SYNC_TOKEN with repo and workflow scopes"
+            exit 1
+          }
+          [[ "$OLD_DOODLE" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Unexpected old_doodle SHA: $OLD_DOODLE"
+            exit 1
+          }
+          origin_url=$(git remote get-url --push origin)
+          [[ "$origin_url" =~ ^https://github\.com/Wild-West-Labs/buzz-app(\.git)?$ ]] || {
+            echo "::error::Unexpected origin push URL: $origin_url"
+            exit 1
+          }
+
+          askpass=$(mktemp "${RUNNER_TEMP:-/tmp}/doodle-sync-askpass.XXXXXX")
+          trap 'rm -f "$askpass"' EXIT
+          chmod 700 "$askpass"
+          cat <<'EOF' > "$askpass"
+          #!/usr/bin/env bash
+          case "${1:-}" in
+            Username*"'https://github.com'"*) printf '%s\n' "x-access-token" ;;
+            Password*"'https://x-access-token@github.com'"*|Password*"'https://github.com'"*) printf '%s\n' "$BUZZ_UPSTREAM_SYNC_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" \
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
+              push --force-with-lease="refs/heads/doodle:${OLD_DOODLE}" origin refs/heads/doodle:refs/heads/doodle
+
+      - name: Trigger desktop release if not already started by push
         if: steps.rebase.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          NEW_DOODLE: ${{ steps.rebase.outputs.new_doodle }}
         run: |
-          git push --force-with-lease origin doodle
+          set -euo pipefail
+          [[ "$NEW_DOODLE" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::Unexpected new_doodle SHA: $NEW_DOODLE"
+            exit 1
+          }
+
+          # A PAT push to `doodle` already triggers `doodle-macos-release.yml` on
+          # push when release-tracked paths change; avoid queuing a duplicate build.
+          for _ in 1 2 3 4 5; do
+            existing=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/doodle-macos-release.yml/runs?head_sha=${NEW_DOODLE}&event=push&per_page=1" --jq '.workflow_runs | length')
+            if [[ "$existing" -gt 0 ]]; then
+              echo "doodle-macos-release.yml already triggered by push for ${NEW_DOODLE:0:9}; skipping duplicate dispatch."
+              exit 0
+            fi
+            sleep 3
+          done
+
           gh workflow run doodle-macos-release.yml --ref doodle
