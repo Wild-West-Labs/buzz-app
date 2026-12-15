@@ -2,7 +2,7 @@ import type { Context, Fiber } from "@deepseek-ai/cordis";
 import type { PluginModule } from "./api";
 import type { PluginInfo } from "./types";
 import { withTimeout } from "./timeout.ts";
-import { bundledOwner, issuedOwner } from "./provenance";
+import { bundledOwner, issuedOwner, managedOwner } from "./provenance";
 import type {} from "./status";
 
 export type PluginState = {
@@ -42,6 +42,7 @@ export class PluginRuntime {
     timeoutMs = 10_000,
     /** Whether the manager is still reading which plugins to run. */
     configuring = () => false,
+    private readonly managed = (_plugin: PluginInfo) => false,
   ) {
     this.root = root;
     this.load = load;
@@ -189,6 +190,12 @@ export class PluginRuntime {
             entry.plugin.manifest.host?.deviceSettingWrites === true,
         }),
       );
+      if (entry.plugin.source === "external") {
+        managedOwner(
+          owner,
+          () => !entry.cancelled && !entry.failed && this.managed(entry.plugin),
+        );
+      }
       // The loader runs only the host's own module for a bundled source.
       const scope = this.root.extend({
         pluginOwner:

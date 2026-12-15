@@ -1,3 +1,4 @@
+import type { SharedSecretSigner } from "./shared-secret";
 import { isAdminAddition } from "../channel-members/administration-protocol.ts";
 import type { ArtifactIncrementalReader } from "./artifact-incremental-reader.ts";
 import {
@@ -194,6 +195,7 @@ export interface ReadTransport {
   readonly writeSidebarSort?: SidebarSortMutator;
   readonly writeSidebarFilter?: SidebarFilterMutator;
   readonly readState?: ReadStateHost;
+  readonly sealSharedSecret?: SharedSecretSigner;
   /** The relay serves `/buzz/v1` read state (NIP-11 `buzz_v1` version 2). */
   readonly activityApi?: ActivityApiHost;
   /** Purpose-bound NIP-ER codec; never a general NIP-44 or signing primitive. */

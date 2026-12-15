@@ -24,6 +24,7 @@ export function bundledContribution(entry: object) {
   entries.add(entry);
 }
 export const isBundledContribution = (entry: object) => entries.has(entry);
+
 /** Marks a renderer component only the host may read. The conversation's
  * message registry leaves a bundled entry with this component out of what it
  * gives non-bundled callers. A plugin holding a bundled feature's context
@@ -35,3 +36,11 @@ export function hostOnlyComponent<T extends object>(component: T): T {
 }
 export const isHostOnlyContribution = (entry: { component: object }) =>
   isBundledContribution(entry) && hostOnly.has(entry.component);
+
+// The predicate reads the current signed distributor policy on each use.
+const managedOwners = new WeakMap<object, () => boolean>();
+export function managedOwner(owner: object, allowed: () => boolean) {
+  managedOwners.set(owner, allowed);
+}
+export const isManagedOwner = (owner: object) =>
+  managedOwners.get(owner)?.() === true;

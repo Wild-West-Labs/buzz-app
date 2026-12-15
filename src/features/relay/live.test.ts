@@ -1,3 +1,4 @@
+import { saveSharedSecret } from "./shared-secret";
 import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
 import { getLogger, setLogLevel } from "../developer/logging";
 import {
@@ -7020,6 +7021,93 @@ it("delivers a canonical sidebar event through the emitted wire into the real se
     expect(decode).toHaveBeenCalledTimes(2);
   } finally {
     owner.dispose();
+  }
+});
+
+it("requires a pinned, correlated live store signature after transport acknowledgment", async () => {
+  vi.useFakeTimers();
+  const h = setup([]);
+  const store = keypair();
+  function receipt(signer: typeof store, id: string, content: string) {
+    return signed(signer, {
+      kind: 24973,
+      tags: [
+        ["p", h.key.pubkey],
+        ["e", id],
+      ],
+      content,
+      created_at: Math.floor(Date.now() / 1000),
+    });
+  }
+  const requests = () =>
+    h.first.sent.flatMap(([frame, event]) =>
+      frame === "EVENT" ? [event as ReturnType<typeof signed>] : [],
+    );
+  const sendOk = (request: ReturnType<typeof signed>) =>
+    h.first.receive(["OK", request.id, true, ""]);
+  try {
+    await h.first.auth();
+    await vi.advanceTimersByTimeAsync(500);
+    const result = saveSharedSecret(
+      h.owner,
+      async (service, input) =>
+        signed(h.key, {
+          kind: 24972,
+          tags: [
+            ["p", service],
+            ...(input.phase === "save" ? [["e", input.challenge.id]] : []),
+          ],
+          content:
+            input.phase === "save" ? "dummy sealed value" : "a".repeat(64),
+          created_at: Math.floor(Date.now() / 1000),
+        }),
+      h.key.pubkey,
+      store.pubkey,
+      "dummy",
+      "fixture",
+      AbortSignal.timeout(15_000),
+    );
+    const settled = vi.fn();
+    void result.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(500);
+    const sub = h.first
+      .requests()
+      .find((frame) => filtersOf(frame)[0]?.kinds.includes(24973));
+    assert.exists(sub);
+    await h.first.receive(["EOSE", sub[1]]);
+    await vi.advanceTimersByTimeAsync(500);
+    const [challenge] = requests();
+    assert.exists(challenge);
+    await sendOk(challenge);
+    await h.first.receive([
+      "EVENT",
+      sub[1],
+      receipt(store, challenge.id, `challenge:${"a".repeat(64)}`),
+    ]);
+    await vi.advanceTimersByTimeAsync(500);
+    const [, save] = requests();
+    assert.exists(save);
+
+    await sendOk(save);
+    const valid = receipt(store, save.id, "saved");
+    for (const event of [
+      receipt(keypair(), save.id, "saved"),
+      receipt(store, challenge.id, "saved"),
+      { ...valid, sig: "0".repeat(128) },
+    ]) {
+      await h.first.receive(["EVENT", sub[1], event]);
+    }
+    expect(settled).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(requests().slice(1)).toEqual([save, save]);
+    await sendOk(save);
+    await h.first.receive(["EVENT", sub[1], valid]);
+    await expect(result).resolves.toBe("saved");
+    expect(h.callbacks.receive).not.toHaveBeenCalled();
+    expect(h.first.sent).toContainEqual(["CLOSE", sub[1]]);
+  } finally {
+    h.owner.dispose();
   }
 });
 

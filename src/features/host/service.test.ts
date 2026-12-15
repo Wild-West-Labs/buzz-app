@@ -1,3 +1,6 @@
+import { managedOwner } from "../../plugins/provenance";
+import { createRelaySession } from "../relay/session";
+import { sharedSecretWriters } from "../relay/shared-secret";
 import { Context } from "@deepseek-ai/cordis";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -33,6 +36,67 @@ function pluginContext() {
     }),
   };
 }
+
+it("gates the secret writer on signed managed provenance and the selected relay", async () => {
+  const origin = "https://community.test";
+  const recipient = "ab".repeat(32);
+  const viewer = "cd".repeat(32);
+  const root = new Context();
+  const first = createRelaySession(null);
+  const next = createRelaySession(null);
+  let session = first.session;
+  root.provide("relay", {
+    snapshot: () => ({
+      status: "ready",
+      generation: 1,
+      origin,
+      viewer,
+      session,
+    }),
+    subscribe: () => () => {},
+    retry() {},
+    tryAgain() {},
+    disconnect() {},
+    async clearCache() {},
+  });
+  new HostService(root);
+  const owner = { id: "example.plugin", revision: "one" };
+  const write = vi.fn(async () => "saved" as const);
+  sharedSecretWriters.set(first.session, write);
+  let current = true;
+  managedOwner(owner, () => current);
+  try {
+    const unmanaged = root.extend({ pluginOwner: { ...owner } });
+    expect(
+      unmanaged.host.sharedSecretStore?.(origin, recipient),
+    ).toBeUndefined();
+    const scoped = root.extend({ pluginOwner: owner });
+    await scoped
+      .plugin({
+        inject: ["host"],
+        async apply(ctx) {
+          expect(
+            ctx.host.sharedSecretStore?.("https://elsewhere.test", recipient),
+          ).toBeUndefined();
+          const save = ctx.host.sharedSecretStore?.(origin, recipient);
+          expect(save).toBeDefined();
+          await expect(save?.("fixture", "dummy")).resolves.toBe("saved");
+          expect(write).toHaveBeenCalledOnce();
+          current = false;
+          await expect(save?.("fixture", "dummy")).rejects.toThrow();
+          current = true;
+          session = next.session;
+          await expect(save?.("fixture", "dummy")).rejects.toThrow();
+          expect(write).toHaveBeenCalledOnce();
+        },
+      })
+      .await();
+  } finally {
+    await root.fiber.dispose();
+    first.dispose();
+    next.dispose();
+  }
+});
 
 it("prepares a structured NIP-OA proof with the native identity without a community", async () => {
   const identity = "ab".repeat(32);

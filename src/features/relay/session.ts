@@ -1,3 +1,4 @@
+import { saveSharedSecret, sharedSecretWriters } from "./shared-secret";
 import type { LocalAgentSource } from "../agents/local-activity";
 // FOUNDATION: One relay session owns reads, local intent, delivery and shared views.
 import { mergeLegacyWorkspaces } from "./workspace-migration";
@@ -5047,6 +5048,23 @@ export function createRelaySession(
   updateInterests();
   refreshChannelActivity();
 
+  const sealSharedSecret = transport?.sealSharedSecret;
+  const secretViewer = transport?.viewer;
+  if (sealSharedSecret && secretViewer) {
+    sharedSecretWriters.set(session, (service, name, value) => {
+      if (closed || liveSnapshot.status !== "connected" || !traffic)
+        throw new Error("Private relay submission unavailable");
+      return saveSharedSecret(
+        traffic,
+        sealSharedSecret,
+        secretViewer,
+        service,
+        name,
+        value,
+        AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
+      );
+    });
+  }
   return {
     session,
     async restore() {
