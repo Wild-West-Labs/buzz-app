@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   buzzLinkKind,
   buzzLinkTarget,
@@ -259,7 +259,21 @@ it("opens Settings links, an agent type's setup included, without a community", 
     section: "plugins",
   });
 });
+it("opens one plugin's details from a Settings link", () => {
+  const link = "buzz://settings?section=plugins&pluginId=example.notes";
+  const target = {
+    version: 1,
+    kind: "settings",
+    section: "plugins",
+    pluginId: "example.notes",
+  };
+  expect(buzzLinkTarget(link, scope)).toEqual(target);
+  expect(deepLinkStep(link, { selected: null })).toEqual({ open: target });
+});
 it.each([
+  "buzz://settings?pluginId=example.notes",
+  "buzz://settings?section=agents&pluginId=example.notes",
+  "buzz://settings?section=plugins&pluginId=a&pluginId=b",
   "buzz://settings?provider=buzz.claude-code%2Fclaude-code",
   "buzz://settings?section=agents&section=plugins",
   "buzz://settings?section=Agents!",
@@ -392,6 +406,42 @@ it("parses plugin page links into a plugin target bound to the receiving communi
     params: { slug: "hello world", tab: "notes" },
     scope,
   });
+});
+it("sends a link to a retired plugin id to the bundled plugin that replaced it", () => {
+  expect(
+    parseBuzzLink(
+      "buzz://plugin?id=xyz.block.community-marketplace&page=marketplace&route.slug=counter",
+    ),
+  ).toEqual({
+    format: "plugin",
+    pluginId: "buzz.community-marketplace",
+    pageId: "marketplace",
+    params: { slug: "counter" },
+  });
+});
+it("sends a link to an id an organization plugin replaced to that plugin", async () => {
+  vi.resetModules();
+  vi.doMock("../../bundled/org.json", () => ({
+    default: [
+      {
+        manifest: { id: "org.example.cards", name: "Cards", apiVersion: 1 },
+        enabledByDefault: true,
+        replaces: ["org.example.cards", "com.example.cards"],
+      },
+    ],
+  }));
+  try {
+    const { parseBuzzLink: parse } = await import("./buzz-links");
+    for (const id of ["com.example.cards", "org.example.cards"])
+      expect(parse(`buzz://plugin?id=${id}&page=home`)).toEqual({
+        format: "plugin",
+        pluginId: "org.example.cards",
+        pageId: "home",
+      });
+  } finally {
+    vi.doUnmock("../../bundled/org.json");
+    vi.resetModules();
+  }
 });
 it("treats a plugin link that only overflows once scoped as unopenable", () => {
   const params = (last: number) =>

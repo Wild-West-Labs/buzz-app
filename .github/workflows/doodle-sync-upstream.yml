@@ -1,8 +1,9 @@
 name: Sync upstream block/buzz-app (stable)
 
 # Tracks block/buzz-app's latest stable `desktop-vX.Y.Z` release tag (skipping
-# `-beta.*` and `-preview.*`), rebases the thin `doodle` patch stack cleanly on
-# top, verifies focused tests, and ensures a fresh signed desktop release runs.
+# `-beta.*` and `-preview.*`), merges it cleanly into `doodle` without rewriting
+# shared branch history, verifies focused tests, and ensures a fresh signed
+# desktop release runs.
 on:
   schedule:
     - cron: "0 12 * * *"
@@ -85,8 +86,8 @@ jobs:
             git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
               push origin "refs/tags/${LATEST_TAG}:refs/tags/${LATEST_TAG}"
 
-      - name: Rebase doodle onto latest desktop-vX.Y.Z
-        id: rebase
+      - name: Merge latest desktop-vX.Y.Z into doodle
+        id: sync
         env:
           LATEST_TAG: ${{ steps.fetch.outputs.latest_tag }}
           TARGET_SHA: ${{ steps.fetch.outputs.target_sha }}
@@ -97,54 +98,42 @@ jobs:
 
           git checkout doodle
           old_doodle=$(git rev-parse HEAD)
-          current_base=$(git tag --merged HEAD -l 'desktop-v*' | grep -E '^desktop-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
-          current_base_sha=""
-          if [[ -n "$current_base" ]]; then
-            current_base_sha=$(git rev-list -n 1 "$current_base")
-          fi
-
-          if [[ "$current_base_sha" == "$TARGET_SHA" ]]; then
+          if git merge-base --is-ancestor "$TARGET_SHA" HEAD; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Already based on latest stable tag $LATEST_TAG ($TARGET_SHA)."
+            echo "Already contains latest stable tag $LATEST_TAG ($TARGET_SHA)."
             exit 0
           fi
 
-          if [[ -n "$current_base_sha" ]]; then
-            git rebase --onto "$TARGET_SHA" "$current_base_sha" doodle
-          else
-            git rebase "$TARGET_SHA" doodle
-          fi
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false \
+            merge --no-edit --no-ff --signoff \
+              -m "Merge upstream ${LATEST_TAG} into doodle" \
+              "$TARGET_SHA"
 
           new_doodle=$(git rev-parse HEAD)
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
           echo "old_doodle=$old_doodle" >> "$GITHUB_OUTPUT"
           echo "new_doodle=$new_doodle" >> "$GITHUB_OUTPUT"
-          echo "Rebased doodle onto $LATEST_TAG: ${old_doodle:0:9} -> ${new_doodle:0:9}"
+          echo "Merged $LATEST_TAG into doodle: ${old_doodle:0:9} -> ${new_doodle:0:9}"
 
       - uses: ./.github/actions/setup
-        if: steps.rebase.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true'
 
       - name: Verify focused patch tests and types
-        if: steps.rebase.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true'
         run: |
           ./bin/pnpm exec tsc --noEmit
           ./bin/pnpm exec vitest run src/features/agents/service.test.ts -t "hosted type"
           ./bin/pnpm exec vitest run src/features/agents/react.test.tsx
 
-      - name: Push rebased doodle branch
-        if: steps.rebase.outputs.changed == 'true'
+      - name: Push updated doodle branch
+        if: steps.sync.outputs.changed == 'true'
         env:
           BUZZ_UPSTREAM_SYNC_TOKEN: ${{ secrets.BUZZ_UPSTREAM_SYNC_TOKEN }}
-          OLD_DOODLE: ${{ steps.rebase.outputs.old_doodle }}
         run: |
           set -euo pipefail
           test -n "${BUZZ_UPSTREAM_SYNC_TOKEN:-}" || {
             echo "::error::Set repository secret BUZZ_UPSTREAM_SYNC_TOKEN with repo and workflow scopes"
-            exit 1
-          }
-          [[ "$OLD_DOODLE" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "::error::Unexpected old_doodle SHA: $OLD_DOODLE"
             exit 1
           }
           origin_url=$(git remote get-url --push origin)
@@ -167,13 +156,13 @@ jobs:
 
           GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" \
             git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c credential.helper= \
-              push --force-with-lease="refs/heads/doodle:${OLD_DOODLE}" origin refs/heads/doodle:refs/heads/doodle
+              push origin refs/heads/doodle:refs/heads/doodle
 
       - name: Trigger desktop release if not already started by push
-        if: steps.rebase.outputs.changed == 'true'
+        if: steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          NEW_DOODLE: ${{ steps.rebase.outputs.new_doodle }}
+          NEW_DOODLE: ${{ steps.sync.outputs.new_doodle }}
         run: |
           set -euo pipefail
           [[ "$NEW_DOODLE" =~ ^[0-9a-f]{40}$ ]] || {

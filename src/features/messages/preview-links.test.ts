@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { scanMarkdown } from "../relay/message-content";
 import { preparedMarkdown } from "./markdown-preparation";
-import { previewLinks } from "./preview-links";
+import { previewCards, previewLinks } from "./preview-links";
 
 vi.mock("../relay/message-content", async (actual) => {
   const module = await actual<typeof import("../relay/message-content")>();
@@ -77,5 +77,18 @@ describe("previewLinks", () => {
     expect(preparedMarkdown(content).kind).toBe("markdown");
     expect(previewLinks(content)).toEqual(["https://example.com/once"]);
     expect(scanMarkdown).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("previewCards", () => {
+  it("names the position of a labeled link and skips one in angle brackets", () => {
+    expect(
+      previewCards(
+        'See [docs](https://a.example/), [quiet](<https://b.example/>) and [titled](https://c.example/ "C")',
+      ),
+    ).toEqual([
+      { url: "https://a.example/", at: 4 },
+      { url: "https://c.example/", at: undefined },
+    ]);
   });
 });

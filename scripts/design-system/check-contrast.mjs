@@ -200,6 +200,7 @@ const PAIRS = [
   // Small status/count badges on a selected row keep their own readable pair.
   ["--text-row-selected-detail", "--surface-row-selected-detail"],
   ["--text-dock-count", "--surface-dock-count"],
+  ["--text-corner-count", "--surface-corner-count"],
   ["--text-subtle", "--affordance-popover-selected"],
   ...["control", "control-hover", "control-pressed", "selected"].map(
     (state) => ["--text-standard", `--affordance-floating-${state}`],
@@ -555,11 +556,13 @@ const accentFamilies = [
 ];
 const ACCENT_PAIRS = [
   ["--text-dock-count", "--surface-dock-count"],
+  ["--text-corner-count", "--surface-corner-count"],
   ["--text-on-selection", "--surface-text-selection"],
   ["--text-on-selection-own", "--surface-text-selection-own"],
   ["--text-sidebar-selected", "--surface-sidebar-selected"],
   ["--text-sidebar-hover", "--affordance-sidebar-hover"],
   ["--text-message-link", "--surface-message"],
+  ["--text-unread-divider", "--surface-panel"],
   ["--text-standard", "--surface-message"],
   ["--text-navigation-selected", "--surface-navigation-selected"],
   ["--text-navigation-selected", "--bg-chrome-selected"],

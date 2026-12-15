@@ -32,6 +32,8 @@ export type Shortcuts = {
   register(shortcut: Shortcut): void;
   snapshot(): readonly RegisteredShortcut[];
   subscribe(listener: () => void): () => void;
+  /** Observes ordinary Reload Buzz without consuming it; absent on older hosts. */
+  onReload?(listener: () => void | Promise<void>): () => void;
 };
 /** Device-local user rebinds, keyed by host id or namespaced contribution key. */
 export type BindingOverrides = {
@@ -78,6 +80,8 @@ function runShortcut(shortcut: Shortcut) {
 }
 export class ShortcutsService extends Service implements Shortcuts {
   private readonly contributions;
+  private readonly reloadObservers;
+  private nextReloadObserver = 0;
   private readonly hostBindings = new Map<string, HostShortcut>();
   private readonly hostListeners = new Set<() => void>();
   private hostReady: readonly HostShortcut[] = Object.freeze([]);
@@ -90,6 +94,10 @@ export class ShortcutsService extends Service implements Shortcuts {
   ) {
     super(ctx, "shortcuts");
     this.contributions = createContributions<NormalizedShortcut>(ctx);
+    this.reloadObservers = createContributions<{
+      id: string;
+      listener: () => void | Promise<void>;
+    }>(ctx);
     const apple = /Mac|iPhone|iPad/.test(host?.navigator.platform ?? "");
     // The effective chord is resolved at match time, so a rebind never requires
     // re-registration and survives plugin disable/enable. Anything that is not
@@ -107,25 +115,40 @@ export class ShortcutsService extends Service implements Shortcuts {
         event.getModifierState("AltGraph")
       )
         return;
+      // Match registered bindings before inspecting the DOM: ordinary typing
+      // rarely matches a chord, so avoid full-document modal queries,
+      // composedPath scans and contribution sorting on every keystroke.
+      let reserved: HostShortcut | undefined;
+      for (const shortcut of this.hostBindings.values()) {
+        if (
+          shortcut.local ||
+          !matches(bindingsFor(shortcut, shortcut.id), event, apple)
+        )
+          continue;
+        if (!reserved) reserved = shortcut;
+        if (isBindingList(overrides?.resolve(shortcut.id))) {
+          reserved = shortcut;
+          break;
+        }
+      }
+      let matchingContributions:
+        | ReturnType<typeof this.contributions.snapshot>[number][]
+        | undefined;
+      if (!reserved) {
+        for (const shortcut of this.contributions.snapshot()) {
+          if (matches(bindingsFor(shortcut, shortcut.key), event, apple)) {
+            if (!matchingContributions) matchingContributions = [shortcut];
+            else matchingContributions.push(shortcut);
+          }
+        }
+        if (!matchingContributions) return;
+      }
       const editable = inEditable(event);
       const modal =
         modalOpen() ||
         event
           .composedPath()
           .some((target) => (target as Element).matches?.(MODAL));
-      const eligible = (shortcut: Shortcut) =>
-        eligibleIn(shortcut, editable, modal);
-      // Host chords are reserved even while unavailable (e.g. Settings behind a modal).
-      // A chord the user assigned outranks a default that later claims it.
-      const hostMatches = [...this.hostBindings.values()].filter(
-        (shortcut) =>
-          !shortcut.local &&
-          matches(bindingsFor(shortcut, shortcut.id), event, apple),
-      );
-      const reserved =
-        hostMatches.find((shortcut) =>
-          isBindingList(overrides?.resolve(shortcut.id)),
-        ) ?? hostMatches[0];
       const shortcut = reserved
         ? eligibleIn(
             reserved,
@@ -135,13 +158,9 @@ export class ShortcutsService extends Service implements Shortcuts {
           )
           ? reserved
           : undefined
-        : [...this.contributions.snapshot()]
-            .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-            .find(
-              (shortcut) =>
-                matches(bindingsFor(shortcut, shortcut.key), event, apple) &&
-                eligible(shortcut),
-            );
+        : matchingContributions
+            ?.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+            .find((candidate) => eligibleIn(candidate, editable, modal));
       if (!shortcut) return;
       event.preventDefault();
       if (event.repeat && !shortcut.repeat) return;
@@ -190,6 +209,29 @@ export class ShortcutsService extends Service implements Shortcuts {
   subscribe = (listener: () => void) => this.contributions.subscribe(listener);
   register(shortcut: Shortcut) {
     this.contributions.register(this.ctx, normalizeShortcut(shortcut));
+  }
+  onReload(listener: () => void | Promise<void>): () => void {
+    if (typeof listener !== "function")
+      throw new TypeError("Reload observer must be a function");
+    return this.reloadObservers.register(this.ctx, {
+      id: String(this.nextReloadObserver++),
+      listener,
+    });
+  }
+  /** Host composition only: queue observers without delaying ordinary dispatch. */
+  notifyReload() {
+    for (const entry of this.reloadObservers.snapshot()) {
+      void Promise.resolve()
+        .then(() => {
+          // A plugin can disable, reload or unregister before this microtask runs.
+          if (!this.reloadObservers.snapshot().includes(entry)) return;
+          const listener = entry.listener;
+          return listener();
+        })
+        .catch((error) =>
+          console.error(`Reload observer failed: ${entry.pluginId}`, error),
+        );
+    }
   }
   /** Host composition only; not part of the injected plugin contract. */
   registerHost(shortcut: HostShortcutDefinition, { local = false } = {}) {
