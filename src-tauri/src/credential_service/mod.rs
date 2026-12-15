@@ -83,10 +83,14 @@ const METHODS: [&str; 9] = [
 
 #[derive(Clone)]
 pub(crate) struct CredentialService(Arc<Inner>);
+type RelayArtifactLimits =
+    Mutex<HashMap<String, Arc<tokio::sync::Mutex<Option<(Instant, Option<u64>)>>>>>;
+
 struct Inner {
     agents: AppAgentHost,
     instance: String,
     endpoint: OnceCell<String>,
+    artifact_limits: RelayArtifactLimits,
     /// By the SHA-256 of their token, so a lookup reveals nothing of it.
     callers: Mutex<HashMap<[u8; 32], Caller>>,
     /// Paired tools act as the human: its key and its NIP-FI session.
@@ -190,6 +194,26 @@ impl Drop for Releasing {
 }
 
 impl CredentialService {
+    pub(crate) fn open_community(&self) -> Result<url::Url, String> {
+        let relay = self
+            .0
+            .pairings
+            .active()
+            .map_err(|failure| failure.message)?;
+        if !self
+            .0
+            .pairings
+            .saved(&relay)
+            .map_err(|failure| failure.message)?
+        {
+            return Err("The open community is not saved in Buzz".into());
+        }
+        let origin = relay
+            .strip_prefix("wss://")
+            .ok_or("Open an HTTPS community")?;
+        crate::relay::origin(&format!("https://{origin}"))
+    }
+
     pub(crate) fn new(
         agents: AppAgentHost,
         instance: String,
@@ -202,6 +226,7 @@ impl CredentialService {
             agents,
             instance,
             endpoint: OnceCell::new(),
+            artifact_limits: Mutex::default(),
             callers: Mutex::default(),
             identity,
             session,
@@ -554,6 +579,33 @@ impl CredentialService {
         Ok(bound)
     }
 
+    async fn artifact_limit(&self, relay: &str) -> Result<Option<u64>, Failure> {
+        let origin = relay.replacen("wss://", "https://", 1);
+        let entry = self
+            .0
+            .artifact_limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(origin.clone())
+            .or_default()
+            .clone();
+        let mut cached = entry.lock().await;
+        if let Some((expires, limit)) = *cached {
+            if Instant::now() < expires {
+                return Ok(limit);
+            }
+        }
+        let info = crate::relay::relay_info(&origin)
+            .await
+            .map_err(Failure::unavailable)?;
+        let limit = info
+            .pointer("/limitation/max_message_length")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|limit| *limit > 0);
+        *cached = Some((Instant::now() + Duration::from_secs(60), limit));
+        Ok(limit)
+    }
+
     async fn call(
         &self,
         caller: &Bound,
@@ -571,6 +623,7 @@ impl CredentialService {
                 let event = Unsigned::parse(event, &caller.pubkey)?;
                 permitted(&event, &caller.relay)?;
                 let (agent, key) = key().await.map_err(Failure::unavailable)?;
+                let artifact = event.kind == 45010;
                 let signed = agent
                     .sign_built(
                         &key,
@@ -580,6 +633,14 @@ impl CredentialService {
                         event.created_at,
                     )
                     .map_err(|error| Failure::new("invalid_request", &error))?;
+                if artifact {
+                    if let Some(limit) = self.artifact_limit(&caller.relay).await? {
+                        let frame = serde_json::json!(["EVENT", &signed]).to_string();
+                        if frame.len() as u64 > limit {
+                            return Err(Failure::new("invalid_request", "Event is too large"));
+                        }
+                    }
+                }
                 Ok(signed.to_string())
             }
             ("nip44_encrypt", [peer, plaintext]) => {

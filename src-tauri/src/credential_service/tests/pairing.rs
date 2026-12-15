@@ -229,6 +229,30 @@ async fn a_pairing_without_a_relay_uses_the_open_community() {
 }
 
 #[tokio::test]
+async fn a_signed_plugin_request_uses_only_the_saved_open_community() {
+    let fixture = fixture();
+    let pairings = &fixture.service.0.pairings;
+    pairings
+        .set_communities(vec!["https://relay.example".into()])
+        .await;
+    assert!(fixture.service.open_community().is_err());
+    pairings.set_active(Some("https://relay.example".into()));
+    assert_eq!(
+        fixture.service.open_community().unwrap().as_str(),
+        "https://relay.example/",
+    );
+    pairings.set_active(Some("https://other.example".into()));
+    assert!(fixture.service.open_community().is_err());
+    pairings
+        .set_communities(vec!["https://other.example".into()])
+        .await;
+    assert_eq!(
+        fixture.service.open_community().unwrap().as_str(),
+        "https://other.example/",
+    );
+}
+
+#[tokio::test]
 async fn bad_pairing_parameters_never_reach_the_page() {
     let fixture = fixture();
     for params in [
@@ -543,6 +567,15 @@ async fn a_paired_token_signs_a_canvas_within_the_canvas_bounds() {
         .to_string();
     let reply = ask(&fixture, &token, "sign_event", &[&framed]).await;
     assert_eq!(error(&reply), (StatusCode::BAD_REQUEST, "invalid_request"));
+    let artifact_bytes = buzz_agent_controller::ARTIFACT_CONTENT_BYTES;
+    let artifact = sign(45010, "a".repeat(artifact_bytes));
+    let reply = ask(&fixture, &token, "sign_event", &[&artifact]).await;
+    assert_eq!(reply.0, StatusCode::OK, "{}", reply.1);
+    for content in ["a".repeat(artifact_bytes + 1), "\"".repeat(artifact_bytes)] {
+        let artifact = sign(45010, content);
+        let reply = ask(&fixture, &token, "sign_event", &[&artifact]).await;
+        assert_eq!(error(&reply), (StatusCode::BAD_REQUEST, "invalid_request"));
+    }
     // Every other kind keeps the default bound.
     let message = sign(9, "a".repeat(100 * 1024));
     let reply = ask(&fixture, &token, "sign_event", &[&message]).await;
