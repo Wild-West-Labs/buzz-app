@@ -200,10 +200,14 @@ impl CredentialService {
             .pairings
             .active()
             .map_err(|failure| failure.message)?;
-        self.0
+        if !self
+            .0
             .pairings
             .saved(&relay)
-            .map_err(|failure| failure.message)?;
+            .map_err(|failure| failure.message)?
+        {
+            return Err("The open community is not saved in Buzz".into());
+        }
         let origin = relay
             .strip_prefix("wss://")
             .ok_or("Open an HTTPS community")?;
