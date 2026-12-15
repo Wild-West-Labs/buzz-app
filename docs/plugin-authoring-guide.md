@@ -660,6 +660,32 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
 
+### Requests signed by the active community viewer
+
+Feature-detect `ctx.host.communityRequest` on Desktop. Declare the community's
+HTTPS origin in `host.networkOrigins` and inject `host` and `relay`. Call
+`communityRequest({ path: "/plugins/example.calendar/events" })` from the active
+connected community. The host accepts canonical paths under the calling plugin's
+own ID and validates the active native community and viewer. Like the other
+host grants, plugin identity assumes trusted code in the desktop renderer. The
+host sends a fresh NIP-98 proof covering the exact URL, method and SHA-256
+of the body, with a UUID nonce. The proof stays in the host. The endpoint must
+verify the proof, reject replay, and check current membership and its own
+permissions on every request. Older Desktop builds and the web host lack this
+capability.
+
+A plugin that needs browser consent can also feature-detect
+`ctx.host.communityBrowserAuth`. Call it from the person's explicit action with
+`{ startPath, completePath }`. Both endpoints use the same signed path rules.
+The host sends `POST { "returnTo": "http://127.0.0.1:…/handoff/…" }` to start.
+Return `{ "authorizeUrl": "https://…" }` to open the system browser. The service
+binds the OAuth state to the initiating viewer and holds the provider grant until
+completion. Redirect the top-level browser tab to the exact loopback URL with a
+single-use `code` or an `error`. Validate the loopback address before storing or
+redirecting to it. The host sends `POST { "code": "…" }` to the completion
+endpoint using the original community and viewer. Return only application
+status. Provider credentials and tokens stay on the server.
+
 ## UI
 
 - The host supplies the shell, navigation, error boundaries, and the outer surface of panels and Settings. Don't add your own page frame, overlays, global styles or theme. Panels sit in a host card, so render only the body. Pages own their padding and scrolling.

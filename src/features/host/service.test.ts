@@ -1922,6 +1922,48 @@ it("renderer disposal suppresses an opted-in acknowledgement without claiming na
   );
 });
 
+it("refuses cached community identity and discards results from a previous viewer", async () => {
+  const { root, plugin } = pluginContext();
+  const origin = "https://community.example.org";
+  const viewer = "ab".repeat(32);
+  let current = { status: "ready", cached: true, origin, viewer };
+  root.provide("relay", {
+    snapshot: () => current,
+    selected: () => origin,
+  } as unknown as Context["relay"]);
+  const request = { path: "/plugins/example.plugin/events" };
+  await expect(plugin.host.communityRequest?.(request)).rejects.toThrow(
+    /connected community/,
+  );
+  expect(invoke).not.toHaveBeenCalled();
+
+  current = { ...current, cached: false };
+  let reply!: (result: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      reply = resolve;
+    }),
+  );
+  const pending = plugin.host.communityRequest?.(request);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith(
+    "plugin_host_community_request",
+    {
+      id: "example.plugin",
+      revision: "abc",
+      origin,
+      viewer,
+      request,
+    },
+  );
+  current = { ...current, viewer: "cd".repeat(32) };
+  reply({ status: 200, headers: {}, body: "the earlier viewer's channels" });
+  await expect(pending).rejects.toThrow(/identity changed/);
+
+  vi.mocked(isTauri).mockReturnValue(false);
+  expect(plugin.host.communityRequest).toBeUndefined();
+  expect(plugin.host.communityBrowserAuth).toBeUndefined();
+});
+
 function gatewayContext(
   webhookGateway: boolean,
   memberships = ["https://relay.example.com"],

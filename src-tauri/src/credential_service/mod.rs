@@ -194,6 +194,26 @@ impl Drop for Releasing {
 }
 
 impl CredentialService {
+    pub(crate) fn open_community(&self) -> Result<url::Url, String> {
+        let relay = self
+            .0
+            .pairings
+            .active()
+            .map_err(|failure| failure.message)?;
+        if !self
+            .0
+            .pairings
+            .saved(&relay)
+            .map_err(|failure| failure.message)?
+        {
+            return Err("The open community is not saved in Buzz".into());
+        }
+        let origin = relay
+            .strip_prefix("wss://")
+            .ok_or("Open an HTTPS community")?;
+        crate::relay::origin(&format!("https://{origin}"))
+    }
+
     pub(crate) fn new(
         agents: AppAgentHost,
         instance: String,

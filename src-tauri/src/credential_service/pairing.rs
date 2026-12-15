@@ -202,7 +202,7 @@ impl Pairings {
     }
 
     /// Whether `relay` is a saved community, compared as a whole URL.
-    fn saved(&self, relay: &str) -> Result<bool, Failure> {
+    pub(super) fn saved(&self, relay: &str) -> Result<bool, Failure> {
         let communities = self
             .communities
             .lock()
