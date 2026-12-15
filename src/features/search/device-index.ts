@@ -177,9 +177,8 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
     // can be shown or opened.
     const evict = () => {
       if (session.channels.list().status !== "ready") return;
-      const channels = new Set(
-        [...indexed.values()].map(({ channelId }) => channelId),
-      );
+      const channels = new Set<string>();
+      for (const { channelId } of indexed.values()) channels.add(channelId);
       const gone = new Set(
         [...channels].filter(
           (id) => !deviceSearchable(session, id) && lost(session, id),
@@ -308,18 +307,18 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
 }
 export type DeviceIndex = ReturnType<typeof startDeviceIndex>;
 
-/** The device index while `enabled`, for as long as the caller is mounted. */
-export function useDeviceIndex(relay: RelayData | undefined, enabled: boolean) {
+/** The device index for as long as the caller is mounted. */
+export function useDeviceIndex(relay: RelayData | undefined) {
   const [index, setIndex] = useState<DeviceIndex>();
   useEffect(() => {
-    if (!relay || !enabled) return;
+    if (!relay) return;
     const started = startDeviceIndex(relay);
     setIndex(started);
     return () => {
       started.dispose();
       setIndex(undefined);
     };
-  }, [relay, enabled]);
+  }, [relay]);
   return index;
 }
 

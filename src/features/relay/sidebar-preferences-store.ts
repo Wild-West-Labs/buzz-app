@@ -1,6 +1,7 @@
 import type { HeadPersistence } from "./persistence";
 import { isTransientFailure } from "./errors";
 import { projectSidebarPreferences } from "./sidebar-preferences";
+import { defaultSidebarSort } from "./sidebar-sort";
 import type {
   SidebarAssignmentMutator,
   SidebarAssignmentIntent,
@@ -20,6 +21,7 @@ import type {
   SidebarFilterMutator,
   SidebarFilterSettings,
 } from "./sidebar-preferences";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 type MoveDestination =
   | { starred: boolean }
@@ -228,7 +230,7 @@ export function createSidebarPreferencesStore({
     mode: SidebarSortMode,
   ) => {
     const next = { ...sort };
-    if (mode === "alpha") delete next[group];
+    if (mode === defaultSidebarSort(group)) delete next[group];
     else next[group] = mode;
     return next;
   };
@@ -283,23 +285,23 @@ export function createSidebarPreferencesStore({
 
   const retained = (data: SidebarPreferences): SidebarPreferences =>
     Object.freeze({
-      sections: Object.freeze(
+      sections: freezeArray(
         data.sections.map((section) => Object.freeze({ ...section })),
       ),
       assignments: Object.freeze({ ...data.assignments }),
       ...(data.sectionOrder
-        ? { sectionOrder: Object.freeze([...data.sectionOrder]) }
+        ? { sectionOrder: freezeArray([...data.sectionOrder]) }
         : {}),
       ...(data.legacyTemplates
         ? { legacyTemplates: Object.freeze({ ...data.legacyTemplates }) }
         : {}),
-      starred: Object.freeze([...data.starred]),
-      muted: Object.freeze([...data.muted]),
+      starred: freezeArray([...data.starred]),
+      muted: freezeArray([...data.muted]),
       ...(data.workspaceMigrationPending
         ? { workspaceMigrationPending: true as const }
         : {}),
       ...(data.soloWorkspaces
-        ? { soloWorkspaces: Object.freeze([...data.soloWorkspaces]) }
+        ? { soloWorkspaces: freezeArray([...data.soloWorkspaces]) }
         : {}),
       ...(data.sort ? { sort: Object.freeze({ ...data.sort }) } : {}),
       ...(data.filters ? { filters: Object.freeze({ ...data.filters }) } : {}),
@@ -330,12 +332,12 @@ export function createSidebarPreferencesStore({
     snapshot = Object.freeze({
       ...state,
       ...(failedSorts.size
-        ? { sortErrors: Object.freeze([...failedSorts.values()]) }
+        ? { sortErrors: freezeArray([...failedSorts.values()]) }
         : {}),
       ...(failedFilters.size
-        ? { filterErrors: Object.freeze([...failedFilters.values()]) }
+        ? { filterErrors: freezeArray([...failedFilters.values()]) }
         : {}),
-      ...(moves.length ? { moves: Object.freeze(moves) } : {}),
+      ...(moves.length ? { moves: freezeArray(moves) } : {}),
       ...(failedOrder ? { orderError: failedOrder } : {}),
     });
     for (const listener of listeners) notify(listener);
@@ -618,12 +620,12 @@ export function createSidebarPreferencesStore({
         if (!confirmed?.sections.some(({ id }) => id === sectionId))
           throw new Error("Sidebar section no longer exists");
         const group = `section:${sectionId}`;
-        // Local Alpha can be stale while another device has saved an override.
+        // A local default can be stale while another device has saved an override.
         // Reset while the section is live, so a failed write leaves removal
         // retryable and cannot strand a live override beyond the decoder cap.
         const sort = await writeSort(
           group,
-          "alpha",
+          defaultSidebarSort(group),
           confirmed.sections.map(({ id }) => id),
           writeSignal,
         );
@@ -730,13 +732,20 @@ export function createSidebarPreferencesStore({
   const writeGroups = (
     failure: string,
     run: (signal: AbortSignal) => Promise<SidebarGroups>,
+    callerSignal?: AbortSignal,
   ) => {
     const writeGeneration = generation;
     const signal = writeLifetime.signal;
+    // A cancelled caller stops a queued write before it dispatches. Once
+    // sent, the write runs to completion so confirmed state stays accurate.
+    const dispatch = callerSignal
+      ? AbortSignal.any([signal, callerSignal])
+      : signal;
+    if (dispatch.aborted) return Promise.reject(dispatch.reason);
     const next = writeQueue
       .catch(() => {})
       .then(async () => {
-        signal.throwIfAborted();
+        dispatch.throwIfAborted();
         if (closed || generation !== writeGeneration) throw new Error(failure);
         const groups = await run(signal);
         signal.throwIfAborted();
@@ -782,19 +791,23 @@ export function createSidebarPreferencesStore({
         sectionId: string,
         edit: string | SidebarSectionEdit,
         expectedName?: string,
+        callerSignal?: AbortSignal,
       ) {
         if (!renameWritable() || !renameSection)
           return Promise.reject(new Error("Section edit is unavailable"));
         const changes = typeof edit === "string" ? { name: edit } : edit;
-        return writeGroups("Section edit is unavailable", (signal) =>
-          renameSection(
-            {
-              sectionId,
-              ...changes,
-              ...(expectedName === undefined ? {} : { expectedName }),
-            },
-            signal,
-          ),
+        return writeGroups(
+          "Section edit is unavailable",
+          (signal) =>
+            renameSection(
+              {
+                sectionId,
+                ...changes,
+                ...(expectedName === undefined ? {} : { expectedName }),
+              },
+              signal,
+            ),
+          callerSignal,
         );
       },
       get sectionCreationWritable() {
@@ -805,7 +818,7 @@ export function createSidebarPreferencesStore({
           !!(createSection || write)
         );
       },
-      createSection(section: SidebarSectionDraft) {
+      createSection(section: SidebarSectionDraft, callerSignal?: AbortSignal) {
         const failure = "Section creation is unavailable";
         const create =
           createSection ??
@@ -816,26 +829,37 @@ export function createSidebarPreferencesStore({
         if (!writable() || creationUncertain || snapshot.cached || !create)
           return Promise.reject(new Error(failure));
         const writeGeneration = generation;
-        return writeGroups(failure, (signal) => create(section, signal)).catch(
-          async (error) => {
-            if (!closed && generation === writeGeneration) {
-              // The relay may have accepted the creation. Reconcile before
-              // the form can discard its ID, without replaying the write or
-              // joining a read that began before publication.
-              active?.controller.abort();
-              active = undefined;
-              creationUncertain = true;
-              await refresh();
-            }
-            throw error;
+        let dispatched = false;
+        return writeGroups(
+          failure,
+          (signal) => {
+            dispatched = true;
+            return create(section, signal);
           },
-        );
+          callerSignal,
+        ).catch(async (error) => {
+          // Nothing reached the relay, so there is nothing to reconcile.
+          if (dispatched && !closed && generation === writeGeneration) {
+            // The relay may have accepted the creation. Reconcile before
+            // the form can discard its ID, without replaying the write or
+            // joining a read that began before publication.
+            active?.controller.abort();
+            active = undefined;
+            creationUncertain = true;
+            await refresh();
+          }
+          throw error;
+        });
       },
       get sectionOrderWritable() {
         return orderWritable();
       },
       /** Optimistic whole-list order; the latest intent supersedes older ones. */
-      reorderSections(sectionId: string, sectionIds: readonly string[]) {
+      reorderSections(
+        sectionId: string,
+        sectionIds: readonly string[],
+        callerSignal?: AbortSignal,
+      ) {
         if (!orderWritable() || !writeOrder)
           return Promise.reject(
             new Error("Sidebar section order is unavailable"),
@@ -843,6 +867,13 @@ export function createSidebarPreferencesStore({
         const save = writeOrder;
         const writeGeneration = generation;
         const signal = writeLifetime.signal;
+        // A cancelled caller drops its queued order before it dispatches,
+        // without an error; once sent, the write runs to completion.
+        const dispatch = callerSignal
+          ? AbortSignal.any([signal, callerSignal])
+          : signal;
+        if (dispatch.aborted) return Promise.reject(dispatch.reason);
+        let cancelled = false;
         const intent = { id: ++nextOrder, sectionIds: [...sectionIds] };
         pendingOrder = intent;
         failedOrder = undefined;
@@ -855,6 +886,10 @@ export function createSidebarPreferencesStore({
               if (closed || generation !== writeGeneration)
                 throw new Error("Sidebar section order is unavailable");
               signal.throwIfAborted();
+              if (dispatch.aborted) {
+                cancelled = true;
+                dispatch.throwIfAborted();
+              }
               const groups = await save(intent.sectionIds, signal);
               if (closed || generation !== writeGeneration || !confirmed)
                 throw new Error("Sidebar section order is unavailable");
@@ -865,6 +900,7 @@ export function createSidebarPreferencesStore({
                 !closed &&
                 generation === writeGeneration &&
                 !signal.aborted &&
+                !cancelled &&
                 pendingOrder === intent
               )
                 failedOrder = {
