@@ -232,6 +232,9 @@ async fn a_pairing_without_a_relay_uses_the_open_community() {
 async fn a_signed_plugin_request_uses_only_the_saved_open_community() {
     let fixture = fixture();
     let pairings = &fixture.service.0.pairings;
+    pairings
+        .set_communities(vec!["https://relay.example".into()])
+        .await;
     assert!(fixture.service.open_community().is_err());
     pairings.set_active(Some("https://relay.example".into()));
     assert_eq!(
