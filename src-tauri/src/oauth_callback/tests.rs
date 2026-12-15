@@ -178,6 +178,33 @@ async fn send(url: &url::Url, target: &str, extra: &str) -> String {
     response
 }
 
+#[tokio::test]
+async fn a_plugin_browser_handoff_only_accepts_its_private_loopback_path_once() {
+    let host = OAuthCallbackHost::default();
+    let origin = "https://community.example.org";
+    let calendar = host
+        .begin_handoff("plugin-community:example.calendar", origin)
+        .unwrap();
+    let tasks = host
+        .begin_handoff("plugin-community:example.tasks", origin)
+        .unwrap();
+    let calendar_url = url::Url::parse(&calendar.callback_url).unwrap();
+    let tasks_url = url::Url::parse(&tasks.callback_url).unwrap();
+    assert_eq!(calendar_url.host_str(), Some("127.0.0.1"));
+    assert_ne!(calendar_url.path(), tasks_url.path());
+    let wrong = format!("{}?code=other", tasks_url.path());
+    assert!(send(&calendar_url, &wrong, "")
+        .await
+        .starts_with("HTTP/1.1 404 "));
+    let target = format!("{}?code=fixture", calendar_url.path());
+    let (result, page) = tokio::join!(host.wait(&calendar.id), send(&calendar_url, &target, ""));
+    assert_eq!(result.unwrap(), response(&[("code", "fixture")]));
+    assert_way_back(&page, true);
+    assert!(!page.contains("fixture"));
+    assert!(host.wait(&calendar.id).await.is_err());
+    host.cancel(&tasks.id).unwrap();
+}
+
 const RETURN_LINK: &str = "<a class=\"action\" href=\"buzz://\">Return to Buzz</a>";
 
 /// A reply either offers the link back with nothing that could close it, or

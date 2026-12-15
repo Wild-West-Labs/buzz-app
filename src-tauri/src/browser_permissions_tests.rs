@@ -178,6 +178,8 @@ fn native_command_permissions_isolate_webviews() {
         "plugin_recover",
         "plugin_host_run_command",
         "plugin_host_request",
+        "plugin_host_community_request",
+        "plugin_host_community_browser_auth",
         "plugin_host_post_bytes",
         "plugin_host_upload",
         "plugin_host_process_spawn",

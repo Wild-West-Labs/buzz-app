@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Mutex, OnceLock};
 
+pub(crate) mod community;
 mod public_image;
 mod public_page;
 

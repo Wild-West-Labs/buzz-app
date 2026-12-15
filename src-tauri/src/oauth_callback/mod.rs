@@ -100,6 +100,22 @@ impl OAuthCallbackHost {
         )
     }
 
+    /// Reserve a private loopback destination before the community starts its
+    /// server-side authorization. Only the host receives the resulting code.
+    pub(crate) fn begin_handoff(&self, owner: &str, origin: &str) -> Result<OAuthAttempt, String> {
+        self.begin_with_parameter(
+            owner,
+            OAuthRequest {
+                authorization_url: origin.to_owned(),
+                callback_path: format!("/handoff/{}", uuid::Uuid::new_v4()),
+                use_state: false,
+            },
+            "return_to",
+            |_| Ok(()),
+            None,
+        )
+    }
+
     fn begin_with_parameter(
         &self,
         owner: &str,

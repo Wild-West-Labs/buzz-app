@@ -62,6 +62,13 @@ export type HostRequest = Readonly<{
   /** Native deadline in milliseconds, 1–180000. Defaults to 30000. */
   timeoutMs?: number;
 }>;
+export type HostCommunityRequest = Readonly<
+  Pick<HostRequest, "method" | "body" | "timeoutMs"> & { path: string }
+>;
+export type HostCommunityBrowserAuth = Readonly<{
+  startPath: string;
+  completePath: string;
+}>;
 /** A multipart POST of one local `.tar.gz` file in the home directory, with
  * text fields beside it, to an origin the plugin declares. */
 export type HostUpload = Readonly<{
@@ -407,6 +414,14 @@ export interface Host {
     signal: AbortSignal,
   ) => Promise<readonly HostRepositoryFolder[]>;
   request(input: HostRequest): Promise<HostResponse>;
+  /** Signed HTTPS to this plugin's path on the active community. Desktop only. */
+  readonly communityRequest?:
+    | ((input: HostCommunityRequest) => Promise<HostResponse>)
+    | undefined;
+  /** Browser authorization with a native-owned, one-use loopback handoff. */
+  readonly communityBrowserAuth?:
+    | ((input: HostCommunityBrowserAuth) => Promise<HostResponse>)
+    | undefined;
   /** POST-only, desktop and compatible native host required. A repeated call
    * authority rejects with unknown outcome, never resubmits or caches success.
    * Blocks IPC-fallback resends only, not fresh calls or upstream retries.
@@ -1129,6 +1144,53 @@ export class HostService extends Service implements Host, HostFileWrites {
         },
       ).catch(rethrow),
     );
+  }
+
+  get communityRequest(): Host["communityRequest"] {
+    if (!this.ctx.pluginOwner || !isTauri()) return undefined;
+    return (request) =>
+      this.communityCall("plugin_host_community_request", request);
+  }
+
+  get communityBrowserAuth(): Host["communityBrowserAuth"] {
+    if (!this.ctx.pluginOwner || !isTauri()) return undefined;
+    return (request) =>
+      this.communityCall("plugin_host_community_browser_auth", request);
+  }
+
+  private async communityCall(
+    command: string,
+    request: HostCommunityRequest | HostCommunityBrowserAuth,
+  ): Promise<HostResponse> {
+    const owner = this.ctx.pluginOwner;
+    const relay = this.ctx.relay;
+    const before = relay?.snapshot();
+    if (
+      !owner ||
+      before?.status !== "ready" ||
+      before.cached ||
+      !before.origin ||
+      !before.viewer ||
+      relay.selected?.() !== before.origin
+    )
+      throw new Error("Open a connected community to continue");
+    const result = await invoke<HostResponse>(command, {
+      id: owner.id,
+      revision: owner.revision,
+      origin: before.origin,
+      viewer: before.viewer,
+      request,
+    }).catch(rethrow);
+    const after = relay.snapshot();
+    if (
+      after.status !== "ready" ||
+      after.cached ||
+      after.viewer !== before.viewer ||
+      after.origin !== before.origin ||
+      relay.selected?.() !== before.origin
+    )
+      throw new Error("The active community or identity changed");
+    return result;
   }
 
   async request(input: HostRequest): Promise<HostResponse> {

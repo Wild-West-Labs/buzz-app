@@ -151,6 +151,8 @@
     "allow-plugin-host-run-command",
     "allow-plugin-host-call-context",
     "allow-plugin-host-request",
+    "allow-plugin-host-community-request",
+    "allow-plugin-host-community-browser-auth",
     "allow-plugin-host-request-bytes",
     "allow-plugin-host-post-bytes",
     "allow-plugin-host-read-page",

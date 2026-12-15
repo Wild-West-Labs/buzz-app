@@ -229,6 +229,27 @@ async fn a_pairing_without_a_relay_uses_the_open_community() {
 }
 
 #[tokio::test]
+async fn a_signed_plugin_request_uses_only_the_saved_open_community() {
+    let fixture = fixture();
+    let pairings = &fixture.service.0.pairings;
+    assert!(fixture.service.open_community().is_err());
+    pairings.set_active(Some("https://relay.example".into()));
+    assert_eq!(
+        fixture.service.open_community().unwrap().as_str(),
+        "https://relay.example/",
+    );
+    pairings.set_active(Some("https://other.example".into()));
+    assert!(fixture.service.open_community().is_err());
+    pairings
+        .set_communities(vec!["https://other.example".into()])
+        .await;
+    assert_eq!(
+        fixture.service.open_community().unwrap().as_str(),
+        "https://other.example/",
+    );
+}
+
+#[tokio::test]
 async fn bad_pairing_parameters_never_reach_the_page() {
     let fixture = fixture();
     for params in [
