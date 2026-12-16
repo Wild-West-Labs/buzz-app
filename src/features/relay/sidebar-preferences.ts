@@ -486,6 +486,7 @@ export type SidebarMuteMutator = (
 export type SidebarPreferences = SidebarGroups &
   Readonly<{
     starred: readonly string[];
+    starredThreads?: readonly StarredThread[];
     muted: readonly string[];
     sort?: Readonly<Record<string, SidebarSortMode>>;
     filters?: Readonly<Record<string, SidebarFilterMode>>;
@@ -539,6 +540,21 @@ export type SidebarSectionCreationMutator = (
   section: SidebarSectionDraft,
   signal: AbortSignal,
 ) => Promise<SidebarGroups>;
+export const MAX_STARRED_THREADS = 500;
+export type StarredThread = Readonly<{
+  channelId: string;
+  rootEventId: string;
+  updatedAt: number;
+}>;
+export type SidebarThreadStarIntent = Readonly<{
+  channelId: string;
+  rootEventId: string;
+  starred: boolean;
+}>;
+export type SidebarThreadStarMutator = (
+  intent: SidebarThreadStarIntent,
+  signal: AbortSignal,
+) => Promise<readonly StarredThread[]>;
 export type SidebarStarMutator = (
   intent: Readonly<{ channelId: string; starred: boolean }>,
   signal: AbortSignal,
@@ -574,6 +590,7 @@ export function projectSidebarPreferences(
     sectionOrder?: readonly string[];
     legacyTemplates?: Readonly<Record<string, string>>;
     starred: string[];
+    starredThreads?: StarredThread[];
     sort?: Record<string, SidebarSortMode>;
     filters?: Record<string, SidebarFilterMode>;
     activeWindowSeconds?: Record<string, number>;
@@ -676,6 +693,47 @@ export function projectSidebarPreferences(
       )
         throw new Error("Invalid sidebar star");
       if (entry.starred) result.starred.push(id);
+    }
+    if (data.threads !== undefined) {
+      const threads = object(data.threads);
+      const starredThreads: StarredThread[] = [];
+      let count = 0;
+      for (const [channelId, rawChannel] of Object.entries(threads)) {
+        if (channelId === "__proto__")
+          throw new Error("Invalid sidebar thread star");
+        text(channelId);
+        const threadEntries = Object.entries(object(rawChannel));
+        for (const [rootEventId, raw] of threadEntries) {
+          if (!hexConversationId.test(rootEventId))
+            throw new Error("Invalid sidebar thread star");
+          count++;
+          if (count > MAX_STARRED_THREADS)
+            throw new Error("Sidebar thread star budget exceeded");
+          const entry = object(raw);
+          if (
+            typeof entry.starred !== "boolean" ||
+            typeof entry.updatedAt !== "number" ||
+            !Number.isFinite(entry.updatedAt) ||
+            entry.updatedAt < 0
+          )
+            throw new Error("Invalid sidebar thread star");
+          if (entry.starred)
+            starredThreads.push({
+              channelId,
+              rootEventId,
+              updatedAt: entry.updatedAt,
+            });
+        }
+      }
+      if (starredThreads.length) {
+        starredThreads.sort(
+          (a, b) =>
+            b.updatedAt - a.updatedAt ||
+            a.channelId.localeCompare(b.channelId) ||
+            a.rootEventId.localeCompare(b.rootEventId),
+        );
+        result.starredThreads = starredThreads;
+      }
     }
   }
   if (sort !== undefined) {

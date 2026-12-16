@@ -66,6 +66,7 @@ import {
   type SidebarSectionEdit,
   type SidebarSectionRemovalMutator,
   type SidebarStarMutator,
+  type SidebarThreadStarMutator,
   type SidebarSortMutator,
   type SidebarFilterMutator,
   type SidebarDecoder,
@@ -264,6 +265,7 @@ export interface ReadTransport {
   readonly writeSidebarSectionOrder?: SidebarSectionOrderMutator;
   readonly renameSidebarSection?: SidebarSectionRenameMutator;
   readonly writeSidebarStar?: SidebarStarMutator;
+  readonly writeSidebarThreadStar?: SidebarThreadStarMutator;
   /** Host-only private account record of the main agent the viewer chose:
    * null when they saved none or it was cleared, undefined when there is no
    * record. */
@@ -1597,6 +1599,21 @@ export async function connectBrokerTransport(
               throw new Error((await readApiFailure(result)).error);
             return projectSidebarPreferences(undefined, await result.json())
               .starred;
+          },
+          async writeSidebarThreadStar(intent, signal) {
+            const result = await fetch(`${endpoint}/sidebar-thread-star`, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(intent),
+              signal,
+            });
+            if (!result.ok)
+              throw new Error((await readApiFailure(result)).error);
+            return (
+              projectSidebarPreferences(undefined, await result.json())
+                .starredThreads ?? []
+            );
           },
         }
       : {}),

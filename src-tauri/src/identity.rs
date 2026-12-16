@@ -723,6 +723,41 @@ fn validate_sidebar_payload(coordinate: &str, value: &serde_json::Value) -> Resu
                     return Err(invalid());
                 }
             }
+            if coordinate == "channel-stars" {
+                if let Some(threads) = data.get("threads") {
+                    let threads = threads.as_object().ok_or_else(invalid)?;
+                    let mut total_threads = 0usize;
+                    for (channel_id, raw_channel) in threads {
+                        if channel_id == "__proto__"
+                            || channel_id.trim().is_empty()
+                            || channel_id.encode_utf16().count() > 256
+                        {
+                            return Err(invalid());
+                        }
+                        let channel_threads = raw_channel.as_object().ok_or_else(invalid)?;
+                        for (root_id, entry) in channel_threads {
+                            total_threads += 1;
+                            if total_threads > 500
+                                || root_id.len() != 64
+                                || !root_id
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                            {
+                                return Err(invalid());
+                            }
+                            let entry = entry.as_object().ok_or_else(invalid)?;
+                            if !entry.get("starred").is_some_and(|v| v.is_boolean())
+                                || !entry
+                                    .get("updatedAt")
+                                    .and_then(|v| v.as_f64())
+                                    .is_some_and(|v| v.is_finite() && v >= 0.0)
+                            {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                }
+            }
         }
         "channel-sort" | "channel-filter" => {
             let groups = data

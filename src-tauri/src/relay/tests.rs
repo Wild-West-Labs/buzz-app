@@ -1520,6 +1520,36 @@ async fn sidebar_ipc_only_decodes_verified_self_coordinates_and_signs_valid_payl
         .await
         .is_err());
     assert!(host.sign_sidebar("channel-stars".into(), serde_json::json!({"version":1,"channels":{"c":{"starred":"not boolean","updatedAt":1}}}), 1).await.is_err());
+    let root_id = "a".repeat(64);
+    let with_threads = serde_json::json!({
+        "version": 1,
+        "channels": {"channel": {"starred": true, "updatedAt": 1}},
+        "threads": {"channel": {root_id.clone(): {"starred": true, "updatedAt": 2}}}
+    });
+    let thread_event = host
+        .sign_sidebar("channel-stars".into(), with_threads.clone(), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        host.decode_sidebar(vec![thread_event]).await.unwrap()["channel-stars"],
+        with_threads
+    );
+    assert!(host
+        .sign_sidebar(
+            "channel-stars".into(),
+            serde_json::json!({"version":1,"channels":{},"threads":{"c":{"bad":{"starred":true,"updatedAt":1}}}}),
+            3,
+        )
+        .await
+        .is_err());
+    assert!(host
+        .sign_sidebar(
+            "channel-stars".into(),
+            serde_json::json!({"version":1,"channels":{},"threads":{"c":{root_id:{"starred":"yes","updatedAt":1}}}}),
+            4,
+        )
+        .await
+        .is_err());
     let other = IdentityHost::fixture()
         .sign_sidebar(
             "channel-sort".into(),

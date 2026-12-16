@@ -13,6 +13,7 @@ import {
   type SidebarGroups,
   type SidebarSortMode,
   type SidebarFilterMode,
+  type SidebarThreadStarIntent,
 } from "./sidebar-preferences.ts";
 import {
   editSidebarRecord,
@@ -128,6 +129,25 @@ export function editSidebarSectionOrder(
 // Typed intent policy; host adapters retain untrusted-envelope validation.
 export function validSidebarChannelId(channelId: string): boolean {
   return !!channelId.trim() && channelId.length <= 256;
+}
+
+const threadEventIdPattern = /^[0-9a-f]{64}$/;
+
+export function validSidebarThreadEventId(rootEventId: string): boolean {
+  return threadEventIdPattern.test(rootEventId);
+}
+
+export function validSidebarThreadStar(
+  intent: SidebarThreadStarIntent,
+): boolean {
+  return (
+    typeof intent.channelId === "string" &&
+    validSidebarChannelId(intent.channelId) &&
+    intent.channelId !== "__proto__" &&
+    typeof intent.rootEventId === "string" &&
+    validSidebarThreadEventId(intent.rootEventId) &&
+    typeof intent.starred === "boolean"
+  );
 }
 
 export function validSidebarAssignment(
@@ -377,6 +397,47 @@ export function editSidebarToggle(
         ...previous,
         [field]: enabled,
         updatedAt: Math.max(now, Number(previous?.updatedAt ?? 0) + 1),
+      },
+    },
+  };
+}
+
+export function editSidebarThreadStar(
+  current: Record<string, unknown>,
+  channelId: string,
+  rootEventId: string,
+  starred: boolean,
+  now = Date.now(),
+): Record<string, unknown> {
+  const threads =
+    current.threads &&
+    typeof current.threads === "object" &&
+    !Array.isArray(current.threads)
+      ? (current.threads as Record<
+          string,
+          Record<string, Record<string, unknown>>
+        >)
+      : {};
+  const channelThreads = Object.hasOwn(threads, channelId)
+    ? threads[channelId]
+    : undefined;
+  const previous =
+    channelThreads && Object.hasOwn(channelThreads, rootEventId)
+      ? channelThreads[rootEventId]
+      : undefined;
+  // Absent unstars are satisfied, matching editSidebarToggle for starred.
+  if (previous?.starred === starred || (!previous && !starred)) return current;
+  return {
+    ...current,
+    threads: {
+      ...threads,
+      [channelId]: {
+        ...channelThreads,
+        [rootEventId]: {
+          ...previous,
+          starred,
+          updatedAt: Math.max(now, Number(previous?.updatedAt ?? 0) + 1),
+        },
       },
     },
   };

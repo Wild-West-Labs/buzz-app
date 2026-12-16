@@ -13,6 +13,8 @@ import type {
   SidebarSectionDraft,
   SidebarSectionEdit,
   SidebarStarMutator,
+  SidebarThreadStarMutator,
+  StarredThread,
   SidebarMuteMutator,
   SidebarPreferences,
   SidebarSortMode,
@@ -70,6 +72,7 @@ export function createSidebarPreferencesStore({
   available,
   write,
   writeStar,
+  writeThreadStar,
   notify = (listener: () => void) => listener(),
   writeMute,
   writeSort,
@@ -88,6 +91,7 @@ export function createSidebarPreferencesStore({
   available: boolean;
   write?: SidebarAssignmentMutator | undefined;
   writeStar?: SidebarStarMutator | undefined;
+  writeThreadStar?: SidebarThreadStarMutator | undefined;
   notify?: ((listener: () => void) => void) | undefined;
   writeMute?: SidebarMuteMutator | undefined;
   writeSort?: SidebarSortMutator | undefined;
@@ -142,12 +146,24 @@ export function createSidebarPreferencesStore({
     readFailure === undefined &&
     !!write &&
     !!writeStar;
+  const threadStarWritable = () =>
+    !closed && !!confirmed && readFailure === undefined && !!writeThreadStar;
   const writable = () =>
     starWritable() && !confirmed?.workspaceMigrationPending;
   let nextMove = 0;
   const pendingMoves = new Map<number, MoveIntent>();
   const failedMoves = new Map<string, MoveFailure>();
   const latestMove = new Map<string, number>();
+  let nextThreadStar = 0;
+  const pendingThreadStars = new Map<
+    number,
+    Readonly<{
+      channelId: string;
+      rootEventId: string;
+      starred: boolean;
+      updatedAt: number;
+    }>
+  >();
   let nextOrder = 0;
   let pendingOrder:
     | Readonly<{ id: number; sectionIds: readonly string[] }>
@@ -206,11 +222,41 @@ export function createSidebarPreferencesStore({
         .sort((a, b) => rank(a.id) - rank(b.id))
         .map((section, order) => ({ ...section, order }));
     }
+    let starredThreads = data.starredThreads;
+    if (pendingThreadStars.size) {
+      const map = new Map<string, StarredThread>(
+        (data.starredThreads ?? []).map((entry) => [
+          `${entry.channelId}\0${entry.rootEventId}`,
+          entry,
+        ]),
+      );
+      for (const pending of pendingThreadStars.values()) {
+        const key = `${pending.channelId}\0${pending.rootEventId}`;
+        if (pending.starred) {
+          map.set(key, {
+            channelId: pending.channelId,
+            rootEventId: pending.rootEventId,
+            updatedAt: pending.updatedAt,
+          });
+        } else {
+          map.delete(key);
+        }
+      }
+      const next = [...map.values()].sort(
+        (a, b) =>
+          b.updatedAt - a.updatedAt ||
+          a.channelId.localeCompare(b.channelId) ||
+          a.rootEventId.localeCompare(b.rootEventId),
+      );
+      starredThreads = next.length ? next : undefined;
+    }
+    const { starredThreads: _ignoredThreads, ...rest } = data;
     return {
-      ...data,
+      ...rest,
       sections,
       assignments,
       starred: [...starred],
+      ...(starredThreads?.length ? { starredThreads } : {}),
       ...(pendingOrder && data.sectionOrder
         ? { sectionOrder: pendingOrder.sectionIds }
         : {}),
@@ -296,6 +342,13 @@ export function createSidebarPreferencesStore({
         ? { legacyTemplates: Object.freeze({ ...data.legacyTemplates }) }
         : {}),
       starred: freezeArray([...data.starred]),
+      ...(data.starredThreads?.length
+        ? {
+            starredThreads: freezeArray(
+              data.starredThreads.map((entry) => Object.freeze({ ...entry })),
+            ),
+          }
+        : {}),
       muted: freezeArray([...data.muted]),
       ...(data.workspaceMigrationPending
         ? { workspaceMigrationPending: true as const }
@@ -404,7 +457,7 @@ export function createSidebarPreferencesStore({
   };
   function refresh(quiet = false): Promise<void> {
     if (closed || !available) return Promise.resolve();
-    if (pendingMoves.size) {
+    if (pendingMoves.size || pendingThreadStars.size) {
       const refreshGeneration = generation;
       return writeQueue.then(() => {
         if (!closed && generation === refreshGeneration) return refresh(quiet);
@@ -699,6 +752,19 @@ export function createSidebarPreferencesStore({
           ids.map((id) => [id, { [flag]: true, updatedAt: 0 }]),
         ),
       });
+      const starThreads = data.starredThreads?.length
+        ? data.starredThreads.reduce<
+            Record<string, Record<string, { starred: true; updatedAt: number }>>
+          >((acc, entry) => {
+            const byChannel = acc[entry.channelId] ?? {};
+            byChannel[entry.rootEventId] = {
+              starred: true,
+              updatedAt: entry.updatedAt,
+            };
+            acc[entry.channelId] = byChannel;
+            return acc;
+          }, {})
+        : undefined;
       const parsed = projectSidebarPreferences(
         {
           version: 1,
@@ -707,7 +773,10 @@ export function createSidebarPreferencesStore({
           sectionOrder: data.sectionOrder,
           legacyTemplates: data.legacyTemplates,
         },
-        rows(data.starred, "starred"),
+        {
+          ...rows(data.starred, "starred"),
+          ...(starThreads ? { threads: starThreads } : {}),
+        },
         rows(data.muted, "muted"),
         { version: 1, groups: data.sort ?? {} },
         undefined,
@@ -1186,6 +1255,70 @@ export function createSidebarPreferencesStore({
         );
         return data.starred;
       },
+      get threadStarWritable() {
+        return threadStarWritable();
+      },
+      setThreadStar(
+        channelId: string,
+        rootEventId: string,
+        starred: boolean,
+        signal?: AbortSignal,
+      ): Promise<readonly StarredThread[]> {
+        if (signal?.aborted) return Promise.reject(signal.reason);
+        if (!threadStarWritable() || !writeThreadStar || !confirmed)
+          return Promise.reject(
+            new Error(
+              "Thread favorites are unavailable; refresh and try again",
+            ),
+          );
+        const writeGeneration = generation;
+        const writeSignal = AbortSignal.any([
+          writeLifetime.signal,
+          ...(signal ? [signal] : []),
+        ]);
+        if (writeSignal.aborted) return Promise.reject(writeSignal.reason);
+        const id = ++nextThreadStar;
+        pendingThreadStars.set(id, {
+          channelId,
+          rootEventId,
+          starred,
+          updatedAt: Date.now(),
+        });
+        mutation++;
+        const run = writeQueue
+          .catch(() => {})
+          .then(async () => {
+            try {
+              if (closed || generation !== writeGeneration)
+                throw new Error("Thread favorites are unavailable");
+              writeSignal.throwIfAborted();
+              const next = await writeThreadStar(
+                { channelId, rootEventId, starred },
+                writeSignal,
+              );
+              if (closed || generation !== writeGeneration || !confirmed)
+                throw new Error("Thread favorites are unavailable");
+              writeSignal.throwIfAborted();
+              const { starredThreads: _prev, ...rest } = confirmed;
+              confirmed = next.length
+                ? { ...rest, starredThreads: next }
+                : rest;
+              return confirmed.starredThreads ?? [];
+            } finally {
+              if (!closed && generation === writeGeneration) {
+                mutation++;
+                pendingThreadStars.delete(id);
+                project();
+              }
+            }
+          });
+        writeQueue = run.then(
+          () => undefined,
+          () => undefined,
+        );
+        project();
+        return run;
+      },
       // Keep explicit one-shot reads compatible; views use the retained snapshot.
       read,
       snapshot: () => snapshot,
@@ -1219,6 +1352,7 @@ export function createSidebarPreferencesStore({
       pendingMoves.clear();
       failedMoves.clear();
       latestMove.clear();
+      pendingThreadStars.clear();
       pendingOrder = undefined;
       failedOrder = undefined;
       mutation++;
@@ -1245,6 +1379,7 @@ export function createSidebarPreferencesStore({
       pendingMoves.clear();
       failedMoves.clear();
       latestMove.clear();
+      pendingThreadStars.clear();
       pendingOrder = undefined;
       failedOrder = undefined;
       mutation++;

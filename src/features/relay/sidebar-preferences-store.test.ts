@@ -1510,3 +1510,89 @@ it("skips a queued creation whose caller cancelled without marking it uncertain"
     store.dispose();
   }
 });
+
+it("applies optimistic thread favorites, rolls back on failure, and restores cached thread favorites", async () => {
+  const rootA = "a".repeat(64);
+  const rootB = "b".repeat(64);
+  const held =
+    deferred<
+      readonly { channelId: string; rootEventId: string; updatedAt: number }[]
+    >();
+  const writeThreadStar = vi
+    .fn()
+    .mockImplementationOnce(() => held.promise)
+    .mockRejectedValueOnce(new Error("relay rejected thread star"));
+  const saved: { preferences?: { savedAt: number; data: SidebarPreferences } } =
+    {};
+  const store = createSidebarPreferencesStore({
+    available: true,
+    read: async () => ({
+      ...data,
+      starred: ["alpha"],
+    }),
+    write: async () => data,
+    writeStar: async () => ["alpha"],
+    writeThreadStar,
+    persistence: {
+      read: async () => [],
+      write: async () => {},
+      remove: async () => {},
+      retain: async () => {},
+      clear: async () => {},
+      close() {},
+      readStartup: async () => saved,
+      writeStartup: async (patch) => {
+        if (patch.preferences) saved.preferences = patch.preferences;
+      },
+    },
+  });
+  try {
+    await store.queries.ensure();
+    expect(store.queries.threadStarWritable).toBe(true);
+    const adding = store.queries.setThreadStar("alpha", rootA, true);
+    // Optimistically shown alongside existing channel stars immediately.
+    expect(store.queries.snapshot().data?.starred).toEqual(["alpha"]);
+    expect(store.queries.snapshot().data?.starredThreads).toEqual([
+      expect.objectContaining({ channelId: "alpha", rootEventId: rootA }),
+    ]);
+    held.resolve([{ channelId: "alpha", rootEventId: rootA, updatedAt: 42 }]);
+    await adding;
+    expect(store.queries.snapshot().data?.starredThreads).toEqual([
+      { channelId: "alpha", rootEventId: rootA, updatedAt: 42 },
+    ]);
+    // Second write fails and rolls back optimistically without disturbing confirmed state.
+    const failing = store.queries.setThreadStar("beta", rootB, true);
+    expect(store.queries.snapshot().data?.starredThreads).toHaveLength(2);
+    await expect(failing).rejects.toThrow("relay rejected thread star");
+    expect(store.queries.snapshot().data?.starredThreads).toEqual([
+      { channelId: "alpha", rootEventId: rootA, updatedAt: 42 },
+    ]);
+    // Startup cache restore preserves starredThreads.
+    const restored = createSidebarPreferencesStore({
+      available: true,
+      read: () => new Promise(() => {}),
+      persistence: {
+        read: async () => [],
+        write: async () => {},
+        remove: async () => {},
+        retain: async () => {},
+        clear: async () => {},
+        close() {},
+        readStartup: async () => saved,
+      },
+    });
+    try {
+      await restored.ready;
+      expect(restored.queries.snapshot().cached).toBe(true);
+      expect(restored.queries.snapshot().data?.starred).toEqual(["alpha"]);
+      expect(restored.queries.snapshot().data?.starredThreads).toEqual([
+        { channelId: "alpha", rootEventId: rootA, updatedAt: 42 },
+      ]);
+    } finally {
+      restored.dispose();
+    }
+  } finally {
+    held.resolve([]);
+    store.dispose();
+  }
+});

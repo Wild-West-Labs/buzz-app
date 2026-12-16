@@ -272,6 +272,35 @@ it("real broker Star roundtrip signs scoped requests and confirms before project
   expect(queries).toHaveLength(5);
   for (const { body } of queries) expect(body).toEqual(h.calls[0].body);
 });
+it("persists thread favorites through /sidebar-thread-star without disturbing channel stars", async () => {
+  const h = await harness(),
+    signal = new AbortController().signal,
+    rootA = "a".repeat(64);
+  h.heads.set(
+    "channel-stars",
+    prepareSidebarStar([], { channelId: "other", starred: true }, h.key).event,
+  );
+  expect(
+    await h.transport.writeSidebarThreadStar(
+      { channelId: "alpha", rootEventId: rootA, starred: true },
+      signal,
+    ),
+  ).toEqual([
+    expect.objectContaining({ channelId: "alpha", rootEventId: rootA }),
+  ]);
+  expect(
+    await h.transport.writeSidebarStar(
+      { channelId: "other", starred: true },
+      signal,
+    ),
+  ).toEqual(["other"]);
+  expect(
+    await h.transport.writeSidebarThreadStar(
+      { channelId: "alpha", rootEventId: rootA, starred: false },
+      signal,
+    ),
+  ).toEqual([]);
+});
 it("refuses invalid intent and foreign origins without upstream requests", async () => {
   const h = await harness();
   expect((await h.post({ channelId: "alpha", starred: "true" })).status).toBe(

@@ -2183,3 +2183,112 @@ it("row visits follow document focus and visibility, including inactive entry an
     visibility.mockRestore();
   }
 });
+
+it("offers Add to Favorites and Remove from Favorites on messages and thread replies targeting the thread root", async () => {
+  const h = await fixture(true, false);
+  const row = h.owner.session.channels.window("room").rows[0];
+  assert(row);
+  const rootId = row.id;
+  const replyId = "e".repeat(64);
+  const replyRow = { ...row, id: replyId, threadRootId: rootId };
+  let starredThreads: {
+    channelId: string;
+    rootEventId: string;
+    updatedAt: number;
+  }[] = [];
+  let currentSnapshot = {
+    status: "ready" as const,
+    data: {
+      sections: [],
+      assignments: {},
+      starred: [],
+      starredThreads,
+      muted: [],
+    },
+  };
+  const listeners = new Set<() => void>();
+  const setThreadStar = vi.fn(
+    async (channelId: string, rootEventId: string, starred: boolean) => {
+      starredThreads = starred
+        ? [
+            ...starredThreads.filter(
+              (t) =>
+                !(t.channelId === channelId && t.rootEventId === rootEventId),
+            ),
+            { channelId, rootEventId, updatedAt: Date.now() },
+          ]
+        : starredThreads.filter(
+            (t) =>
+              !(t.channelId === channelId && t.rootEventId === rootEventId),
+          );
+      currentSnapshot = {
+        status: "ready" as const,
+        data: {
+          sections: [],
+          assignments: {},
+          starred: [],
+          starredThreads,
+          muted: [],
+        },
+      };
+      for (const listener of listeners) listener();
+      return starredThreads;
+    },
+  );
+  const sidebarPreferences: typeof h.owner.session.sidebarPreferences = {
+    ...h.owner.session.sidebarPreferences,
+    available: true,
+    get threadStarWritable() {
+      return true;
+    },
+    setThreadStar,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    snapshot: () => currentSnapshot,
+    ensure: async () => {},
+  };
+  const session = { ...h.owner.session, sidebarPreferences };
+  cleanup();
+  const view = render(
+    <MessageManagement session={session} channelId="room">
+      <MenuRoot defaultOpen>
+        <MenuTrigger render={<button type="button">Menu</button>} />
+        <MenuPopup>
+          <MessageManagementItems row={row} session={session} group="more" />
+        </MenuPopup>
+      </MenuRoot>
+    </MessageManagement>,
+  );
+  const addItem = await screen.findByRole("menuitem", {
+    name: "Add to Favorites",
+  });
+  fireEvent.click(addItem);
+  await waitFor(() =>
+    expect(setThreadStar).toHaveBeenCalledWith("room", rootId, true),
+  );
+  // A reply inside the same thread sees Remove from Favorites and targets the thread root, not the reply id.
+  view.rerender(
+    <MessageManagement session={session} channelId="room">
+      <MenuRoot defaultOpen>
+        <MenuTrigger render={<button type="button">Menu</button>} />
+        <MenuPopup>
+          <MessageManagementItems
+            row={replyRow}
+            session={session}
+            group="more"
+          />
+        </MenuPopup>
+      </MenuRoot>
+    </MessageManagement>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Menu" }));
+  const removeItem = await screen.findByRole("menuitem", {
+    name: "Remove from Favorites",
+  });
+  fireEvent.click(removeItem);
+  await waitFor(() =>
+    expect(setThreadStar).toHaveBeenCalledWith("room", rootId, false),
+  );
+});

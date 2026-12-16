@@ -81,6 +81,8 @@ import {
 import {
   assertSidebarStarIntent,
   mutateSidebarStar,
+  assertSidebarThreadStarIntent,
+  mutateSidebarThreadStar,
   assertSidebarMuteIntent,
   mutateSidebarMute,
 } from "./sidebar-toggle.mjs";
@@ -1804,6 +1806,7 @@ export function relayBrokerPlugin({
               "/api/relay/sidebar-section-order",
               "/api/relay/sidebar-section-rename",
               "/api/relay/sidebar-star",
+              "/api/relay/sidebar-thread-star",
               "/api/relay/sidebar-sort",
               "/api/relay/sidebar-filter",
               "/api/relay/sidebar-mute",
@@ -1835,6 +1838,11 @@ export function relayBrokerPlugin({
                 "channel-stars",
                 assertSidebarStarIntent,
                 mutateSidebarStar,
+              ],
+              "/api/relay/sidebar-thread-star": [
+                "channel-stars",
+                assertSidebarThreadStarIntent,
+                mutateSidebarThreadStar,
               ],
               "/api/relay/sidebar-filter": [
                 WORKSPACE_FILTER_COORDINATE,

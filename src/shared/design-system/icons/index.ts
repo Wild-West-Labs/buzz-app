@@ -100,6 +100,10 @@ import TablerArrowsSplit2Icon from "@tabler/icons-react/dist/esm/icons/IconArrow
 export const ArrowsSplitIcon = defineIcon("tabler", TablerArrowsSplit2Icon);
 import TablerSettingsAiIcon from "@tabler/icons-react/dist/esm/icons/IconSettingsAi.mjs";
 export const SettingsAiIcon = defineIcon("tabler", TablerSettingsAiIcon);
+import TablerStarIcon from "@tabler/icons-react/dist/esm/icons/IconStar.mjs";
+export const StarIcon = defineIcon("tabler", TablerStarIcon);
+import TablerStarOffIcon from "@tabler/icons-react/dist/esm/icons/IconStarOff.mjs";
+export const StarOffIcon = defineIcon("tabler", TablerStarOffIcon);
 import TablerStarFilledIcon from "@tabler/icons-react/dist/esm/icons/IconStarFilled.mjs";
 export const StarFilledIcon = defineIcon("tabler", TablerStarFilledIcon);
 import TablerBrowserIcon from "@tabler/icons-react/dist/esm/icons/IconBrowser.mjs";
