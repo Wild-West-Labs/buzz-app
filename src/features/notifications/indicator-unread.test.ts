@@ -1,4 +1,6 @@
+import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, it, vi } from "vitest";
+import { bindActivityScope, createActivity } from "../activity/service";
 import type { Communities } from "../communities/service";
 import { createRelaySession } from "../relay/session";
 import type { RelayEvent } from "../relay/events";
@@ -91,8 +93,20 @@ function setup(
     relay: { snapshot: () => relayState, subscribe },
   } as unknown as Communities;
   const project = vi.fn();
-  const bind = (gates?: IndicatorGates, activity?: (count: number) => void) => {
-    const stop = bindUnreadIndicator(communities, project, gates, activity);
+  const bind = (
+    gates?: IndicatorGates,
+    activity?: (count: number) => void,
+    localActivity?: Parameters<typeof bindUnreadIndicator>[4],
+    projectLocalActivity?: (count: number) => void,
+  ) => {
+    const stop = bindUnreadIndicator(
+      communities,
+      project,
+      gates,
+      activity,
+      localActivity,
+      projectLocalActivity,
+    );
     cleanups.push(stop);
     return stop;
   };
@@ -103,6 +117,7 @@ function setup(
     relay,
     client,
     relayState,
+    communities,
     project,
     query,
     bind,
@@ -432,4 +447,93 @@ it("counts the conversations Activity counts, apart from ordinary unread", async
   expect(activity).toHaveBeenLastCalledWith(0);
   h.connection("connected");
   expect(activity).toHaveBeenLastCalledWith(2);
+});
+
+it("adds local plugin Activity counts to native Activity, respects gates, and clears on switch or dispose", async () => {
+  vi.useFakeTimers();
+  cleanups.push(() => vi.useRealTimers());
+  const h = setup();
+  h.grant();
+
+  const root = new Context();
+  const active = new Map<string, string>([["acme.chat", "r1"]]);
+  root.provide("pluginStatus", {
+    isActive: (id: string, revision: string) => active.get(id) === revision,
+    subscribe: () => () => {},
+  });
+  const activityHost = createActivity(root);
+  cleanups.push(() => void root.fiber.dispose());
+  cleanups.push(bindActivityScope(activityHost, h.communities));
+
+  const pluginFiber = root
+    .extend({ pluginOwner: Object.freeze({ id: "acme.chat", revision: "r1" }) })
+    .plugin(() => {});
+  const pluginActivity = pluginFiber.ctx.reflect.get("activity");
+  if (!pluginActivity) throw new Error("Expected activity service");
+
+  let allowPlugin = true;
+  const gateListeners = new Set<() => void>();
+  const gates: IndicatorGates = {
+    allows: (target) => (target.kind === "page" ? allowPlugin : true),
+    subscribe: (listener) => {
+      gateListeners.add(listener);
+      return () => {
+        gateListeners.delete(listener);
+      };
+    },
+  };
+  const nativeCount = vi.fn();
+  const localCount = vi.fn();
+  const combinedCount = vi.fn();
+
+  h.bind(gates, nativeCount, activityHost.feed, localCount);
+  h.bind(gates, combinedCount, activityHost.feed);
+
+  // Native mention = 1
+  h.emit([message(h.peer, "room", "mention", 12, [["p", h.viewer.pubkey]])]);
+  vi.runOnlyPendingTimers();
+  expect(nativeCount).toHaveBeenLastCalledWith(1);
+  expect(localCount).toHaveBeenLastCalledWith(0);
+  expect(combinedCount).toHaveBeenLastCalledWith(1);
+
+  // Local plugin adds 2 unread items -> combined = 3 without clobbering native = 1
+  pluginActivity.upsert({
+    id: "p1",
+    kind: "mention",
+    title: "Ping 1",
+    actorName: "Alex",
+    timestamp: 20,
+    unread: true,
+    pageId: "channel",
+  });
+  pluginActivity.upsert({
+    id: "p2",
+    kind: "message",
+    title: "Ping 2",
+    actorName: "Sam",
+    timestamp: 21,
+    unread: true,
+    pageId: "channel",
+  });
+  expect(nativeCount).toHaveBeenLastCalledWith(1);
+  expect(localCount).toHaveBeenLastCalledWith(2);
+  expect(combinedCount).toHaveBeenLastCalledWith(3);
+
+  // Focus gate blocks plugin page targets -> drops local count to 0 while keeping native 1
+  allowPlugin = false;
+  for (const fn of gateListeners) fn();
+  expect(localCount).toHaveBeenLastCalledWith(0);
+  expect(combinedCount).toHaveBeenLastCalledWith(1);
+
+  allowPlugin = true;
+  for (const fn of gateListeners) fn();
+  expect(localCount).toHaveBeenLastCalledWith(2);
+  expect(combinedCount).toHaveBeenLastCalledWith(3);
+
+  // Disposing plugin clears local count immediately while keeping native 1
+  active.delete("acme.chat");
+  await pluginFiber.dispose();
+  expect(localCount).toHaveBeenLastCalledWith(0);
+  expect(combinedCount).toHaveBeenLastCalledWith(1);
+  expect(h.query).not.toHaveBeenCalled();
 });

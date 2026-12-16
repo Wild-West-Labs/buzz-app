@@ -488,6 +488,7 @@ function AppShellContent({
           <MarkAllReadShortcut
             communities={communities}
             shortcuts={searchServices.shortcuts}
+            activity={searchServices.activity}
           />
           <CommunityShortcuts
             communities={communities}

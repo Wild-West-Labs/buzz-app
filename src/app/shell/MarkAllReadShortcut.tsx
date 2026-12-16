@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { channelHasUnread } from "../../bundled/channels/useSidebarFilters";
 import { inTerminal } from "../../bundled/channels/conversation-rows";
+import type { ActivityFeed } from "../../features/activity/service";
 import { communityDestination } from "../../features/communities/destination";
 import { communityName } from "../../features/communities/names";
 import { markAllRead } from "../../features/communities/CommunityPickerItem";
@@ -14,17 +15,20 @@ import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import type { SearchServices } from "./PageSearch";
 
 /**
- * Shift+Escape asks, then marks every conversation in the selected community
- * read, through the same action and toasts as the community menu's "Mark all as
- * read". Unavailable (the key is left alone) without that community's ready
- * session, without read sync, or when nothing shows unread.
+ * Shift+Escape asks, then marks every conversation and local plugin activity
+ * in the selected community read, through the same action and toasts as the
+ * community menu's "Mark all as read". Unavailable (the key is left alone)
+ * without that community's ready session, without any readable unread source,
+ * or when nothing shows unread.
  */
 export function MarkAllReadShortcut({
   communities,
   shortcuts,
+  activity,
 }: {
   communities: Communities;
   shortcuts: SearchServices["shortcuts"];
+  activity?: ActivityFeed | undefined;
 }) {
   const client = useSyncExternalStore(
     communities.subscribe,
@@ -46,6 +50,7 @@ export function MarkAllReadShortcut({
   const [asking, setAsking] = useState<{
     unread: UnreadCapability;
     name: string;
+    relayCanRead: boolean;
   }>();
   const [pending, setPending] = useState(false);
   const proceed = useRef<HTMLButtonElement>(null);
@@ -61,15 +66,24 @@ export function MarkAllReadShortcut({
       order: 76,
       allowInEditable: true,
       // Escape in a terminal belongs to its shell.
-      when: () =>
-        !inTerminal() &&
-        session.unread.sync().capability === "frontier-sync" &&
-        session.channels
-          .list()
-          .channels.some(({ id }) => channelHasUnread(session.unread, id)),
-      run: () => setAsking({ unread: session.unread, name }),
+      when: () => {
+        if (inTerminal()) return false;
+        const relayUnread =
+          session.unread.sync().capability === "frontier-sync" &&
+          session.channels
+            .list()
+            .channels.some(({ id }) => channelHasUnread(session.unread, id));
+        const localUnread = (activity?.unreadCount() ?? 0) > 0;
+        return relayUnread || localUnread;
+      },
+      run: () =>
+        setAsking({
+          unread: session.unread,
+          name,
+          relayCanRead: session.unread.sync().capability === "frontier-sync",
+        }),
     });
-  }, [shortcuts, session, name]);
+  }, [shortcuts, session, name, activity]);
   if (!asking) return null;
   const close = () => setAsking(undefined);
   return (
@@ -90,7 +104,16 @@ export function MarkAllReadShortcut({
             loading={pending}
             onClick={() => {
               setPending(true);
-              void markAllRead(asking.unread, notify).finally(() => {
+              const run = asking.relayCanRead
+                ? Promise.all([
+                    markAllRead(asking.unread, notify),
+                    activity?.markAllItemsRead() ?? Promise.resolve(),
+                  ])
+                : (activity?.markAllItemsRead() ?? Promise.resolve()).then(
+                    () => notify("Marked all as read.", "success"),
+                    () => notify("Couldn’t mark everything as read.", "error"),
+                  );
+              void run.finally(() => {
                 setPending(false);
                 close();
               });

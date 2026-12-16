@@ -1,3 +1,4 @@
+import type { ActivityFeed } from "../activity/service";
 import type { Communities } from "../communities/service";
 import type { RelaySession } from "../relay/session";
 import { communityDestination } from "../communities/destination";
@@ -58,28 +59,73 @@ function observeCommunityActivity(
 
 /** A host projection of the selected community's existing evidence, never a
  * new read owner: whether any row is unread, and how many conversations
- * Activity counts. */
+ * Activity counts (plus additive local plugin Activity when supplied). */
 export function bindUnreadIndicator(
   communities: Communities,
   project: (unread: boolean) => void,
   gates?: IndicatorGates,
   projectActivity?: (count: number) => void,
+  localActivity?: Pick<ActivityFeed, "snapshot" | "subscribe" | "unreadCount">,
+  projectLocalActivity?: (count: number) => void,
 ) {
   let closed = false;
   let session: RelaySession | undefined;
   let identity = "";
+  let relayUnread = false;
+  let relayActivity = 0;
+  let localCount = 0;
   let previous: boolean | undefined;
   let previousActivity: number | undefined;
+  let previousLocalActivity: number | undefined;
   let stopObserving = () => {};
-  const publish = (unread: boolean) => {
-    if (unread === previous) return;
-    previous = unread;
-    project(unread);
+  const emit = () => {
+    const unread = relayUnread || localCount > 0;
+    if (unread !== previous) {
+      previous = unread;
+      project(unread);
+    }
+    if (projectLocalActivity) {
+      if (projectActivity && relayActivity !== previousActivity) {
+        previousActivity = relayActivity;
+        projectActivity(relayActivity);
+      }
+      if (localCount !== previousLocalActivity) {
+        previousLocalActivity = localCount;
+        projectLocalActivity(localCount);
+      }
+    } else if (projectActivity) {
+      const combined = relayActivity + localCount;
+      if (combined !== previousActivity) {
+        previousActivity = combined;
+        projectActivity(combined);
+      }
+    }
   };
-  const publishActivity = (count: number) => {
-    if (!projectActivity || count === previousActivity) return;
-    previousActivity = count;
-    projectActivity(count);
+  const readLocalCount = () => {
+    if (closed || !localActivity) return 0;
+    const client = communities.snapshot();
+    if (
+      !client.viewer ||
+      !client.selected ||
+      !client.memberships.some((item) => item.id === client.selected)
+    )
+      return 0;
+    const scope = localActivity.snapshot().scope;
+    const origin = communityDestination(client.selected).url;
+    if (
+      !scope ||
+      scope.viewer !== client.viewer.toLowerCase() ||
+      scope.communityOrigin !== origin
+    )
+      return 0;
+    return localActivity.unreadCount(
+      gates ? (target) => gates.allows(target) : undefined,
+    );
+  };
+  const syncLocal = () => {
+    if (closed) return;
+    localCount = readLocalCount();
+    emit();
   };
   const update = () => {
     if (closed) return;
@@ -93,13 +139,18 @@ export function bindUnreadIndicator(
       client.memberships.some((item) => item.id === client.selected)
         ? relay.session
         : undefined;
-    if (session === owned && identity === next) return;
+    localCount = readLocalCount();
+    if (session === owned && identity === next) {
+      emit();
+      return;
+    }
     stopObserving();
     stopObserving = () => {};
     session = owned;
     identity = next;
-    publish(false);
-    publishActivity(0);
+    relayUnread = false;
+    relayActivity = 0;
+    emit();
     if (!owned) return;
     const viewer = client.viewer as string;
     const communityOrigin = communityDestination(client.selected as string).url;
@@ -108,14 +159,20 @@ export function bindUnreadIndicator(
         owned,
         viewer,
         communityOrigin,
-        (state) => publish(!!state?.unread),
+        (state) => {
+          relayUnread = !!state?.unread;
+          emit();
+        },
         gates,
       ),
       projectActivity
         ? observeCommunityActivity(
             owned,
             { viewer, communityOrigin },
-            publishActivity,
+            (count) => {
+              relayActivity = count;
+              emit();
+            },
             gates,
           )
         : () => {},
@@ -126,15 +183,22 @@ export function bindUnreadIndicator(
   };
   const stop = communities.subscribe(update);
   const stopRelay = communities.relay.subscribe(update);
+  const stopLocal = localActivity?.subscribe(syncLocal) ?? (() => {});
+  const stopLocalGates =
+    localActivity && gates ? gates.subscribe(syncLocal) : () => {};
   update();
   return () => {
     if (closed) return;
     closed = true;
     stop();
     stopRelay();
+    stopLocal();
+    stopLocalGates();
     stopObserving();
     session = undefined;
-    publish(false);
-    publishActivity(0);
+    relayUnread = false;
+    relayActivity = 0;
+    localCount = 0;
+    emit();
   };
 }

@@ -10,6 +10,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import type { ActivityFeed } from "../../features/activity/service";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { InboxItem } from "../../features/relay/inbox";
@@ -26,10 +27,18 @@ import { routeOf } from "./route";
 import {
   hasUnread,
   InboxRowButton,
+  LocalActivityRowButton,
   ReactionRowButton,
   rowIdentity,
   rowProfileIds,
 } from "./InboxRow";
+import {
+  localActivityContext,
+  matchesLocalActivityFilter,
+  openLocalActivityItem,
+  scopedLocalActivity,
+  useLocalActivity,
+} from "./local-activity";
 import { withMentionedIds } from "../../features/messages/PreviewText";
 import { activityConversation, useActivityMutes } from "./useActivityMutes";
 import {
@@ -213,6 +222,7 @@ export function InboxPage({
   tabs,
   navigation,
   threads,
+  activity,
 }: {
   relay: RelayData;
   navigator: Navigation;
@@ -221,6 +231,8 @@ export function InboxPage({
   threads?: ThreadClaims | undefined;
   /** The host tab workspace, `conversation.ui.Tabs`, while a plugin provides it. */
   tabs?: InboxPageTabs | undefined;
+  /** RAM-only local plugin Activity items for the active viewer and community. */
+  activity?: ActivityFeed | undefined;
 }) {
   const connection = useRelayConnection(relay);
   const { viewer, scope } = connection;
@@ -241,6 +253,7 @@ export function InboxPage({
             tabs={tabs}
             navigation={navigation}
             threads={threads}
+            activity={activity}
           />
         ) : (
           <div data-buzz-ui="" className={styles.page}>
@@ -280,6 +293,7 @@ type InboxViewProps = {
   tabs?: InboxPageTabs | undefined;
   navigation?: PageNavigation | undefined;
   threads?: ThreadClaims | undefined;
+  activity?: ActivityFeed | undefined;
 };
 
 const never = () => false;
@@ -315,6 +329,7 @@ function InboxList({
   navigator,
   navigation,
   threads,
+  activity: localActivity,
   open: openTab,
   close: closeTab,
   isOpen,
@@ -357,6 +372,8 @@ function InboxList({
     session.unread.sync,
     session.unread.sync,
   );
+  const localSnapshot = useLocalActivity(localActivity);
+  const localAll = scopedLocalActivity(localSnapshot, scope);
   const viewScope = session.scope;
   const [filters, setFilters] = useState(() => readFilters(viewScope));
   const { activity, sender: senderFilter } = filters;
@@ -717,8 +734,13 @@ function InboxList({
       focusToolbar();
   });
   useEffect(() => {
-    if (menu && !items.some((item) => item.id === menu.id)) setMenu(undefined);
-  }, [items, menu]);
+    if (
+      menu &&
+      !items.some((item) => item.id === menu.id) &&
+      !localAll.some((item) => item.key === menu.id)
+    )
+      setMenu(undefined);
+  }, [items, localAll, menu]);
   // Enrich bounded activity candidates before applying Sender: unknown authors
   // must be able to appear after their profiles arrive, even in an empty view.
   // Keep main's bounded optional profile demand, independent of presentation.
@@ -788,13 +810,29 @@ function InboxList({
               (senderFilter === "agents" ? "agent" : "human"),
         )
       : [];
-  const rows = [
-    ...visible.map((item) => ({ kind: "conversation" as const, item })),
-    ...reactionItems.map((item) => ({ kind: "reaction" as const, item })),
-  ].sort(
-    (a, b) =>
-      b.item.createdAt - a.item.createdAt || a.item.id.localeCompare(b.item.id),
+  const localVisible = localAll.filter((item) =>
+    matchesLocalActivityFilter(item, activity, senderFilter, unreadOnly),
   );
+  const rows = [
+    ...visible.map((item) => ({
+      kind: "conversation" as const,
+      id: item.id,
+      createdAt: item.createdAt,
+      item,
+    })),
+    ...reactionItems.map((item) => ({
+      kind: "reaction" as const,
+      id: item.id,
+      createdAt: item.createdAt,
+      item,
+    })),
+    ...localVisible.map((item) => ({
+      kind: "local" as const,
+      id: item.key,
+      createdAt: item.timestamp,
+      item,
+    })),
+  ].sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   const listView = useRef(visible);
   // The view a read's success is judged against, not the one it was clicked in.
   const readView = useRef({ unreadOnly, selectedId });
@@ -1350,6 +1388,112 @@ function InboxList({
                           });
                         }}
                       />
+                    </li>
+                  );
+                }
+                if (row.kind === "local") {
+                  const item = row.item;
+                  const context = localActivityContext(item);
+                  const menuUnread =
+                    menu?.id === item.key ? menu.unread : item.unread;
+                  return (
+                    <li
+                      key={item.key}
+                      data-inbox-row={item.key}
+                      className={styles.row}
+                      data-unread={item.unread || undefined}
+                      data-action={item.unread || undefined}
+                    >
+                      <ContextMenuRoot
+                        open={menu?.id === item.key}
+                        onOpenChange={(open) =>
+                          setMenu(
+                            open
+                              ? { id: item.key, unread: item.unread }
+                              : undefined,
+                          )
+                        }
+                      >
+                        <ContextMenuTrigger
+                          render={
+                            <div
+                              className={`${styles.rowSurface} ${listRowStyles.unreadActionHost}`}
+                            />
+                          }
+                          onKeyDown={(event) => {
+                            if (
+                              event.key === "ContextMenu" ||
+                              (event.shiftKey && event.key === "F10")
+                            ) {
+                              event.preventDefault();
+                              setMenu({
+                                id: item.key,
+                                unread: item.unread,
+                                anchor: event.target as HTMLElement,
+                              });
+                            }
+                          }}
+                        >
+                          <LocalActivityRowButton
+                            item={item}
+                            time={relativeTimestamp(item.timestamp)}
+                            previewId={`${previewId}-${item.key}`}
+                            disabled={pending}
+                            onClick={() =>
+                              openLocalActivityItem(
+                                item,
+                                navigator,
+                                localActivity,
+                              )
+                            }
+                          />
+                          {item.unread && (
+                            <span className={listRowStyles.unreadAction}>
+                              <IconButton
+                                size="sm"
+                                variant="ghost"
+                                disabled={pending}
+                                aria-label={`Mark as read ${item.actorName} in ${context}`}
+                                title="Mark as read"
+                                onClick={() =>
+                                  void localActivity?.markItemRead(item.key)
+                                }
+                                icon={
+                                  <EnvelopeOpenIcon
+                                    size={16}
+                                    aria-hidden="true"
+                                  />
+                                }
+                              />
+                            </span>
+                          )}
+                        </ContextMenuTrigger>
+                        <MenuPopup
+                          size="compact"
+                          aria-label={`Actions for ${item.actorName} in ${context}`}
+                          anchor={
+                            menu?.id === item.key ? menu.anchor : undefined
+                          }
+                        >
+                          <MenuItem
+                            disabled={pending || menuUnread !== item.unread}
+                            onClick={() =>
+                              void (menuUnread
+                                ? localActivity?.markItemRead(item.key)
+                                : localActivity?.markItemUnread(item.key))
+                            }
+                          >
+                            <MenuIcon>
+                              {menuUnread ? (
+                                <EnvelopeOpenIcon size={14} />
+                              ) : (
+                                <EnvelopeIcon size={14} />
+                              )}
+                            </MenuIcon>
+                            {menuUnread ? "Mark as read" : "Mark as unread"}
+                          </MenuItem>
+                        </MenuPopup>
+                      </ContextMenuRoot>
                     </li>
                   );
                 }
