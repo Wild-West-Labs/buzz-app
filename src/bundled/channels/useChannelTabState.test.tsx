@@ -1528,6 +1528,49 @@ test.each(["page", "agent", "others"] as const)(
   },
 );
 
+test("closing a renamed thread tab preserves its name while the thread is in Favorites, unless cleared", () => {
+  const scope = crypto.randomUUID();
+  const session = {
+    ...tabSession(),
+    scope,
+    viewer: "viewer",
+    sidebarPreferences: {
+      snapshot: () => ({
+        status: "ready",
+        data: {
+          sections: [],
+          assignments: {},
+          starred: [],
+          starredThreads: [
+            { channelId: "alpha", rootEventId: "r1", updatedAt: 1 },
+            { channelId: "alpha", rootEventId: "r2", updatedAt: 2 },
+          ],
+          muted: [],
+        },
+      }),
+    },
+  } as unknown as RelaySession;
+  const page = renderHook(() => useChannelTabState(session, "alpha"));
+  act(() => {
+    page.result.current.openThreadTab("alpha", "r1", "r1");
+    page.result.current.openThreadTab("alpha", "r2", "r2");
+    page.result.current.openThreadTab("alpha", "r3", "r3");
+  });
+  act(() => {
+    page.result.current.renameTab("thread:alpha:r1", "Launch plan");
+    page.result.current.renameTab("thread:alpha:r2", "Temporary");
+    page.result.current.renameTab("thread:alpha:r2", "  ");
+    page.result.current.renameTab("thread:alpha:r3", "Unstarred");
+  });
+  act(() => {
+    page.result.current.setTabs(() => []);
+  });
+  // Favorited r1 keeps its non-empty name; cleared r2 and unstarred r3 are forgotten.
+  expect(readView(scope, "tab-names", {})).toEqual({
+    "alpha:r1": "Launch plan",
+  });
+});
+
 test("closing one workspace's copy keeps a name another workspace shows", () => {
   const scope = crypto.randomUUID();
   const first = launch(scope, "page");
