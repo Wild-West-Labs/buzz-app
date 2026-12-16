@@ -33,7 +33,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { Activity, ActivityItemInput, ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -336,6 +336,31 @@ export function apply(ctx: Context) {
   // @ts-expect-error A backdrop must be a React component.
   backdrops?.register({ id: "bad-glow", component: "div" });
   const notices: Notices | undefined = ctx.reflect.get("notices");
+  const activity: Activity | undefined = ctx.reflect.get("activity");
+  const activityItem: ActivityItemInput = {
+    id: "m1",
+    kind: "mention",
+    title: "Mentioned you",
+    body: "Please check this",
+    actorName: "Alex",
+    channelName: "#general",
+    sourceLabel: "Bridge",
+    timestamp: 1_700_000_000,
+    unread: true,
+    pageId: "channel",
+    params: { channel: "C1" },
+    onMarkRead: () => {},
+  };
+  activity?.upsert(activityItem);
+  activity?.publish(activityItem);
+  activity?.markRead("m1");
+  activity?.markAllRead();
+  activity?.clear({ kind: "mention" });
+  activity?.remove("m1");
+  const stopMarkAll = activity?.onMarkAllRead(() => {});
+  stopMarkAll?.();
+  // @ts-expect-error External plugins cannot access hostFeed via the public Activity contract.
+  activity?.hostFeed?.();
   const picked: Promise<string | undefined> | undefined = notices?.show({ title: "Allow?", actions: [{ id: "yes", label: "Allow", prominent: true }] }, { signal: new AbortController().signal });
   void picked;
   // @ts-expect-error A notice needs a title.

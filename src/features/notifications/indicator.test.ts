@@ -196,3 +196,34 @@ it("makes a viewer-switch badge clear win over a pending native count", async ()
   await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith(null));
   expect(h.set.mock.calls).toEqual([[null], ["5"], [null]]);
 });
+
+it("adds local plugin Activity counts to native Activity without clobbering native counts or dockBadge overrides", async () => {
+  const h = setup();
+  await h.dock.refresh();
+  h.dock.setUnread(true);
+  h.dock.setActivity(3);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("3"));
+
+  // Local plugin Activity adds cleanly to native Activity.
+  h.dock.setLocalActivity(2);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("5"));
+
+  // Combined count caps at 99+.
+  h.dock.setActivity(60);
+  h.dock.setLocalActivity(50);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("99+"));
+
+  // Explicit dockBadge() override still wins while positive and restores additive total on 0.
+  h.dock.setBadgeCount(7);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("7"));
+  h.dock.setBadgeCount(0);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("99+"));
+
+  // Clearing native Activity keeps local plugin Activity count.
+  h.dock.setActivity(0);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("50"));
+
+  // Clearing local plugin Activity restores the ordinary unread dot.
+  h.dock.setLocalActivity(0);
+  await vi.waitFor(() => expect(h.set).toHaveBeenLastCalledWith("•"));
+});

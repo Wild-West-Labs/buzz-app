@@ -3,6 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import type { ActivityFeed } from "../../features/activity/service";
 import type { Communities } from "../../features/communities/service";
 import type { Shortcut } from "../../features/shortcuts/service";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
@@ -17,14 +18,32 @@ function setup({
   unreadChannels = ["one"],
   selected = origin as string | null,
   connected = origin,
+  localUnreadCount = 0,
 }: {
   capability?: string;
   unreadChannels?: string[];
   selected?: string | null;
   /** The community the relay session is actually connected to. */
   connected?: string;
+  localUnreadCount?: number;
 } = {}) {
   const markAllChannelsRead = vi.fn(async () => []);
+  const markAllItemsRead = vi.fn(async () => {});
+  const activity: ActivityFeed | undefined =
+    localUnreadCount >= 0
+      ? {
+          snapshot: () => ({
+            scope: undefined,
+            items: [],
+            unreadCount: localUnreadCount,
+          }),
+          subscribe: () => () => {},
+          unreadCount: () => localUnreadCount,
+          markItemRead: vi.fn(async () => {}),
+          markItemUnread: vi.fn(async () => {}),
+          markAllItemsRead,
+        }
+      : undefined;
   const unread = {
     sync: () => ({ capability }),
     snapshot: ({ channelId }: { channelId: string }) => ({
@@ -65,10 +84,16 @@ function setup({
       <MarkAllReadShortcut
         communities={communities}
         shortcuts={shortcuts as never}
+        activity={activity}
       />
     </ToastProvider>,
   );
-  return { markAllChannelsRead, shortcut: () => registered, dispose };
+  return {
+    markAllChannelsRead,
+    markAllItemsRead,
+    shortcut: () => registered,
+    dispose,
+  };
 }
 
 it("registers Shift+Escape, which works while typing but not behind a dialog", () => {
@@ -139,4 +164,35 @@ it("withdraws the shortcut when it unmounts", () => {
   const { dispose } = setup();
   cleanup();
   expect(dispose).toHaveBeenCalled();
+});
+
+it("enables Shift+Escape for local plugin unread items and invokes markAllItemsRead on confirm", async () => {
+  const { shortcut, markAllChannelsRead, markAllItemsRead } = setup({
+    unreadChannels: [],
+    localUnreadCount: 2,
+  });
+  expect(shortcut()?.when?.()).toBe(true);
+  act(() => void shortcut()?.run());
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Mark all as read" }),
+  );
+  expect(markAllChannelsRead).toHaveBeenCalledOnce();
+  expect(markAllItemsRead).toHaveBeenCalledOnce();
+  expect(await screen.findByText("Marked all as read.")).toBeInTheDocument();
+});
+
+it("marks local plugin items read even when relay sync is read-only", async () => {
+  const { shortcut, markAllChannelsRead, markAllItemsRead } = setup({
+    capability: "read-only",
+    unreadChannels: [],
+    localUnreadCount: 1,
+  });
+  expect(shortcut()?.when?.()).toBe(true);
+  act(() => void shortcut()?.run());
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Mark all as read" }),
+  );
+  expect(markAllChannelsRead).not.toHaveBeenCalled();
+  expect(markAllItemsRead).toHaveBeenCalledOnce();
+  expect(await screen.findByText("Marked all as read.")).toBeInTheDocument();
 });

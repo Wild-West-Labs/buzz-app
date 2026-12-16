@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import type { LocalActivityItem } from "../../features/activity/service";
 import type { InboxReaction } from "../../features/relay/inbox-reactions";
 import { groupReactions } from "../../features/relay/fold";
 import { useReactionEmoji } from "../../features/messages/reaction-emoji";
@@ -26,6 +27,7 @@ import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import { dmLabel } from "./dm-label";
+import { localActivityContext, localActivityPreview } from "./local-activity";
 import styles from "./Inbox.module.css";
 import rowStyles from "../../features/messages/MessageListRow.module.css";
 import { MessageListRow } from "../../features/messages/MessageListRow";
@@ -308,6 +310,49 @@ export function InboxRowButton({
           />
         )
       }
+    />
+  );
+}
+
+/** One RAM-only local plugin Activity row, matching native Activity rows. */
+export function LocalActivityRowButton({
+  item,
+  time,
+  previewId,
+  ...props
+}: {
+  item: LocalActivityItem;
+  time: ReactNode;
+  previewId?: string | undefined;
+} & Omit<
+  ComponentProps<typeof NavigationItem>,
+  "icon" | "label" | "trailing" | "aria-label"
+>) {
+  const context = localActivityContext(item);
+  return (
+    <MessageListRow
+      {...props}
+      aria-label={`Open ${item.actorName} in ${context}`}
+      aria-describedby={previewId}
+      avatar={
+        <Avatar
+          size="fill"
+          alt=""
+          fallback={item.actorName}
+          src={item.actorAvatar}
+          shape={item.actorKind === "agent" ? "squircle" : "circle"}
+        />
+      }
+      sender={item.actorName}
+      source={context}
+      time={
+        <time dateTime={new Date(item.timestamp * 1000).toISOString()}>
+          {time}
+        </time>
+      }
+      unread={item.unread}
+      previewId={previewId}
+      preview={localActivityPreview(item)}
     />
   );
 }

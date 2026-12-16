@@ -34,6 +34,10 @@ import {
   communityDestination,
   resolveCommunity,
 } from "../features/communities/destination";
+import {
+  bindActivityScope,
+  createActivity,
+} from "../features/activity/service";
 import { NotificationsService } from "../features/notifications/service";
 import {
   bindMessageNotifications,
@@ -254,6 +258,10 @@ export function createServices() {
     undefined,
     (target) => notificationAuthorized(communities, target),
   );
+  const activity = createActivity(ctx, (target) =>
+    notificationAuthorized(communities, target),
+  );
+  ctx.effect(() => bindActivityScope(activity, communities));
   ctx.effect(() =>
     bindMessageNotifications(notifications, communities, localActivity.reader),
   );
@@ -489,6 +497,8 @@ export function createServices() {
         notifications.indicator.setUnread,
         unreadGates,
         notifications.indicator.setActivity,
+        activity.feed,
+        notifications.indicator.setLocalActivity,
       ),
     );
   const communityUnreads = createCommunityUnreads(communities, unreadGates);
@@ -498,6 +508,7 @@ export function createServices() {
     identity,
     browser,
     notifications,
+    activity: activity.feed,
     agentActivity: localActivity.reader,
     navigation,
     navigationHost,

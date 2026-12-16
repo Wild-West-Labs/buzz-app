@@ -289,6 +289,15 @@ export type {
   NotificationDockBadge,
 } from "../features/notifications/service";
 
+export type {
+  Activity,
+  ActivityActorKind,
+  ActivityClearFilter,
+  ActivityItemInput,
+  ActivityItemKind,
+  ActivityMarkAllReadHandler,
+} from "../features/activity/service";
+
 export type { VoiceRecording } from "../features/relay/voice-media";
 export type {
   RecommendedCandidate,

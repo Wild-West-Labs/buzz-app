@@ -11,6 +11,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
+import type { ActivityFeed } from "../../features/activity/service";
 import type { Navigation } from "../../features/navigation/controller";
 import type { NavigationScope } from "../../features/navigation/targets";
 import type { PagePreviewProps } from "../../features/pages/service";
@@ -40,10 +41,17 @@ import { readView, writeView } from "../../shared/view-state";
 import {
   hasUnread,
   InboxRowButton,
+  LocalActivityRowButton,
   ReactionRowButton,
   rowIdentity,
   rowProfileIds,
 } from "./InboxRow";
+import {
+  localActivityContext,
+  openLocalActivityItem,
+  scopedLocalActivity,
+  useLocalActivity,
+} from "./local-activity";
 import { withMentionedIds } from "../../features/messages/PreviewText";
 import { activityConversation, useActivityMutes } from "./useActivityMutes";
 import { inboxTarget } from "./route";
@@ -70,8 +78,13 @@ async function readRow(session: RelaySession, item: InboxItem) {
 export function InboxPreview({
   relay,
   navigator,
+  activity,
   close,
-}: PagePreviewProps & { relay: RelayData; navigator: Navigation }) {
+}: PagePreviewProps & {
+  relay: RelayData;
+  navigator: Navigation;
+  activity?: ActivityFeed | undefined;
+}) {
   const connection = useRelayConnection(relay);
   const { viewer, scope } = connection;
   if (connection.status === "ready" && viewer && scope?.endsWith(`:${viewer}`))
@@ -84,6 +97,7 @@ export function InboxPreview({
           communityOrigin: scope.slice(0, -(viewer.length + 1)),
         }}
         navigator={navigator}
+        activity={activity}
         close={close}
       />
     );
@@ -112,11 +126,13 @@ function InboxPreviewCard({
   session,
   scope,
   navigator,
+  activity,
   close,
 }: PagePreviewProps & {
   session: RelaySession;
   scope: NavigationScope;
   navigator: Navigation;
+  activity?: ActivityFeed | undefined;
 }) {
   const list = useChannelRoster(session.channels);
   const muted = useActivityMutes(session);
@@ -142,6 +158,9 @@ function InboxPreviewCard({
     session.unread.sync,
     session.unread.sync,
   );
+  const localSnapshot = useLocalActivity(activity);
+  const localAll = scopedLocalActivity(localSnapshot, scope);
+  const localUnread = localAll.filter((item) => item.unread);
   const viewScope = session.scope;
   const [unreadOnly, setUnreadOnlyState] = useState(
     () => readView<unknown>(viewScope, unreadOnlyKey, false) === true,
@@ -179,6 +198,8 @@ function InboxPreviewCard({
   const rows = [
     ...(unreadOnly ? unread : recent).map((item) => ({
       kind: "conversation" as const,
+      id: item.id,
+      createdAt: item.createdAt,
       item,
     })),
     ...(!unreadOnly
@@ -192,17 +213,25 @@ function InboxPreviewCard({
       : []
     ).map((item) => ({
       kind: "reaction" as const,
+      id: item.id,
+      createdAt: item.createdAt,
+      item,
+    })),
+    ...(unreadOnly ? localUnread : localAll).map((item) => ({
+      kind: "local" as const,
+      id: item.key,
+      createdAt: item.timestamp,
       item,
     })),
   ]
-    .sort(
-      (a, b) =>
-        b.item.createdAt - a.item.createdAt ||
-        a.item.id.localeCompare(b.item.id),
-    )
+    .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
     .slice(0, maxRows);
+  const relayRows = rows.filter(
+    (row): row is Exclude<(typeof rows)[number], { kind: "local" }> =>
+      row.kind !== "local",
+  );
   const profileKey = withMentionedIds(
-    rows.flatMap((row) => [
+    relayRows.flatMap((row) => [
       ...(row.kind === "reaction"
         ? row.item.events.map((event) => event.pubkey)
         : [row.item.authorId]),
@@ -211,7 +240,7 @@ function InboxPreviewCard({
         channelOf(row.item.channelId),
       ),
     ]),
-    rows.map((row) =>
+    relayRows.map((row) =>
       row.kind === "reaction" ? row.item.message : row.item.previewMentions,
     ),
   )
@@ -340,6 +369,11 @@ function InboxPreviewCard({
     else if (item.mentioned && hasUnread(item.mention ?? item)) mentions++;
     else if (item.thread) threads++;
   }
+  for (const item of localUnread) {
+    if (item.kind === "mention") mentions++;
+    else if (item.kind === "reply") threads++;
+  }
+  const totalUnread = unread.length + localUnread.length;
   const kinds = [
     mentions && `${mentions} ${mentions === 1 ? "mention" : "mentions"}`,
     threads && `${threads} ${threads === 1 ? "thread" : "threads"}`,
@@ -347,12 +381,17 @@ function InboxPreviewCard({
   ].filter(Boolean);
   const summary = loading
     ? "Checking recent activity…"
-    : unread.length
-      ? [`${unread.length} unread`, ...kinds].join(" · ")
+    : totalUnread
+      ? [`${totalUnread} unread`, ...kinds].join(" · ")
       : checked
         ? "Nothing unread"
         : undefined;
   const open = (row: (typeof rows)[number]) => {
+    if (row.kind === "local") {
+      close();
+      openLocalActivityItem(row.item, navigator, activity);
+      return;
+    }
     const item =
       row.kind === "reaction"
         ? {
@@ -395,6 +434,37 @@ function InboxPreviewCard({
       {rows.length ? (
         <ul ref={listRef} className={styles.list} aria-label="Recent activity">
           {rows.map((row) => {
+            if (row.kind === "local") {
+              const localItem = row.item;
+              const context = localActivityContext(localItem);
+              return (
+                <li
+                  key={localItem.key}
+                  className={listRowStyles.unreadActionHost}
+                  data-preview-row={localItem.key}
+                >
+                  <LocalActivityRowButton
+                    item={localItem}
+                    time={shortRelativeTimestamp(localItem.timestamp)}
+                    onClick={() => open(row)}
+                  />
+                  {localItem.unread && (
+                    <span className={listRowStyles.unreadAction}>
+                      <IconButton
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Mark as read ${localItem.actorName} in ${context}`}
+                        title="Mark as read"
+                        onClick={() =>
+                          void activity?.markItemRead(localItem.key)
+                        }
+                        icon={<EnvelopeOpenIcon size={16} aria-hidden="true" />}
+                      />
+                    </span>
+                  )}
+                </li>
+              );
+            }
             const item = row.item;
             const identity =
               row.kind === "conversation"
@@ -475,7 +545,7 @@ function InboxPreviewCard({
               title="You're all caught up"
               description="No unread mentions, direct messages, or thread replies."
               action={
-                recent.length || reactions.items.length ? (
+                recent.length || reactions.items.length || localAll.length ? (
                   <Button
                     size="sm"
                     variant="ghost"

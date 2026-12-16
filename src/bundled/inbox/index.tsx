@@ -1,3 +1,4 @@
+import { activityFeedOf } from "../../features/activity/service";
 import { threadClaims } from "../../features/pages/message-link";
 import type { PluginModule } from "../../plugins/api";
 import { InboxBadge } from "./InboxBadge";
@@ -15,6 +16,7 @@ export const inject = [
 export const apply: PluginModule["apply"] = (ctx) => {
   const relay = ctx.relay;
   const navigator = ctx.navigation;
+  const activity = activityFeedOf(ctx.reflect?.get("activity"));
   const threads = threadClaims(ctx.pages, navigator);
   // Slack's chords for jumping to a filtered Activity view, including from the composer.
   const open = (
@@ -51,7 +53,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     layout: "workspace",
     primary: true,
     route: { version: 1, validate: isInboxRoute },
-    badge: () => <InboxBadge relay={relay} />,
+    badge: () => <InboxBadge relay={relay} activity={activity} />,
     component: ({ navigation }) => (
       <InboxPage
         relay={relay}
@@ -59,10 +61,16 @@ export const apply: PluginModule["apply"] = (ctx) => {
         tabs={ctx.conversation.ui.Tabs}
         navigation={navigation}
         threads={threads}
+        activity={activity}
       />
     ),
     preview: ({ close }) => (
-      <InboxPreview relay={relay} navigator={navigator} close={close} />
+      <InboxPreview
+        relay={relay}
+        navigator={navigator}
+        activity={activity}
+        close={close}
+      />
     ),
   });
 };

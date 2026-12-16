@@ -56,6 +56,7 @@ export function createUnreadIndicator(
   let closed = false,
     unread = false,
     activity = 0,
+    localActivity = 0,
     badgeCount: number | undefined;
   let state = Object.freeze({
     permission: "unavailable" as IndicatorPermission,
@@ -77,7 +78,15 @@ export function createUnreadIndicator(
   const failed = (error: unknown) =>
     publish({ error: error instanceof Error ? error.message : String(error) });
   function project() {
-    const count = badgeCountLabel(badgeCount) ?? badgeCountLabel(activity);
+    const nativeActivity =
+      Number.isSafeInteger(activity) && activity > 0 ? activity : 0;
+    const pluginActivity =
+      Number.isSafeInteger(localActivity) && localActivity > 0
+        ? localActivity
+        : 0;
+    const count =
+      badgeCountLabel(badgeCount) ??
+      badgeCountLabel(nativeActivity + pluginActivity);
     desired =
       !closed && state.permission === "enabled"
         ? (count ?? (unread && state.unreadDot ? "•" : null))
@@ -172,6 +181,13 @@ export function createUnreadIndicator(
     setActivity(count: number) {
       if (!closed) {
         activity = count;
+        project();
+      }
+    },
+    /** Unread local plugin Activity items; adds to native Activity without clobbering it. */
+    setLocalActivity(count: number) {
+      if (!closed) {
+        localActivity = count;
         project();
       }
     },
