@@ -1,17 +1,22 @@
 import { expect, it } from "vitest";
 import { projectSidebarRecord } from "./sidebar-registers";
-import type { SidebarGroups } from "./sidebar-preferences";
+import {
+  projectSidebarPreferences,
+  type SidebarGroups,
+} from "./sidebar-preferences";
 import {
   editSidebarAssignment,
   editSidebarSectionOrder,
   editSidebarSectionRemoval,
   editSidebarSectionRename,
+  editSidebarThreadStar,
   validSidebarSectionOrder,
   validSidebarSectionRemoval,
   validSidebarSectionRename,
   validSidebarAssignment,
   validSidebarChannelId,
   validSidebarSort,
+  validSidebarThreadStar,
 } from "./sidebar-edits";
 
 it("validates sidebar removal identifiers without normalizing their wire value", () => {
@@ -311,4 +316,120 @@ it("atomically edits only supplied name/icon leaves and explicitly removes icons
   expect(meta.s.work.name[2]).toBe("Projects");
   expect(meta.s.work.icon[2]).toBeNull();
   expect(meta.s.work.order[2]).toBe(0);
+});
+
+it("validates, edits, and projects thread favorites without affecting channel stars", () => {
+  const rootA = "a".repeat(64);
+  const rootB = "b".repeat(64);
+  expect(
+    validSidebarThreadStar({
+      channelId: "chan-1",
+      rootEventId: rootA,
+      starred: true,
+    }),
+  ).toBe(true);
+  expect(
+    validSidebarThreadStar({
+      channelId: "__proto__",
+      rootEventId: rootA,
+      starred: true,
+    }),
+  ).toBe(false);
+  expect(
+    validSidebarThreadStar({
+      channelId: "chan-1",
+      rootEventId: "not-a-hex-id",
+      starred: true,
+    }),
+  ).toBe(false);
+
+  const channelStars = {
+    version: 1,
+    channels: { "chan-1": { starred: true, updatedAt: 100 } },
+  };
+  const initial = {
+    version: 1,
+    threads: {},
+  };
+  // Unstarring an absent thread is a no-op.
+  expect(editSidebarThreadStar(initial, "chan-1", rootA, false, 200)).toBe(
+    initial,
+  );
+
+  const added = editSidebarThreadStar(initial, "chan-1", rootA, true, 200);
+  const addedSecond = editSidebarThreadStar(added, "chan-2", rootB, true, 300);
+  expect(
+    projectSidebarPreferences(
+      undefined,
+      channelStars,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      addedSecond,
+    ),
+  ).toEqual({
+    sections: [],
+    assignments: {},
+    starred: ["chan-1"],
+    starredThreads: [
+      { channelId: "chan-2", rootEventId: rootB, updatedAt: 300 },
+      { channelId: "chan-1", rootEventId: rootA, updatedAt: 200 },
+    ],
+    muted: [],
+  });
+
+  // Removing a thread keeps a tombstone with monotonic updatedAt and preserves channels and other threads.
+  const removed = editSidebarThreadStar(
+    addedSecond,
+    "chan-1",
+    rootA,
+    false,
+    150,
+  );
+  expect(
+    projectSidebarPreferences(
+      undefined,
+      channelStars,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      removed,
+    ),
+  ).toEqual({
+    sections: [],
+    assignments: {},
+    starred: ["chan-1"],
+    starredThreads: [
+      { channelId: "chan-2", rootEventId: rootB, updatedAt: 300 },
+    ],
+    muted: [],
+  });
+  expect(
+    (
+      removed.threads as Record<
+        string,
+        Record<string, { starred: boolean; updatedAt: number }>
+      >
+    )["chan-1"]?.[rootA],
+  ).toEqual({ starred: false, updatedAt: 201 });
+
+  expect(() =>
+    projectSidebarPreferences(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      {
+        version: 1,
+        threads: { "chan-1": { bad: { starred: true, updatedAt: 1 } } },
+      },
+    ),
+  ).toThrow("Invalid sidebar thread star");
 });

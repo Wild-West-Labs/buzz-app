@@ -4,6 +4,7 @@ import {
   WORKSPACE_COORDINATE,
   WORKSPACE_SORT_COORDINATE,
   WORKSPACE_FILTER_COORDINATE,
+  THREAD_STARS_COORDINATE,
 } from "../src/features/relay/sidebar-preferences.ts";
 import {
   isCatalogKind,
@@ -81,6 +82,8 @@ import {
 import {
   assertSidebarStarIntent,
   mutateSidebarStar,
+  assertSidebarThreadStarIntent,
+  mutateSidebarThreadStar,
   assertSidebarMuteIntent,
   mutateSidebarMute,
 } from "./sidebar-toggle.mjs";
@@ -1800,6 +1803,7 @@ export function relayBrokerPlugin({
               "/api/relay/sidebar-section-order",
               "/api/relay/sidebar-section-rename",
               "/api/relay/sidebar-star",
+              "/api/relay/sidebar-thread-star",
               "/api/relay/sidebar-sort",
               "/api/relay/sidebar-filter",
               "/api/relay/sidebar-mute",
@@ -1831,6 +1835,11 @@ export function relayBrokerPlugin({
                 "channel-stars",
                 assertSidebarStarIntent,
                 mutateSidebarStar,
+              ],
+              "/api/relay/sidebar-thread-star": [
+                THREAD_STARS_COORDINATE,
+                assertSidebarThreadStarIntent,
+                mutateSidebarThreadStar,
               ],
               "/api/relay/sidebar-filter": [
                 WORKSPACE_FILTER_COORDINATE,

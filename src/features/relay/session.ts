@@ -2597,6 +2597,20 @@ export function createRelaySession(
             )
         : undefined;
     })(),
+    writeThreadStar: (() => {
+      const write = transport?.writeSidebarThreadStar;
+      return write
+        ? (intent, signal) =>
+            write(
+              intent,
+              AbortSignal.any([
+                lifetime.signal,
+                AbortSignal.timeout(20_000),
+                signal,
+              ]),
+            )
+        : undefined;
+    })(),
     notify,
     writeMute: (() => {
       const write = transport?.writeSidebarMute;

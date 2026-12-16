@@ -1520,6 +1520,45 @@ async fn sidebar_ipc_only_decodes_verified_self_coordinates_and_signs_valid_payl
         .await
         .is_err());
     assert!(host.sign_sidebar("channel-stars".into(), serde_json::json!({"version":1,"channels":{"c":{"starred":"not boolean","updatedAt":1}}}), 1).await.is_err());
+    let root_id = "a".repeat(64);
+    let thread_stars = serde_json::json!({
+        "version": 1,
+        "threads": {"channel": {root_id.clone(): {"starred": true, "updatedAt": 2}}}
+    });
+    let thread_event = host
+        .sign_sidebar("thread-stars".into(), thread_stars.clone(), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        host.decode_sidebar(vec![event.clone(), thread_event])
+            .await
+            .unwrap()["thread-stars"],
+        thread_stars
+    );
+    assert!(host
+        .sign_sidebar(
+            "thread-stars".into(),
+            serde_json::json!({"version":1,"threads":{"c":{"bad":{"starred":true,"updatedAt":1}}}}),
+            3,
+        )
+        .await
+        .is_err());
+    assert!(host
+        .sign_sidebar(
+            "thread-stars".into(),
+            serde_json::json!({"version":1,"threads":{"c":{root_id.clone():{"starred":"yes","updatedAt":1}}}}),
+            4,
+        )
+        .await
+        .is_err());
+    assert!(host
+        .sign_sidebar(
+            "thread-stars".into(),
+            serde_json::json!({"version":1,"channels":{},"threads":{"c":{root_id:{"starred":true,"updatedAt":1}}}}),
+            5,
+        )
+        .await
+        .is_err());
     let other = IdentityHost::fixture()
         .sign_sidebar(
             "channel-sort".into(),
@@ -1546,6 +1585,10 @@ async fn event_writer_admits_sidebar_records_and_recipes_by_their_own_coordinate
         (
             "channel-stars",
             serde_json::json!({"version":1,"channels":{"channel":{"starred":true,"updatedAt":1}}}),
+        ),
+        (
+            "thread-stars",
+            serde_json::json!({"version":1,"threads":{"channel":{"a".repeat(64):{"starred":true,"updatedAt":1}}}}),
         ),
         (
             "channel-mutes",

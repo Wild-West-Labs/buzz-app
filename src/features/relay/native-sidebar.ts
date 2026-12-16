@@ -14,8 +14,10 @@ import {
   editSidebarSort,
   editSidebarFilter,
   editSidebarToggle,
+  editSidebarThreadStar,
   validSidebarAssignment,
   validSidebarChannelId,
+  validSidebarThreadStar,
   validSidebarSort,
   validSidebarFilter,
 } from "./sidebar-edits";
@@ -28,6 +30,7 @@ import {
   WORKSPACE_COORDINATE,
   WORKSPACE_SORT_COORDINATE,
   WORKSPACE_FILTER_COORDINATE,
+  THREAD_STARS_COORDINATE,
   workspaceBaseRecord,
   expandWorkspaceRecord,
   workspacePayloadForSigning,
@@ -36,6 +39,7 @@ import {
   type SidebarSectionEdit,
   type SidebarSortMode,
   type SidebarFilterMode,
+  type SidebarThreadStarIntent,
 } from "./sidebar-preferences";
 import type { ReadTransport } from "./transport";
 
@@ -43,6 +47,7 @@ const coordinates = [
   "channel-sections",
   WORKSPACE_COORDINATE,
   "channel-stars",
+  THREAD_STARS_COORDINATE,
   "channel-mutes",
   "channel-sort",
   "channel-filter",
@@ -57,9 +62,11 @@ const empty = (coordinate: Coordinate): Record<string, unknown> =>
     ? { version: 1, agent: null }
     : coordinate === "channel-sections"
       ? { version: 1, sections: [], assignments: {} }
-      : coordinate.endsWith("-sort") || coordinate.endsWith("-filter")
-        ? { version: 1, groups: {} }
-        : { version: 1, channels: {} };
+      : coordinate === THREAD_STARS_COORDINATE
+        ? { version: 1, threads: {} }
+        : coordinate.endsWith("-sort") || coordinate.endsWith("-filter")
+          ? { version: 1, groups: {} }
+          : { version: 1, channels: {} };
 const agentKey = /^[0-9a-f]{64}$/;
 /** The main agent the viewer chose. A null one, written by development
  * builds that cleared it, is read as none. */
@@ -103,6 +110,7 @@ export function nativeSidebar(transport: ReadTransport) {
         raw["channel-mutes"],
         raw[WORKSPACE_SORT_COORDINATE] ?? raw["channel-sort"],
         raw[WORKSPACE_FILTER_COORDINATE] ?? raw["channel-filter"],
+        raw[THREAD_STARS_COORDINATE],
       );
     }
     if (raw[WORKSPACE_SORT_COORDINATE] || raw[WORKSPACE_FILTER_COORDINATE])
@@ -112,6 +120,7 @@ export function nativeSidebar(transport: ReadTransport) {
         raw["channel-mutes"],
         raw[WORKSPACE_SORT_COORDINATE] ?? raw["channel-sort"],
         raw[WORKSPACE_FILTER_COORDINATE] ?? raw["channel-filter"],
+        raw[THREAD_STARS_COORDINATE],
       );
     return projectSidebarPreferences(
       raw["channel-sections"],
@@ -120,6 +129,8 @@ export function nativeSidebar(transport: ReadTransport) {
       raw["channel-sort"],
       undefined,
       raw["channel-filter"],
+      false,
+      raw[THREAD_STARS_COORDINATE],
     );
   }
   async function head(
@@ -189,6 +200,7 @@ export function nativeSidebar(transport: ReadTransport) {
         : undefined,
       coordinate === WORKSPACE_SORT_COORDINATE ||
         coordinate === WORKSPACE_FILTER_COORDINATE,
+      coordinate === THREAD_STARS_COORDINATE ? value : undefined,
     );
   }
   async function mutate<T>(
@@ -419,6 +431,48 @@ export function nativeSidebar(transport: ReadTransport) {
         intent,
         signal,
         "Sidebar stars changed on another device; reload and try again",
+      );
+    },
+    async writeSidebarThreadStar(
+      intent: SidebarThreadStarIntent,
+      signal: AbortSignal,
+    ) {
+      if (!validSidebarThreadStar(intent))
+        throw new Error("Invalid sidebar thread star intent");
+      const { channelId, rootEventId, starred } = intent;
+      const prepare = (current: Record<string, unknown>) => {
+        const next = editSidebarThreadStar(
+          current,
+          channelId,
+          rootEventId,
+          starred,
+        );
+        return {
+          next,
+          result: project(THREAD_STARS_COORDINATE, next).starredThreads ?? [],
+        };
+      };
+      return mutate(
+        THREAD_STARS_COORDINATE,
+        signal,
+        prepare,
+        (value) => {
+          const threads = value.threads as
+            | Record<string, Record<string, Record<string, unknown>>>
+            | undefined;
+          const channelThreads =
+            threads && Object.hasOwn(threads, channelId)
+              ? threads[channelId]
+              : undefined;
+          const entry =
+            channelThreads && Object.hasOwn(channelThreads, rootEventId)
+              ? channelThreads[rootEventId]
+              : undefined;
+          return (
+            entry?.starred === starred || (!starred && entry === undefined)
+          );
+        },
+        "Sidebar thread stars changed on another device; reload and try again",
       );
     },
     async writeSidebarMute(

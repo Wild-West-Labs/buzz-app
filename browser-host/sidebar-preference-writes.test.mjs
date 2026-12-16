@@ -272,6 +272,60 @@ it("real broker Star roundtrip signs scoped requests and confirms before project
   expect(queries).toHaveLength(5);
   for (const { body } of queries) expect(body).toEqual(h.calls[0].body);
 });
+it("persists thread favorites through /sidebar-thread-star independently of channel-stars and survives legacy channel-stars rewrites", async () => {
+  const h = await harness(),
+    signal = new AbortController().signal,
+    rootA = "a".repeat(64);
+  const initialChannelStars = prepareSidebarStar(
+    [],
+    { channelId: "other", starred: true },
+    h.key,
+  ).event;
+  h.heads.set("channel-stars", initialChannelStars);
+  expect(
+    await h.transport.writeSidebarThreadStar(
+      { channelId: "alpha", rootEventId: rootA, starred: true },
+      signal,
+    ),
+  ).toEqual([
+    expect.objectContaining({ channelId: "alpha", rootEventId: rootA }),
+  ]);
+  // Thread favorite wrote to thread-stars, leaving channel-stars completely untouched.
+  expect(h.heads.get("channel-stars")).toBe(initialChannelStars);
+  expect(h.heads.get("thread-stars")).toBeDefined();
+
+  // Unmodified/legacy channels-only client rewrites channel-stars (unstars "other", stars "beta").
+  const legacyAfterUnstar = prepareSidebarStar(
+    [initialChannelStars],
+    { channelId: "other", starred: false },
+    h.key,
+  ).event;
+  const legacyAfterStar = prepareSidebarStar(
+    [legacyAfterUnstar],
+    { channelId: "beta", starred: true },
+    h.key,
+  ).event;
+  h.heads.set("channel-stars", legacyAfterStar);
+
+  // Desktop reloads/decodes both coordinates: thread favorite survives and legacy chat star change syncs.
+  const synced = await h.transport.decodeSidebarPreferences(
+    [h.heads.get("channel-stars"), h.heads.get("thread-stars")],
+    signal,
+  );
+  expect(synced.starred).toEqual(["beta"]);
+  expect(synced.starredThreads).toEqual([
+    expect.objectContaining({ channelId: "alpha", rootEventId: rootA }),
+  ]);
+
+  expect(
+    await h.transport.writeSidebarThreadStar(
+      { channelId: "alpha", rootEventId: rootA, starred: false },
+      signal,
+    ),
+  ).toEqual([]);
+  // Removing the thread favorite leaves the legacy channel-stars head untouched.
+  expect(h.heads.get("channel-stars")).toBe(legacyAfterStar);
+});
 it("refuses invalid intent and foreign origins without upstream requests", async () => {
   const h = await harness();
   expect((await h.post({ channelId: "alpha", starred: "true" })).status).toBe(

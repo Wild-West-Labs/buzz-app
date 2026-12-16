@@ -1,3 +1,4 @@
+import { WORKSPACE_PREFERENCE_COORDINATES } from "../../src/features/relay/sidebar-preferences.ts";
 import { test, expect } from "./fixture.mjs";
 import {
   clickSidebarHeadingAction,
@@ -101,7 +102,7 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
     if (
       awaitingReconciliation &&
       Array.isArray(filters) &&
-      filters.length === 5 &&
+      filters.length === WORKSPACE_PREFERENCE_COORDINATES.length &&
       filters.some((filter) => filter["#d"]?.includes("channel-workspaces"))
     ) {
       if (filters.every((filter) => filter.consistency === "strong")) {
