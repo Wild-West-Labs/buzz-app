@@ -444,3 +444,127 @@ it("supports From sender filtering and Mark as read / Mark as unread context men
   );
   await waitFor(() => expect(onMarkUnread).toHaveBeenCalledOnce());
 });
+
+it("renders inline raster actorAvatar on InboxPage and InboxPreview and preserves fallback when missing or broken", async () => {
+  const h = setupFixture();
+  const inlinePng =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=";
+
+  // Start with a placeholder item (no avatar yet), matching background alert hydration.
+  h.pluginActivity.upsert({
+    id: "reply-avatar",
+    kind: "reply",
+    title: "#partner-ops",
+    body: "New thread reply in #partner-ops",
+    actorName: "Bridge",
+    channelName: "#partner-ops",
+    sourceLabel: "External",
+    timestamp: 1_700_000_500,
+    unread: true,
+    pageId: "channel",
+    params: { channel: "C1", thread: "1700.1", ts: "1700.2" },
+  });
+  // Also publish an item whose avatar is rejected (SVG) so it must stay on fallback.
+  h.pluginActivity.upsert({
+    id: "reply-fallback",
+    kind: "reply",
+    title: "Reply without safe photo",
+    body: "Generic fallback stays intact",
+    actorName: "Morgan",
+    actorAvatar: "data:image/svg+xml;base64,PHN2Zy8+",
+    channelName: "#partner-ops",
+    sourceLabel: "External",
+    timestamp: 1_700_000_450,
+    unread: true,
+    pageId: "channel",
+    params: { channel: "C1", thread: "1700.1", ts: "1700.3" },
+  });
+
+  render(
+    <ToastProvider>
+      <InboxPage
+        relay={h.relay}
+        navigator={h.navigator}
+        activity={h.activityHost.feed}
+      />
+      <InboxPreview
+        relay={h.relay}
+        navigator={h.navigator}
+        activity={h.activityHost.feed}
+        close={vi.fn()}
+      />
+    </ToastProvider>,
+  );
+
+  const activityList = () =>
+    within(screen.getByRole("list", { name: "Activity" }));
+  const previewList = () =>
+    within(screen.getByRole("list", { name: "Recent activity" }));
+
+  const initialRow = await waitFor(() =>
+    activityList().getByRole("button", {
+      name: "Open Bridge in #partner-ops · External",
+    }),
+  );
+  expect(initialRow.querySelector("img")).toBeNull();
+  expect(initialRow.querySelector("[data-avatar-fallback]")?.textContent).toBe(
+    "B",
+  );
+
+  // Hydrate the item with the authorized sender name and inline PNG avatar.
+  act(() => {
+    h.pluginActivity.upsert({
+      id: "reply-avatar",
+      kind: "reply",
+      title: "Synthetic Sender in #partner-ops",
+      body: "Replied with details",
+      actorName: "Synthetic Sender",
+      actorAvatar: inlinePng,
+      channelName: "#partner-ops",
+      sourceLabel: "External",
+      timestamp: 1_700_000_500,
+      unread: true,
+      pageId: "channel",
+      params: { channel: "C1", thread: "1700.1", ts: "1700.2" },
+    });
+  });
+
+  const hydratedPageRow = await waitFor(() =>
+    activityList().getByRole("button", {
+      name: "Open Synthetic Sender in #partner-ops · External",
+    }),
+  );
+  const hydratedPreviewRow = await waitFor(() =>
+    previewList().getByRole("button", {
+      name: "Open Synthetic Sender in #partner-ops · External",
+    }),
+  );
+
+  const pageImg = hydratedPageRow.querySelector("img");
+  const previewImg = hydratedPreviewRow.querySelector("img");
+  expect(pageImg).not.toBeNull();
+  expect(pageImg).toHaveAttribute("src", inlinePng);
+  expect(previewImg).not.toBeNull();
+  expect(previewImg).toHaveAttribute("src", inlinePng);
+
+  // Rejected SVG avatar renders no <img> and keeps generic initial fallback.
+  const fallbackRow = activityList().getByRole("button", {
+    name: "Open Morgan in #partner-ops · External",
+  });
+  expect(fallbackRow.querySelector("img")).toBeNull();
+  expect(fallbackRow.querySelector("[data-avatar-fallback]")?.textContent).toBe(
+    "M",
+  );
+
+  // If the inline image fails to decode, Avatar falls back cleanly to the sender initial.
+  fireEvent.error(pageImg as HTMLImageElement);
+  await waitFor(() => {
+    expect(hydratedPageRow.querySelector("img")).toBeNull();
+    expect(
+      hydratedPageRow.querySelector("[data-avatar-fallback]")?.textContent,
+    ).toBe("S");
+  });
+
+  expect(h.publish).not.toHaveBeenCalled();
+  expect(h.sign).not.toHaveBeenCalled();
+});

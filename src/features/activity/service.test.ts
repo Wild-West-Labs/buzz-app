@@ -436,3 +436,87 @@ it("evicts oldest read items first when a plugin exceeds the RAM cap", () => {
   expect(items).toHaveLength(100);
   expect(items.some((item) => item.id === "read-old")).toBe(false);
 });
+
+it("accepts bounded inline raster data avatars and drops unsafe or oversized avatar values", async () => {
+  const { host, mountPlugin } = setupHost();
+  host.setScope({ viewer: viewerA, communityOrigin: originOne });
+  const plugin = mountPlugin("acme.avatar");
+
+  const validInlineAvatars = [
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=",
+    "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==",
+    "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=",
+    "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+  ];
+
+  for (const [index, avatar] of validInlineAvatars.entries()) {
+    expect(
+      plugin.activity.upsert({
+        id: `valid-${index}`,
+        kind: "reply",
+        title: "Thread reply",
+        actorName: "Synthetic Sender",
+        actorAvatar: avatar,
+        channelName: "#partner-ops",
+        sourceLabel: "Bridge",
+        timestamp: 1_700_000_000 + index,
+        unread: true,
+        pageId: "channel",
+      }),
+    ).toBe(true);
+    const stored = host.feed
+      .snapshot()
+      .items.find((item) => item.id === `valid-${index}`);
+    expect(stored?.actorAvatar).toBe(avatar);
+  }
+
+  // Preserves actorAvatar across read/unread toggles.
+  await host.feed.markItemRead("acme.avatar/valid-0");
+  expect(
+    host.feed.snapshot().items.find((item) => item.id === "valid-0")
+      ?.actorAvatar,
+  ).toBe(validInlineAvatars[0]);
+  await host.feed.markItemUnread("acme.avatar/valid-0");
+  expect(
+    host.feed.snapshot().items.find((item) => item.id === "valid-0")
+      ?.actorAvatar,
+  ).toBe(validInlineAvatars[0]);
+
+  // Unsafe, malformed, or oversized avatar values are dropped while keeping the item.
+  const rejectedAvatars = [
+    "data:image/svg+xml;base64,PHN2Zy8+",
+    "data:image/svg+xml,<svg/>",
+    "data:text/html;base64,PGI+aGk8L2I+",
+    "data:image/png;base64,",
+    "data:image/png;base64,AA BB",
+    `data:image/png;base64,${"A".repeat(32 * 1024)}`,
+    "http://cdn.example/avatar.png",
+    "https://user:pass@cdn.example/avatar.png",
+    "file:///tmp/avatar.png",
+    "blob:https://cdn.example/123",
+    "javascript:alert(1)",
+  ];
+
+  for (const [index, avatar] of rejectedAvatars.entries()) {
+    expect(
+      plugin.activity.upsert({
+        id: `rejected-${index}`,
+        kind: "message",
+        title: "Update",
+        actorName: "Fallback Sender",
+        actorAvatar: avatar,
+        timestamp: 1_700_000_100 + index,
+        unread: true,
+        pageId: "channel",
+      }),
+    ).toBe(true);
+    const stored = host.feed
+      .snapshot()
+      .items.find((item) => item.id === `rejected-${index}`);
+    expect(stored?.actorAvatar).toBeUndefined();
+  }
+
+  // Scope switch wipes RAM items and inline avatars cleanly.
+  host.setScope({ viewer: viewerB, communityOrigin: originOne });
+  expect(host.feed.snapshot().items).toEqual([]);
+});

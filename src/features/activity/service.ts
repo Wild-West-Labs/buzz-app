@@ -26,7 +26,7 @@ export type ActivityItemInput = Readonly<{
   body?: string | undefined;
   /** Display name of the person or agent who triggered this item. */
   actorName: string;
-  /** Optional HTTPS avatar URL for the actor; non-HTTPS URLs are dropped. */
+  /** Optional avatar URL for the actor (`https:` URL or bounded raster `data:image/*;base64,...`); unsafe or oversized values are dropped. */
   actorAvatar?: string | undefined;
   /** Whether the actor is a human or an agent. Defaults to `"human"`. */
   actorKind?: ActivityActorKind | undefined;
@@ -160,6 +160,9 @@ const MAX_ACTOR_LENGTH = 80;
 const MAX_CHANNEL_LENGTH = 80;
 const MAX_SOURCE_LABEL_LENGTH = 32;
 const MAX_AVATAR_URL_LENGTH = 2048;
+const MAX_INLINE_AVATAR_LENGTH = 32 * 1024;
+const INLINE_RASTER_AVATAR =
+  /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
 
 type StoredActivityItem = {
   item: LocalActivityItem;
@@ -177,8 +180,13 @@ type PluginBucket = {
 
 function sanitizeAvatarUrl(value: unknown): string | undefined {
   if (typeof value !== "string" || !value.trim()) return undefined;
-  if (value.length > MAX_AVATAR_URL_LENGTH || /[\s\p{Cc}\p{Cf}]/u.test(value))
-    return undefined;
+  if (/[\s\p{Cc}\p{Cf}]/u.test(value)) return undefined;
+  if (
+    value.length <= MAX_INLINE_AVATAR_LENGTH &&
+    INLINE_RASTER_AVATAR.test(value)
+  )
+    return value;
+  if (value.length > MAX_AVATAR_URL_LENGTH) return undefined;
   try {
     const parsed = new URL(value);
     if (parsed.protocol !== "https:" || parsed.username || parsed.password)
