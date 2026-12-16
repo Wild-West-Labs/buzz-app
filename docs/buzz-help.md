@@ -336,7 +336,10 @@ if that desktop app is up and running.
   message actions (⋯)** menu, which saves each one to Downloads.
 - **Chats** are **Ongoing** or **Temporary**, which archive after a while
   without messages. The model picker beside Send changes the model for that
-  chat. Sharing a chat with a channel shares its whole history.
+  chat, or for the next run in a channel, thread or DM. Choose **Set as
+  default** in the picker to save your own default model and effort for that
+  agent on this device; **Reset default** returns to the agent's default.
+  Sharing a chat with a channel shares its whole history.
   If Buzz chooses an automatic title while you’re renaming the chat in the
   same session, you can still save the name you typed.
 - **Link a PR to a chat.** With the GitHub plugin on, open a PR message's

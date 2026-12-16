@@ -206,6 +206,29 @@ html[data-keyboard-navigation] .thumb:focus-within {
   min-width: 0;
   padding: 0 var(--space-2) var(--space-2);
 }
+.defaultRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-top: 1px solid var(--border-standard);
+}
+.defaultLabel {
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-weight: var(--text-caption--font-weight);
+  color: var(--text-subtle);
+}
+.defaultActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  margin-inline-start: auto;
+}
 .actions {
   margin: 0;
   flex-shrink: 0;

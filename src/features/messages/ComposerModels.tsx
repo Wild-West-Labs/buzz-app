@@ -61,6 +61,13 @@ export type DraftPicks = Readonly<
 
 type ComposerModelsProps = Parameters<typeof ComposerModelsFor>[0];
 
+const findVisibleAgent = (
+  snapshot: ReturnType<typeof useAgentsSnapshot>,
+  pubkey: string,
+) =>
+  snapshot?.agents.find((item) => item.pubkey === pubkey) ??
+  snapshot?.communityAgents?.find((item) => item.pubkey === pubkey);
+
 /** The picker below. An agent on Automatic (Recommended) runs on the
  * recommendation, so it offers only its session controls, and a pick saved
  * for it before it switched is left out of what is sent. */
@@ -68,9 +75,15 @@ export function ComposerModels(props: ComposerModelsProps) {
   const agents = useContext(AgentsContext);
   // Read again as agents change, such as one switching to or from Automatic.
   const snapshot = useAgentsSnapshot(agents);
-  const automatic = Object.keys(props.value)
+  const allKeys = [
+    ...new Set([
+      ...Object.keys(props.value),
+      ...Object.keys(props.personalDefaults ?? {}),
+    ]),
+  ];
+  const automatic = allKeys
     .filter((pubkey) => {
-      const agent = snapshot?.agents.find((item) => item.pubkey === pubkey);
+      const agent = findVisibleAgent(snapshot, pubkey);
       const type =
         agent && agents?.types().find((item) => item.key === agent.type);
       return !!type && onAutomatic(agent.config, type.id);
@@ -87,7 +100,24 @@ export function ComposerModels(props: ComposerModelsProps) {
         : props.value,
     [props.value, automatic],
   );
-  return <ComposerModelsFor {...props} value={value} />;
+  const personalDefaults = useMemo(
+    () =>
+      props.personalDefaults && automatic
+        ? Object.fromEntries(
+            Object.entries(props.personalDefaults).filter(
+              ([pubkey]) => !automatic.split(":").includes(pubkey),
+            ),
+          )
+        : props.personalDefaults,
+    [props.personalDefaults, automatic],
+  );
+  return (
+    <ComposerModelsFor
+      {...props}
+      value={value}
+      {...(personalDefaults !== undefined ? { personalDefaults } : {})}
+    />
+  );
 }
 
 /** Model and effort for the next run of each mentioned agent of the viewer's
@@ -100,6 +130,8 @@ function ComposerModelsFor({
   disabled,
   resettable = false,
   explicitOnly = false,
+  personalDefaults,
+  onPersonalDefaultChange,
   onChange,
   focusAfterPickerRemoval,
   onResolved,
@@ -116,6 +148,12 @@ function ComposerModelsFor({
   resettable?: boolean;
   /** A new Solo chat keeps provider defaults unchanged unless picked. */
   explicitOnly?: boolean;
+  /** Per-agent personal defaults saved by this viewer on this device. */
+  personalDefaults?: DraftPicks;
+  onPersonalDefaultChange?(
+    pubkey: string,
+    next: DraftPicks[string] | undefined,
+  ): void;
   onChange(value: DraftPicks, resetPubkeys?: readonly string[]): void;
   focusAfterPickerRemoval(): void;
   /** null waits for choices; undefined invalidates the picker's snapshot. */
@@ -130,6 +168,17 @@ function ComposerModelsFor({
   const [retry, setRetry] = useState(0);
   const unavailableDescriptionId = useId();
   const mentioned = useMentionModels(pubkeys, retry);
+  const agents = useContext(AgentsContext);
+  const agentSnapshot = useAgentsSnapshot(agents);
+  const matchingPersonalDefaults = useMemo<DraftPicks>(() => {
+    if (!personalDefaults) return {};
+    return Object.fromEntries(
+      Object.entries(personalDefaults).filter(([pubkey, saved]) => {
+        const now = findVisibleAgent(agentSnapshot, pubkey)?.type;
+        return !saved.type || !now || now === saved.type;
+      }),
+    );
+  }, [personalDefaults, agentSnapshot]);
   const choices = useMemo<readonly MentionModelChoice[]>(
     () =>
       mentioned.flatMap((choice) => {
@@ -142,16 +191,26 @@ function ComposerModelsFor({
           resettable,
           explicitOnly,
         );
+        const personal = matchingPersonalDefaults[visible.pubkey];
+        const hasPersonal = Boolean(personal?.model || personal?.effort);
         return visible.loading ||
           visible.failed ||
           visible.models.length > 1 ||
           visible.models.some((model) => model.efforts.length) ||
           visible.session ||
-          unavailablePick
+          unavailablePick ||
+          hasPersonal
           ? [visible]
           : [];
       }),
-    [mentioned, startsThread, resettable, explicitOnly, value],
+    [
+      mentioned,
+      startsThread,
+      resettable,
+      explicitOnly,
+      value,
+      matchingPersonalDefaults,
+    ],
   );
   const profileKey = pubkeys.join(":");
   const selection = useMemo(
@@ -170,8 +229,6 @@ function ComposerModelsFor({
     selection.snapshot,
     selection.snapshot,
   );
-  const agents = useContext(AgentsContext);
-  const agentSnapshot = useAgentsSnapshot(agents);
   const unavailableType =
     resettable &&
     pubkeys.some((pubkey) => {
@@ -241,30 +298,54 @@ function ComposerModelsFor({
           ]),
         );
     for (const choice of resettable ? mentioned : choices) {
-      if (choice.loading || choice.failed) continue;
       const saved = value[choice.pubkey] ?? {};
-      const selected = choice.models.find((item) => item.id === saved.model);
-      const runs = runModel(choice, saved.model);
-      if (!runs?.id) continue;
-      const explicitEffort = runs.efforts.find(
-        (item) =>
-          item.id === saved.effort &&
-          (!resettable || !saved.model || selected !== undefined),
-      )?.id;
-      const effort =
-        explicitEffort ??
-        (runs.efforts.some((item) => item.id === runs.effort)
-          ? runs.effort
-          : undefined);
+      const personal = matchingPersonalDefaults[choice.pubkey];
+      if (choice.loading) {
+        if (
+          !choice.automatic &&
+          !saved.model &&
+          !saved.effort &&
+          (personal?.model || personal?.effort)
+        ) {
+          resolved[choice.pubkey] = {
+            ...(personal.model ? { model: personal.model } : {}),
+            ...(personal.effort ? { effort: personal.effort } : {}),
+          };
+        }
+        continue;
+      }
+      if (choice.failed || choice.automatic) continue;
+      const effective = resolveAgentSelection(
+        choice,
+        saved,
+        personal,
+        resettable,
+      );
+      if (!effective.runs.id) continue;
       if (choice.sendDefaults && !explicitOnly) {
         resolved[choice.pubkey] = {
-          model: runs.id,
-          ...(effort ? { effort } : {}),
+          model: effective.runs.id,
+          ...(effective.effectiveEffort
+            ? { effort: effective.effectiveEffort }
+            : {}),
         };
-      } else if (resettable && (selected || explicitEffort)) {
+      } else if (effective.hasOverride) {
+        const model =
+          effective.selectedModel?.id ?? effective.personalModel?.id;
         resolved[choice.pubkey] = {
-          ...(selected ? { model: selected.id } : {}),
-          ...(explicitEffort ? { effort: explicitEffort } : {}),
+          ...(model ? { model } : {}),
+          ...(effective.selectedEffort
+            ? { effort: effective.selectedEffort }
+            : {}),
+        };
+      } else if (effective.hasValidPersonal) {
+        resolved[choice.pubkey] = {
+          ...(effective.personalModel
+            ? { model: effective.personalModel.id }
+            : {}),
+          ...(effective.personalEffort
+            ? { effort: effective.personalEffort }
+            : {}),
         };
       }
     }
@@ -274,6 +355,7 @@ function ComposerModelsFor({
     choices,
     mentioned,
     value,
+    matchingPersonalDefaults,
     onResolved,
     resettable,
     explicitOnly,
@@ -290,34 +372,50 @@ function ComposerModelsFor({
   }, [open, focusAfterPickerRemoval]);
   if (!choices.length && !inventoryFailed && !canReset) return null;
   const picked = choices.flatMap((choice) => {
-    if (choice.loading) return [];
-    const { model, effort } = value[choice.pubkey] ?? {};
-    const runs = runModel(choice, model);
-    const selected = choice.models.some((item) => item.id === model);
-    const unavailable = unavailableSavedPick(
+    if (choice.loading || choice.automatic) return [];
+    const saved = value[choice.pubkey] ?? {};
+    const personal = matchingPersonalDefaults[choice.pubkey];
+    const effective = resolveAgentSelection(
       choice,
-      value[choice.pubkey] ?? {},
+      saved,
+      personal,
       resettable,
-      explicitOnly,
     );
-    const savedEffortApplies = !resettable || !model || selected;
-    const supportedEffort = savedEffortApplies
-      ? runs.efforts.find((item) => item.id === effort)
+    const unavailable =
+      unavailableSavedPick(choice, saved, resettable, explicitOnly) ??
+      (!effective.hasOverride
+        ? unavailablePersonalDefault(choice, personal, explicitOnly)
+        : undefined);
+    const activeModelLabel =
+      (effective.selectedModel ||
+        (!effective.hasOverride && effective.personalModel)) &&
+      effective.runs.label;
+    const activeEffortId =
+      effective.selectedEffort ??
+      (!effective.hasOverride ? effective.personalEffort : undefined);
+    const activeEffortLabel = activeEffortId
+      ? effective.runs.efforts.find((item) => item.id === activeEffortId)?.label
       : undefined;
     const text =
       unavailable ??
-      [selected && runs.label, effort !== undefined && supportedEffort?.label]
-        .filter(Boolean)
-        .join(" · ");
+      [activeModelLabel, activeEffortLabel].filter(Boolean).join(" · ");
     return text ? [choices.length > 1 ? `${choice.name}: ${text}` : text] : [];
   });
   const unavailableDescription = choices.flatMap((choice) => {
-    const unavailable = unavailableSavedPick(
+    if (choice.automatic) return [];
+    const saved = value[choice.pubkey] ?? {};
+    const personal = matchingPersonalDefaults[choice.pubkey];
+    const effective = resolveAgentSelection(
       choice,
-      value[choice.pubkey] ?? {},
+      saved,
+      personal,
       resettable,
-      explicitOnly,
     );
+    const unavailable =
+      unavailableSavedPick(choice, saved, resettable, explicitOnly) ??
+      (!effective.hasOverride
+        ? unavailablePersonalDefault(choice, personal, explicitOnly)
+        : undefined);
     return unavailable
       ? [choices.length > 1 ? `${choice.name}: ${unavailable}` : unavailable]
       : [];
@@ -442,29 +540,85 @@ function ComposerModelsFor({
                 Reset model and effort
               </Button>
             )}
-            {choices.map((choice, index) => (
-              <AgentChoice
-                key={choice.pubkey}
-                choice={choice}
-                availability={unavailableSavedPick(
-                  choice,
-                  value[choice.pubkey] ?? {},
-                  resettable,
-                  explicitOnly,
-                )}
-                avatarSrc={avatarMedia(
-                  portraits.get(choice.pubkey)?.picture,
-                  media,
-                )}
-                place={place}
-                value={value[choice.pubkey] ?? {}}
-                disabled={disabled}
-                chatScoped={resettable}
-                retry={() => setRetry((attempt) => attempt + 1)}
-                pick={(next) => pick(choice.pubkey, next)}
-                {...(index === 0 ? { thumb } : {})}
-              />
-            ))}
+            {choices.map((choice, index) => {
+              const saved = value[choice.pubkey] ?? {};
+              const personal = matchingPersonalDefaults[choice.pubkey];
+              const effective = resolveAgentSelection(
+                choice,
+                saved,
+                personal,
+                resettable,
+              );
+              const availability =
+                unavailableSavedPick(choice, saved, resettable, explicitOnly) ??
+                (!effective.hasOverride
+                  ? unavailablePersonalDefault(choice, personal, explicitOnly)
+                  : undefined);
+              const agentType = findVisibleAgent(
+                agentSnapshot,
+                choice.pubkey,
+              )?.type;
+              return (
+                <AgentChoice
+                  key={choice.pubkey}
+                  choice={choice}
+                  availability={availability}
+                  avatarSrc={avatarMedia(
+                    portraits.get(choice.pubkey)?.picture,
+                    media,
+                  )}
+                  place={place}
+                  value={saved}
+                  personalDefault={personal}
+                  onPersonalDefaultChange={
+                    onPersonalDefaultChange
+                      ? (next) => {
+                          onPersonalDefaultChange(
+                            choice.pubkey,
+                            next
+                              ? {
+                                  ...next,
+                                  ...(agentType ? { type: agentType } : {}),
+                                }
+                              : undefined,
+                          );
+                          if (next) {
+                            pick(choice.pubkey, {});
+                          } else if (
+                            !resettable &&
+                            (saved.model || saved.effort)
+                          ) {
+                            const nextModel =
+                              saved.model && saved.model !== choice.current
+                                ? saved.model
+                                : undefined;
+                            const restingModel = runModel(choice, nextModel);
+                            const nextEffort =
+                              saved.effort &&
+                              saved.effort !== restingModel.effort
+                                ? saved.effort
+                                : undefined;
+                            if (
+                              nextModel !== saved.model ||
+                              nextEffort !== saved.effort
+                            ) {
+                              pick(choice.pubkey, {
+                                ...(nextModel ? { model: nextModel } : {}),
+                                ...(nextEffort ? { effort: nextEffort } : {}),
+                              });
+                            }
+                          }
+                        }
+                      : undefined
+                  }
+                  disabled={disabled}
+                  chatScoped={resettable}
+                  retry={() => setRetry((attempt) => attempt + 1)}
+                  pick={(next) => pick(choice.pubkey, next)}
+                  {...(index === 0 ? { thumb } : {})}
+                />
+              );
+            })}
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>
@@ -477,6 +631,97 @@ const runModel = (choice: MentionModelChoice, picked: string | undefined) =>
   choice.models.find((item) => item.id === picked) ??
   choice.models.find((item) => item.id === choice.current) ??
   choice.models[0] ?? { id: "", label: "", efforts: [] };
+
+function resolveAgentSelection(
+  choice: MentionModelChoice,
+  saved: RunPick,
+  personal: RunPick | undefined,
+  resettable: boolean,
+) {
+  const agentModel = choice.models.find((item) => item.id === choice.current) ??
+    choice.models[0] ?? { id: "", label: "", efforts: [] };
+  const personalModel = choice.models.find(
+    (item) => item.id === personal?.model,
+  );
+  const baseModel = personalModel ?? agentModel;
+  const personalEffort =
+    !personal?.model || personalModel !== undefined
+      ? baseModel.efforts.find((item) => item.id === personal?.effort)?.id
+      : undefined;
+  const hasPersonal = Boolean(personal?.model || personal?.effort);
+  const hasValidPersonal = Boolean(personalModel || personalEffort);
+
+  const selectedModel = choice.models.find((item) => item.id === saved.model);
+  const runs = selectedModel ?? baseModel;
+  const savedEffortApplies =
+    !resettable || !saved.model || selectedModel !== undefined;
+  const selectedEffort = savedEffortApplies
+    ? runs.efforts.find((item) => item.id === saved.effort)?.id
+    : undefined;
+  const restingEffort =
+    !selectedModel && personalEffort !== undefined
+      ? personalEffort
+      : runs.efforts.some((item) => item.id === runs.effort)
+        ? runs.effort
+        : undefined;
+  const effectiveEffort = selectedEffort ?? restingEffort;
+  const hasOverride = Boolean(selectedModel || selectedEffort);
+  return {
+    agentModel,
+    personalModel,
+    baseModel,
+    personalEffort,
+    hasPersonal,
+    hasValidPersonal,
+    selectedModel,
+    runs,
+    selectedEffort,
+    restingEffort,
+    effectiveEffort,
+    hasOverride,
+  };
+}
+
+function unavailablePersonalDefault(
+  choice: MentionModelChoice,
+  personal: RunPick | undefined,
+  explicitOnly: boolean,
+) {
+  if (!personal || choice.loading || choice.failed) return undefined;
+  const personalModel = choice.models.find(
+    (item) => item.id === personal.model,
+  );
+  const runs = personalModel ?? runModel(choice, undefined);
+  const unavailableModel = Boolean(personal.model && !personalModel);
+  const unavailableEffort = Boolean(
+    personal.effort &&
+      (!personal.model || personalModel !== undefined) &&
+      !runs.efforts.some((item) => item.id === personal.effort),
+  );
+  if (!unavailableModel && !unavailableEffort) return undefined;
+  const defaultEffort = runs.efforts.find((item) => item.id === runs.effort);
+  const modelIsKnown =
+    Boolean(personalModel) ||
+    (choice.sendDefaults && !explicitOnly) ||
+    choice.current === runs.id;
+  const fallback = runs.id
+    ? !modelIsKnown
+      ? "Send omits model and effort overrides; the agent or provider decides which model runs"
+      : `Using ${runs.label}${
+          defaultEffort
+            ? ` with its default effort (${defaultEffort.label})`
+            : runs.efforts.length
+              ? " with the provider's default effort"
+              : ""
+        }`
+    : "No supported model is listed in the loaded catalog. Send omits model and effort overrides and uses the agent's defaults";
+  const reason = unavailableModel
+    ? "Your default model is unavailable."
+    : modelIsKnown && runs.id
+      ? `Your default effort is unavailable for ${runs.label}.`
+      : "Your default effort is unavailable.";
+  return `${reason} ${fallback}. Reset default to clear it.`;
+}
 
 function unavailableSavedPick(
   choice: MentionModelChoice,
@@ -535,6 +780,8 @@ function AgentChoice({
   avatarSrc,
   place,
   value,
+  personalDefault,
+  onPersonalDefaultChange,
   disabled,
   chatScoped,
   retry,
@@ -546,6 +793,8 @@ function AgentChoice({
   avatarSrc: string | undefined;
   place: SessionPlace;
   value: RunPick;
+  personalDefault: RunPick | undefined;
+  onPersonalDefaultChange: ((next: RunPick | undefined) => void) | undefined;
   disabled: boolean;
   chatScoped: boolean;
   retry(): void;
@@ -581,16 +830,44 @@ function AgentChoice({
         </div>
       </div>
     );
-  const runs = runModel(choice, value.model);
-  const selectedModel = choice.models.some((item) => item.id === value.model)
-    ? value.model
-    : undefined;
-  const selectedEffort =
-    !chatScoped || !value.model || selectedModel !== undefined
-      ? runs.efforts.find((item) => item.id === value.effort)?.id
-      : undefined;
+  const effective = resolveAgentSelection(
+    choice,
+    value,
+    personalDefault,
+    chatScoped,
+  );
+  const { runs, restingEffort, effectiveEffort, hasPersonal, hasOverride } =
+    effective;
+  const selectedModel = effective.selectedModel?.id;
+  const selectedEffort = effective.selectedEffort;
+  const restingModelId = effective.personalModel?.id ?? choice.current;
   const several = choice.models.length > 1;
   const onRoute = !!routeOf(runs.id);
+  const personalUnavailable = Boolean(
+    unavailablePersonalDefault(choice, personalDefault, false),
+  );
+  const matchesPersonalDefault = Boolean(
+    hasPersonal &&
+      !personalUnavailable &&
+      (effective.personalModel?.id ?? effective.agentModel.id) === runs.id &&
+      (runs.efforts.length === 0 ||
+        effective.personalEffort === effectiveEffort),
+  );
+  const effectiveEffortLabel = effectiveEffort
+    ? runs.efforts.find((item) => item.id === effectiveEffort)?.label
+    : undefined;
+  const personalSummary = effective.hasValidPersonal
+    ? [
+        effective.baseModel.label,
+        effective.personalEffort
+          ? effective.baseModel.efforts.find(
+              (item) => item.id === effective.personalEffort,
+            )?.label
+          : undefined,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : undefined;
   // What its route chose for its latest turn here: the one running, or the
   // last one. Only while it still runs on a route.
   const chose =
@@ -601,11 +878,18 @@ function AgentChoice({
   // An effort the new model lacks falls back to its default.
   const chooseModel = (id: string) => {
     const next = choice.models.find((item) => item.id === id);
-    const effort = next?.efforts.some((item) => item.id === value.effort)
+    const nextRestingEffort =
+      id === effective.personalModel?.id &&
+      effective.personalEffort !== undefined
+        ? effective.personalEffort
+        : next?.effort;
+    const keptEffort = next?.efforts.some((item) => item.id === value.effort)
       ? value.effort
       : undefined;
+    const effort =
+      !chatScoped && keptEffort === nextRestingEffort ? undefined : keptEffort;
     pick({
-      ...(chatScoped || id !== choice.current ? { model: id } : {}),
+      ...(chatScoped || id !== restingModelId ? { model: id } : {}),
       ...(effort ? { effort } : {}),
     });
   };
@@ -692,7 +976,7 @@ function AgentChoice({
               avatarSrc={avatarSrc}
               model={model}
               efforts={runs.efforts}
-              resting={runs.effort}
+              resting={restingEffort}
               value={selectedEffort}
               disabled={disabled}
               pick={(effort) =>
@@ -727,6 +1011,59 @@ function AgentChoice({
           )}
         </div>
       )}
+      {!choice.automatic &&
+        onPersonalDefaultChange &&
+        ((!choice.failed && runs.id) || hasPersonal) && (
+          <div className={styles.defaultRow}>
+            <span
+              className={styles.defaultLabel}
+              title={
+                hasOverride && personalSummary
+                  ? `Your default: ${personalSummary}`
+                  : undefined
+              }
+            >
+              {!choice.failed && runs.id
+                ? matchesPersonalDefault
+                  ? "Your default"
+                  : hasOverride
+                    ? chatScoped
+                      ? "This chat only"
+                      : "Next run only"
+                    : "Agent default"
+                : "Your default"}
+            </span>
+            <div className={styles.defaultActions}>
+              {!choice.failed && runs.id && !matchesPersonalDefault && (
+                <Button
+                  variant="subtle"
+                  size="sm"
+                  disabled={disabled}
+                  title={`Use ${runs.label}${effectiveEffortLabel ? ` · ${effectiveEffortLabel}` : ""} by default for ${choice.name}`}
+                  onClick={() =>
+                    onPersonalDefaultChange({
+                      model: runs.id,
+                      ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+                    })
+                  }
+                >
+                  Set as default
+                </Button>
+              )}
+              {hasPersonal && (
+                <Button
+                  variant={matchesPersonalDefault ? "subtle" : "ghost"}
+                  size="sm"
+                  disabled={disabled}
+                  title={`Use ${choice.name}'s default model and effort`}
+                  onClick={() => onPersonalDefaultChange(undefined)}
+                >
+                  Reset default
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
       {chose && (
         <span
           className={`${styles.latest} ${styles.controls}`}

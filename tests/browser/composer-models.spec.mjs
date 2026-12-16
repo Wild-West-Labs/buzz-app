@@ -718,3 +718,90 @@ test("Solo choice initialization and first-send compare/clear commit atomically"
     kept: original,
   });
 });
+
+// Browser-only: personal defaults persist across reloads and sync across tabs
+// via real storage events, and the footer stays within narrow/dark popup bounds.
+test("personal default model and effort persists across reloads, syncs across tabs, and resets", async ({
+  page,
+  context,
+}, testInfo) => {
+  const peer = await context.newPage();
+  await Promise.all([
+    page.goto("/tests/fixtures/composer-models.html"),
+    peer.goto("/tests/fixtures/composer-models.html"),
+  ]);
+  const trigger = (target) =>
+    target.getByRole("button", { name: "Model and effort for the next run" });
+
+  await trigger(page).click();
+  const popup = page.getByRole("dialog");
+  await popup
+    .getByRole("button", { name: "Model for Honey's next run" })
+    .click();
+  await page.getByRole("menuitemradio", { name: "Alternate model" }).click();
+  const slider = popup.getByRole("slider", {
+    name: "Effort for Honey's next run",
+  });
+  await slider.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(slider).toHaveAttribute("aria-valuetext", "High");
+  await expect(popup.getByText("Next run only")).toBeVisible();
+  await popup.getByRole("button", { name: "Set as default" }).click();
+  await expect(popup.getByText("Your default")).toBeVisible();
+  await expect(trigger(page)).toHaveAttribute("data-selected", "");
+  await popup.screenshot({
+    path: testInfo.outputPath("personal-default-light.png"),
+  });
+
+  // Peer page sees the saved personal default immediately through storage events.
+  await expect(trigger(peer)).toHaveAttribute("data-selected", "");
+  await trigger(peer).click();
+  await expect(
+    peer.getByRole("button", { name: "Model for Honey's next run" }),
+  ).toContainText("Alternate model");
+  await expect(
+    peer.getByRole("slider", { name: "Effort for Honey's next run" }),
+  ).toHaveAttribute("aria-valuetext", "High");
+
+  // Reloading preserves the personal default and renders cleanly in narrow dark mode.
+  await page.reload();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator("html").evaluate((root) => {
+    root.dataset.colorMode = "dark";
+    root.style.setProperty("--buzz-text-scale", "1.5");
+  });
+  await trigger(page).click();
+  const reloadedPopup = page.getByRole("dialog");
+  await expect(
+    reloadedPopup.getByRole("button", { name: "Model for Honey's next run" }),
+  ).toContainText("Alternate model");
+  await expect(
+    reloadedPopup.getByRole("slider", { name: "Effort for Honey's next run" }),
+  ).toHaveAttribute("aria-valuetext", "High");
+  const resetButton = reloadedPopup.getByRole("button", {
+    name: "Reset default",
+  });
+  const [popupBounds, buttonBounds] = await Promise.all([
+    reloadedPopup.boundingBox(),
+    resetButton.boundingBox(),
+  ]);
+  expect(popupBounds).not.toBeNull();
+  expect(buttonBounds).not.toBeNull();
+  expect(buttonBounds.x).toBeGreaterThanOrEqual(popupBounds.x);
+  expect(buttonBounds.x + buttonBounds.width).toBeLessThanOrEqual(
+    popupBounds.x + popupBounds.width,
+  );
+  await reloadedPopup.screenshot({
+    path: testInfo.outputPath("personal-default-dark-narrow.png"),
+  });
+
+  // Override back to the agent default for one run, then reset personal default.
+  await reloadedPopup
+    .getByRole("button", { name: "Model for Honey's next run" })
+    .click();
+  await page.getByRole("menuitemradio", { name: "Fixture model" }).click();
+  await expect(reloadedPopup.getByText("Next run only")).toBeVisible();
+  await resetButton.click();
+  await expect(reloadedPopup.getByText("Agent default")).toBeVisible();
+  await expect(trigger(page)).not.toHaveAttribute("data-selected");
+});
