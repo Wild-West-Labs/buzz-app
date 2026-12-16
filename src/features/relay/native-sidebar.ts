@@ -14,8 +14,10 @@ import {
   editSidebarSort,
   editSidebarFilter,
   editSidebarToggle,
+  editSidebarThreadStar,
   validSidebarAssignment,
   validSidebarChannelId,
+  validSidebarThreadStar,
   validSidebarSort,
   validSidebarFilter,
 } from "./sidebar-edits";
@@ -36,6 +38,7 @@ import {
   type SidebarSectionEdit,
   type SidebarSortMode,
   type SidebarFilterMode,
+  type SidebarThreadStarIntent,
 } from "./sidebar-preferences";
 import type { ReadTransport } from "./transport";
 
@@ -418,6 +421,48 @@ export function nativeSidebar(transport: ReadTransport) {
         "starred",
         intent,
         signal,
+        "Sidebar stars changed on another device; reload and try again",
+      );
+    },
+    async writeSidebarThreadStar(
+      intent: SidebarThreadStarIntent,
+      signal: AbortSignal,
+    ) {
+      if (!validSidebarThreadStar(intent))
+        throw new Error("Invalid sidebar thread star intent");
+      const { channelId, rootEventId, starred } = intent;
+      const prepare = (current: Record<string, unknown>) => {
+        const next = editSidebarThreadStar(
+          current,
+          channelId,
+          rootEventId,
+          starred,
+        );
+        return {
+          next,
+          result: project("channel-stars", next).starredThreads ?? [],
+        };
+      };
+      return mutate(
+        "channel-stars",
+        signal,
+        prepare,
+        (value) => {
+          const threads = value.threads as
+            | Record<string, Record<string, Record<string, unknown>>>
+            | undefined;
+          const channelThreads =
+            threads && Object.hasOwn(threads, channelId)
+              ? threads[channelId]
+              : undefined;
+          const entry =
+            channelThreads && Object.hasOwn(channelThreads, rootEventId)
+              ? channelThreads[rootEventId]
+              : undefined;
+          return (
+            entry?.starred === starred || (!starred && entry === undefined)
+          );
+        },
         "Sidebar stars changed on another device; reload and try again",
       );
     },

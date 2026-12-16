@@ -360,6 +360,57 @@ it("creates a section, moves a channel, stars, mutes and sorts with encrypted re
   ).toHaveLength(8);
 });
 
+it("signs and confirms thread favorites in channel-stars while preserving channel stars", async () => {
+  const transport = await connectNativeTransport(community);
+  const rootA = "a".repeat(64);
+  const rootB = "b".repeat(64);
+  expect(
+    await transport.writeSidebarStar?.(
+      { channelId: "c1", starred: true },
+      signal,
+    ),
+  ).toEqual(["c1"]);
+  const afterAdd = await transport.writeSidebarThreadStar?.(
+    { channelId: "c1", rootEventId: rootA, starred: true },
+    signal,
+  );
+  expect(afterAdd).toEqual([
+    expect.objectContaining({ channelId: "c1", rootEventId: rootA }),
+  ]);
+  const afterSecond = await transport.writeSidebarThreadStar?.(
+    { channelId: "c2", rootEventId: rootB, starred: true },
+    signal,
+  );
+  expect(afterSecond).toHaveLength(2);
+  // Existing channel stars stay intact alongside thread favorites.
+  const starRecord = records.get("channel-stars");
+  expect(starRecord).toBeDefined();
+  const decoded = await transport.decodeSidebarPreferences?.(
+    starRecord ? [starRecord] : [],
+    signal,
+  );
+  expect(decoded?.starred).toEqual(["c1"]);
+  expect(decoded?.starredThreads?.map((t) => t.rootEventId).sort()).toEqual([
+    rootA,
+    rootB,
+  ]);
+  // Removing one thread favorite leaves the other thread and channel star intact.
+  const afterRemove = await transport.writeSidebarThreadStar?.(
+    { channelId: "c1", rootEventId: rootA, starred: false },
+    signal,
+  );
+  expect(afterRemove).toEqual([
+    expect.objectContaining({ channelId: "c2", rootEventId: rootB }),
+  ]);
+  // Invalid rootEventId is rejected before signing.
+  await expect(
+    transport.writeSidebarThreadStar?.(
+      { channelId: "c1", rootEventId: "short", starred: true },
+      signal,
+    ),
+  ).rejects.toThrow("Invalid sidebar thread star intent");
+});
+
 it("does not report a competing write as saved", async () => {
   const transport = await connectNativeTransport(community);
   let queryCount = 0;

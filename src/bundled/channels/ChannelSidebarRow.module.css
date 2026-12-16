@@ -233,6 +233,20 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.threadLabel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+}
+.threadParent {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-metadata);
+}
 .muted {
   display: inline-flex;
   flex-shrink: 0;
