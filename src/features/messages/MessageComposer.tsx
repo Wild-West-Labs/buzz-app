@@ -202,6 +202,10 @@ import { ComposerFormattingTools } from "./ComposerFormattingTools";
 import { useMarkdownAsTypedPreference } from "./markdown-input-preference";
 import { AgentsContext, useSessionState } from "../agents/react";
 import { ComposerModels, type DraftPicks } from "./ComposerModels";
+import {
+  setPersonalModelDefault,
+  usePersonalModelDefaults,
+} from "./personal-model-defaults";
 import type { MentionPicks } from "../relay/messages";
 import type {
   ConversationExtensions,
@@ -1161,6 +1165,7 @@ function Composer({
   );
   // A Solo chat keeps its explicit model/effort picks across turns and mounts.
   const stickyPicks = !!ownSoloConversation;
+  const personalModelDefaults = usePersonalModelDefaults(scope);
   const stickyPicksKey =
     submission?.modelPicksKey ?? soloModelPicksKey(channelId);
   // A remount reuses the picks another composer confirmed, so Send needs no
@@ -5749,6 +5754,10 @@ function Composer({
                     disabled={editingDisabled || pickReadFailed || !picksLoaded}
                     resettable={stickyPicks}
                     explicitOnly={!!submission && stickyPicks}
+                    personalDefaults={personalModelDefaults}
+                    onPersonalDefaultChange={(pubkey, next) => {
+                      setPersonalModelDefault(scope, pubkey, next);
+                    }}
                     onChange={changePicks}
                     focusAfterPickerRemoval={() => input.current?.focus()}
                     onResolved={(next, error) => {

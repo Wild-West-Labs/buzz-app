@@ -12,6 +12,10 @@ import {
   soloModelPicksKey,
   updateSoloModelPicks,
 } from "../../src/features/messages/solo-model-picks";
+import {
+  setPersonalModelDefault,
+  usePersonalModelDefaults,
+} from "../../src/features/messages/personal-model-defaults";
 import { subscribeModelPicks } from "../../src/features/messages/solo-model-picks-storage";
 import type { ProfileQueries } from "../../src/features/relay/profile-directory";
 import { createAppearance } from "../../src/shared/theme/service";
@@ -101,6 +105,7 @@ function Fixture() {
   useKeyboardFocusVisibility();
   const solo = new URLSearchParams(window.location.search).has("solo");
   const [picks, setPicks] = useState<DraftPicks>({});
+  const personalDefaults = usePersonalModelDefaults(scope);
   const [error, setError] = useState("");
   const [ready, setReady] = useState(!persistence);
   const outsidePicker = useRef<HTMLButtonElement>(null);
@@ -163,6 +168,10 @@ function Fixture() {
             disabled={!ready}
             resettable={solo}
             explicitOnly={solo}
+            personalDefaults={personalDefaults}
+            onPersonalDefaultChange={(agentPubkey, next) => {
+              setPersonalModelDefault(scope, agentPubkey, next);
+            }}
             startsThread={false}
             place={{ channelId: "fixture" }}
             onChange={changePicks}

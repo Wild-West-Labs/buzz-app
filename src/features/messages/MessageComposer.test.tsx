@@ -5884,6 +5884,154 @@ it("asks a mentioned agent of the viewer's for a model and effort on the next ru
   );
 });
 
+it("applies a viewer's saved personal default across runs while allowing one-run overrides and reset", async () => {
+  const catalog = {
+    current: "fast",
+    models: [
+      {
+        id: "fast",
+        label: "Fast",
+        effort: "low",
+        efforts: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+      },
+      {
+        id: "deep",
+        label: "Deep",
+        effort: "high",
+        efforts: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+      },
+    ],
+  };
+  const snapshot = {
+    status: "ready",
+    agents: [],
+    communityAgents: [
+      { pubkey: first.pubkey, name: "Honey", type: "test/agent" },
+    ],
+  };
+  const types = [{ key: "test/agent", models: vi.fn(async () => catalog) }];
+  const agents = {
+    find: () => undefined,
+    joinable: () => [],
+    portable: async () => ({ agents: [] }),
+    sessionState: () => "unavailable" as const,
+    subscribe: () => () => {},
+    snapshot: () => snapshot,
+    types: () => types,
+  } as unknown as Agents;
+  const h = mount({}, undefined, undefined, agents);
+  const write = async (text: string) => {
+    act(() => h.input().focus());
+    await h.user.paste(text);
+    await h.user.click(screen.getByRole("button", { name: "First Honey" }));
+  };
+  const send = async () => {
+    const sent = h.messages.send.mock.calls.length;
+    await h.user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(h.messages.send).toHaveBeenCalledTimes(sent + 1),
+    );
+  };
+
+  // Save Deep · High as the viewer's personal default for this community agent.
+  await write("first message");
+  await h.user.click(
+    await screen.findByRole("button", { name: /Model.*effort/ }),
+  );
+  await h.user.click(
+    await screen.findByRole("button", { name: "Model for Honey's next run" }),
+  );
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "Deep" }),
+  );
+  await h.user.click(screen.getByRole("button", { name: "Set as default" }));
+  await h.user.keyboard("{Escape}");
+  await send();
+  expect(h.messages.send).toHaveBeenLastCalledWith(
+    "channel",
+    expect.stringContaining("first message"),
+    [first.pubkey],
+    [],
+    undefined,
+    [],
+    { [first.pubkey]: { model: "deep", effort: "high" } },
+  );
+
+  // Next run uses the personal default automatically without opening the picker.
+  await write("second message");
+  await screen.findByRole("button", { name: /Model.*effort/ });
+  await send();
+  expect(h.messages.send).toHaveBeenLastCalledWith(
+    "channel",
+    expect.stringContaining("second message"),
+    [first.pubkey],
+    [],
+    undefined,
+    [],
+    { [first.pubkey]: { model: "deep", effort: "high" } },
+  );
+
+  // Override back to the agent's shared default for one run only.
+  await write("one-off fast");
+  await h.user.click(
+    await screen.findByRole("button", { name: /Model.*effort/ }),
+  );
+  await h.user.click(
+    await screen.findByRole("button", { name: "Model for Honey's next run" }),
+  );
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "Fast" }),
+  );
+  await h.user.keyboard("{Escape}");
+  await send();
+  expect(h.messages.send).toHaveBeenLastCalledWith(
+    "channel",
+    expect.stringContaining("one-off fast"),
+    [first.pubkey],
+    [],
+    undefined,
+    [],
+    { [first.pubkey]: { model: "fast" } },
+  );
+
+  // Subsequent run automatically returns to the saved personal default.
+  await write("back to default");
+  await screen.findByRole("button", { name: /Model.*effort/ });
+  await send();
+  expect(h.messages.send).toHaveBeenLastCalledWith(
+    "channel",
+    expect.stringContaining("back to default"),
+    [first.pubkey],
+    [],
+    undefined,
+    [],
+    { [first.pubkey]: { model: "deep", effort: "high" } },
+  );
+
+  // Resetting returns future runs to the agent's own default without tags.
+  await write("after reset");
+  await h.user.click(
+    await screen.findByRole("button", { name: /Model.*effort/ }),
+  );
+  await h.user.click(
+    await screen.findByRole("button", { name: "Reset default" }),
+  );
+  await h.user.keyboard("{Escape}");
+  await send();
+  expect(h.messages.send).toHaveBeenLastCalledWith(
+    "channel",
+    expect.stringContaining("after reset"),
+    [first.pubkey],
+    [],
+  );
+});
+
 function soloModelPreferenceHarness(
   agents: Agents = sessionAgents("channel", [
     {
