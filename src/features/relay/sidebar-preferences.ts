@@ -25,6 +25,7 @@ import type { RelayReader } from "./reader.ts";
 export const WORKSPACE_COORDINATE = "channel-workspaces";
 export const WORKSPACE_SORT_COORDINATE = "channel-workspace-sort";
 export const WORKSPACE_FILTER_COORDINATE = "channel-workspace-filter";
+export const THREAD_STARS_COORDINATE = "thread-stars";
 export const HOME_SIDEBAR_SECTIONS = [
   "starred",
   "solo",
@@ -35,6 +36,7 @@ export const HOME_SIDEBAR_SECTIONS = [
 export const SIDEBAR_COORDINATES = [
   "channel-sections",
   "channel-stars",
+  THREAD_STARS_COORDINATE,
   "channel-mutes",
   "channel-sort",
   "channel-filter",
@@ -76,6 +78,7 @@ export function isSidebarPreferencesBatch(
 export const WORKSPACE_PREFERENCE_COORDINATES = [
   WORKSPACE_COORDINATE,
   "channel-stars",
+  THREAD_STARS_COORDINATE,
   "channel-mutes",
   WORKSPACE_SORT_COORDINATE,
   WORKSPACE_FILTER_COORDINATE,
@@ -366,6 +369,7 @@ export function projectWorkspacePreferences(
   mutes?: unknown,
   sort?: unknown,
   filters?: unknown,
+  threadStars?: unknown,
 ) {
   return projectSidebarPreferences(
     workspaces,
@@ -375,6 +379,7 @@ export function projectWorkspacePreferences(
     undefined,
     filters,
     true,
+    threadStars,
   );
 }
 
@@ -473,6 +478,7 @@ export type SidebarMuteMutator = (
 export type SidebarPreferences = SidebarGroups &
   Readonly<{
     starred: readonly string[];
+    starredThreads?: readonly StarredThread[];
     muted: readonly string[];
     sort?: Readonly<Record<string, SidebarSortMode>>;
     filters?: Readonly<Record<string, SidebarFilterMode>>;
@@ -526,6 +532,21 @@ export type SidebarSectionCreationMutator = (
   section: SidebarSectionDraft,
   signal: AbortSignal,
 ) => Promise<SidebarGroups>;
+export const MAX_STARRED_THREADS = 500;
+export type StarredThread = Readonly<{
+  channelId: string;
+  rootEventId: string;
+  updatedAt: number;
+}>;
+export type SidebarThreadStarIntent = Readonly<{
+  channelId: string;
+  rootEventId: string;
+  starred: boolean;
+}>;
+export type SidebarThreadStarMutator = (
+  intent: SidebarThreadStarIntent,
+  signal: AbortSignal,
+) => Promise<readonly StarredThread[]>;
 export type SidebarStarMutator = (
   intent: Readonly<{ channelId: string; starred: boolean }>,
   signal: AbortSignal,
@@ -554,6 +575,7 @@ export function projectSidebarPreferences(
   sortSectionIds?: readonly string[],
   filters?: unknown,
   workspaceRecord = false,
+  threadStars?: unknown,
 ): SidebarPreferences {
   const result: {
     sections: { id: string; name: string; icon?: string; order: number }[];
@@ -561,6 +583,7 @@ export function projectSidebarPreferences(
     sectionOrder?: readonly string[];
     legacyTemplates?: Readonly<Record<string, string>>;
     starred: string[];
+    starredThreads?: StarredThread[];
     sort?: Record<string, SidebarSortMode>;
     filters?: Record<string, SidebarFilterMode>;
     activeWindowSeconds?: Record<string, number>;
@@ -663,6 +686,49 @@ export function projectSidebarPreferences(
       )
         throw new Error("Invalid sidebar star");
       if (entry.starred) result.starred.push(id);
+    }
+  }
+  if (threadStars !== undefined) {
+    const data = object(threadStars);
+    if (data.version !== 1) throw new Error("Unsupported sidebar thread stars");
+    const threads = object(data.threads);
+    const starredThreads: StarredThread[] = [];
+    let count = 0;
+    for (const [channelId, rawChannel] of Object.entries(threads)) {
+      if (channelId === "__proto__")
+        throw new Error("Invalid sidebar thread star");
+      text(channelId);
+      const threadEntries = Object.entries(object(rawChannel));
+      for (const [rootEventId, raw] of threadEntries) {
+        if (!hexConversationId.test(rootEventId))
+          throw new Error("Invalid sidebar thread star");
+        count++;
+        if (count > MAX_STARRED_THREADS)
+          throw new Error("Sidebar thread star budget exceeded");
+        const entry = object(raw);
+        if (
+          typeof entry.starred !== "boolean" ||
+          typeof entry.updatedAt !== "number" ||
+          !Number.isFinite(entry.updatedAt) ||
+          entry.updatedAt < 0
+        )
+          throw new Error("Invalid sidebar thread star");
+        if (entry.starred)
+          starredThreads.push({
+            channelId,
+            rootEventId,
+            updatedAt: entry.updatedAt,
+          });
+      }
+    }
+    if (starredThreads.length) {
+      starredThreads.sort(
+        (a, b) =>
+          b.updatedAt - a.updatedAt ||
+          a.channelId.localeCompare(b.channelId) ||
+          a.rootEventId.localeCompare(b.rootEventId),
+      );
+      result.starredThreads = starredThreads;
     }
   }
   if (sort !== undefined) {

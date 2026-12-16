@@ -18,9 +18,11 @@ const records = new Map<string, ReturnType<typeof finalizeEvent>>();
 const defaultValue = (coordinate: string) =>
   coordinate === "channel-workspaces"
     ? { version: 1, sections: [], assignments: {} }
-    : coordinate === "channel-sort" || coordinate === "channel-filter"
-      ? { version: 1, groups: {} }
-      : { version: 1, channels: {} };
+    : coordinate === "thread-stars"
+      ? { version: 1, threads: {} }
+      : coordinate === "channel-sort" || coordinate === "channel-filter"
+        ? { version: 1, groups: {} }
+        : { version: 1, channels: {} };
 function signedRecord(
   coordinate: string,
   value: unknown,
@@ -86,6 +88,7 @@ function decode(events: ReturnType<typeof finalizeEvent>[]) {
         "channel-sections",
         "channel-workspaces",
         "channel-stars",
+        "thread-stars",
         "channel-mutes",
         "channel-sort",
         "channel-filter",
@@ -358,6 +361,99 @@ it("creates a section, moves a channel, stars, mutes and sorts with encrypted re
       .mocked(invoke)
       .mock.calls.filter(([command]) => command === "relay_sign_sidebar"),
   ).toHaveLength(8);
+});
+
+it("signs and confirms thread favorites in independent thread-stars coordinate so legacy channel-stars rewrites cannot clobber them", async () => {
+  const transport = await connectNativeTransport(community);
+  const rootA = "a".repeat(64);
+  const rootB = "b".repeat(64);
+  expect(
+    await transport.writeSidebarStar?.(
+      { channelId: "c1", starred: true },
+      signal,
+    ),
+  ).toEqual(["c1"]);
+  const afterAdd = await transport.writeSidebarThreadStar?.(
+    { channelId: "c1", rootEventId: rootA, starred: true },
+    signal,
+  );
+  expect(afterAdd).toEqual([
+    expect.objectContaining({ channelId: "c1", rootEventId: rootA }),
+  ]);
+  const afterSecond = await transport.writeSidebarThreadStar?.(
+    { channelId: "c2", rootEventId: rootB, starred: true },
+    signal,
+  );
+  expect(afterSecond).toHaveLength(2);
+
+  // Thread favorites live on their own coordinate; channel-stars stays purely channels-only.
+  const starRecord = records.get("channel-stars");
+  const threadStarRecord = records.get("thread-stars");
+  expect(starRecord).toBeDefined();
+  expect(threadStarRecord).toBeDefined();
+  expect(
+    Object.keys(
+      decode(starRecord ? [starRecord] : [])["channel-stars"] as object,
+    ).sort(),
+  ).toEqual(["channels", "version"]);
+
+  // Simulate an unmodified/legacy channels-only client (such as Buzz Mobile or older Desktop)
+  // reading channel-stars and rewriting the entire replaceable event with only { version, channels }.
+  const legacyChannelsRead = decode(starRecord ? [starRecord] : [])[
+    "channel-stars"
+  ] as {
+    version: number;
+    channels: Record<string, { starred: boolean; updatedAt: number }>;
+  };
+  expect(legacyChannelsRead.version).toBe(1);
+  expect(legacyChannelsRead.channels.c1?.starred).toBe(true);
+  const legacyRewritten = signedRecord(
+    "channel-stars",
+    {
+      version: 1,
+      channels: {
+        c1: {
+          starred: false,
+          updatedAt: (legacyChannelsRead.channels.c1?.updatedAt ?? 0) + 10,
+        },
+        c2: {
+          starred: true,
+          updatedAt: (legacyChannelsRead.channels.c1?.updatedAt ?? 0) + 10,
+        },
+      },
+    },
+    (starRecord?.created_at ?? 0) + 1,
+  );
+  records.set("channel-stars", legacyRewritten);
+
+  // Desktop reloads/syncs: both thread favorites survive AND the legacy chat star change syncs.
+  const synced = await transport.decodeSidebarPreferences?.(
+    [legacyRewritten, ...(threadStarRecord ? [threadStarRecord] : [])],
+    signal,
+  );
+  expect(synced?.starred).toEqual(["c2"]);
+  expect(synced?.starredThreads?.map((t) => t.rootEventId).sort()).toEqual([
+    rootA,
+    rootB,
+  ]);
+
+  // Removing one thread favorite leaves the other thread and channel-stars untouched.
+  const afterRemove = await transport.writeSidebarThreadStar?.(
+    { channelId: "c1", rootEventId: rootA, starred: false },
+    signal,
+  );
+  expect(afterRemove).toEqual([
+    expect.objectContaining({ channelId: "c2", rootEventId: rootB }),
+  ]);
+  expect(records.get("channel-stars")).toBe(legacyRewritten);
+
+  // Invalid rootEventId is rejected before signing.
+  await expect(
+    transport.writeSidebarThreadStar?.(
+      { channelId: "c1", rootEventId: "short", starred: true },
+      signal,
+    ),
+  ).rejects.toThrow("Invalid sidebar thread star intent");
 });
 
 it("does not report a competing write as saved", async () => {

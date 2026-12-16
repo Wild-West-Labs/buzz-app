@@ -32,6 +32,8 @@ export function useSidebarPreferences(
     dismissMoveError: queries.dismissMoveError,
     starWritable: queries.starWritable,
     setStar: queries.setStar,
+    threadStarWritable: queries.threadStarWritable,
+    setThreadStar: queries.setThreadStar,
     reload: queries.refresh,
     sortWritable: queries.sortWritable,
     setSort: queries.setSort,

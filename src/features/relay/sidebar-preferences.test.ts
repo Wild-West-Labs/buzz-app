@@ -284,7 +284,7 @@ it("reads legacy preferences through the production session, transport, and boun
     ])
       expect((await post(invalid)).status).toBe(400);
     expect((await post(records, "https://evil.test")).status).toBe(403);
-    expect((await post("x".repeat(960 * 1024))).status).toBe(413);
+    expect((await post("x".repeat(1152 * 1024))).status).toBe(413);
     expect(
       (await post(records, base, "unregistered/sidebar-preferences")).status,
     ).toBe(400);
@@ -337,7 +337,7 @@ it("reads legacy preferences through the production session, transport, and boun
       expect(await waiting.response).toBe(200);
       // Oversize and successful completion both return their slot.
       expect(
-        await (await upload(JSON.stringify("x".repeat(960 * 1024)))).response,
+        await (await upload(JSON.stringify("x".repeat(1152 * 1024)))).response,
       ).toBe(413);
       expect(await (await upload("[]")).response).toBe(200);
       const expired = held

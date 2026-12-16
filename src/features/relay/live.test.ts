@@ -7007,6 +7007,7 @@ it("delivers a canonical sidebar event through the emitted wire into the real se
       [
         "channel-sections",
         "channel-stars",
+        "thread-stars",
         "channel-mutes",
         "channel-sort",
         "channel-filter",

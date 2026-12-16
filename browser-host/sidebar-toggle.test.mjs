@@ -10,6 +10,9 @@ import {
   assertSidebarStarIntent,
   prepareSidebarStar,
   mutateSidebarStar,
+  assertSidebarThreadStarIntent,
+  prepareSidebarThreadStar,
+  mutateSidebarThreadStar,
   assertSidebarMuteIntent,
   prepareSidebarMute,
   mutateSidebarMute,
@@ -210,5 +213,141 @@ describe.each([
     expect(publish).toHaveBeenCalledOnce();
     await mutate(intent, h.secret, read, publish);
     expect(publish).toHaveBeenCalledOnce();
+  });
+});
+
+describe("sidebar thread star", () => {
+  const rootA = "a".repeat(64);
+  const rootB = "b".repeat(64);
+  function harness() {
+    const secret = generateSecretKey();
+    const viewer = getPublicKey(secret);
+    return {
+      secret,
+      viewer,
+      encrypt(payload, coordinate = "thread-stars") {
+        const key = nip44.v2.utils.getConversationKey(secret, viewer);
+        try {
+          return finalizeEvent(
+            {
+              kind: 30078,
+              created_at: 100,
+              tags: [["d", coordinate]],
+              content: nip44.v2.encrypt(JSON.stringify(payload), key),
+            },
+            secret,
+          );
+        } finally {
+          key.fill(0);
+        }
+      },
+    };
+  }
+
+  it("rejects invalid thread star intents before relay reads", async () => {
+    const h = harness();
+    for (const intent of [
+      null,
+      {},
+      { channelId: "", rootEventId: rootA, starred: true },
+      { channelId: "alpha", rootEventId: "bad", starred: true },
+      { channelId: "alpha", rootEventId: rootA, starred: "yes" },
+      { channelId: "alpha", rootEventId: rootA, starred: true, extra: 1 },
+    ])
+      expect(() => assertSidebarThreadStarIntent(intent)).toThrow(
+        "Invalid sidebar thread star intent",
+      );
+    const read = vi.fn();
+    await expect(
+      mutateSidebarThreadStar({}, h.secret, read, vi.fn()),
+    ).rejects.toThrow("Invalid sidebar thread star intent");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("encrypts thread favorites on thread-stars independently of channel-stars and survives legacy channel-stars rewrites", async () => {
+    const h = harness();
+    const channelStars = h.encrypt(
+      {
+        version: 1,
+        channels: { alpha: { starred: true, updatedAt: 10 } },
+      },
+      "channel-stars",
+    );
+    // Reject a channel-stars head passed to the thread-stars mutator.
+    expect(() =>
+      prepareSidebarThreadStar(
+        [channelStars],
+        { channelId: "alpha", rootEventId: rootA, starred: true },
+        h.secret,
+        50000,
+      ),
+    ).toThrow("Invalid sidebar thread star head");
+
+    const added = prepareSidebarThreadStar(
+      [],
+      { channelId: "alpha", rootEventId: rootA, starred: true },
+      h.secret,
+      50000,
+    );
+    expect(verifyEvent(added.event)).toBe(true);
+    expect(added.event.tags).toEqual([
+      ["d", "thread-stars"],
+      ["t", "thread-stars"],
+    ]);
+    const projected = decodeSidebarPreferences(
+      [channelStars, added.event],
+      h.secret,
+    );
+    expect(projected.starred).toEqual(["alpha"]);
+    expect(projected.starredThreads).toEqual([
+      { channelId: "alpha", rootEventId: rootA, updatedAt: 50000 },
+    ]);
+
+    let heads = [added.event];
+    const read = vi.fn(async () => heads);
+    const publish = vi.fn(async (event) => {
+      heads = [event];
+    });
+    await mutateSidebarThreadStar(
+      { channelId: "beta", rootEventId: rootB, starred: true },
+      h.secret,
+      read,
+      publish,
+    );
+    // Simulate a legacy client rewriting channel-stars with only channels (unstarring alpha, starring beta).
+    const legacyChannelRewrite = h.encrypt(
+      {
+        version: 1,
+        channels: {
+          alpha: { starred: false, updatedAt: 200 },
+          beta: { starred: true, updatedAt: 200 },
+        },
+      },
+      "channel-stars",
+    );
+    const afterSecond = decodeSidebarPreferences(
+      [legacyChannelRewrite, ...heads],
+      h.secret,
+    );
+    expect(afterSecond.starred).toEqual(["beta"]);
+    expect(afterSecond.starredThreads?.map((t) => t.rootEventId)).toEqual([
+      rootB,
+      rootA,
+    ]);
+
+    await mutateSidebarThreadStar(
+      { channelId: "alpha", rootEventId: rootA, starred: false },
+      h.secret,
+      read,
+      publish,
+    );
+    const afterRemove = decodeSidebarPreferences(
+      [legacyChannelRewrite, ...heads],
+      h.secret,
+    );
+    expect(afterRemove.starred).toEqual(["beta"]);
+    expect(afterRemove.starredThreads).toEqual([
+      expect.objectContaining({ channelId: "beta", rootEventId: rootB }),
+    ]);
   });
 });

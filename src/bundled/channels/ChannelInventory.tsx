@@ -9,6 +9,10 @@ import { SoloRegionCard, visibleSoloRegions } from "./SoloRegions";
 import type { ChatIcon, ChatMenu } from "../../features/conversation/service";
 import type { ContributionReader } from "../../features/conversation/contracts";
 import { SoloChatMenuItems } from "./SoloChatMenu";
+import {
+  FavoriteThreadMenuItems,
+  FavoriteThreadSidebarItem,
+} from "./FavoriteThreadSidebarItem";
 import { SoloChatName } from "./SoloChatName";
 import { ChannelMembersDialog } from "./ChannelMembersDialog";
 import { ConvertToChannel } from "../../features/solo/ConvertToChannel";
@@ -1870,6 +1874,36 @@ export function ChannelInventory({
     close: closeMenu,
   } = useChannelRowMenu(shownSections, rowActions);
   const [actionsMenuHandle] = useState(() => createMenuHandle());
+  const favoriteThreads = useMemo(() => {
+    if (chatsOnly) return [];
+    const starred = preferences.data?.starredThreads;
+    if (!starred?.length) return [];
+    const byId = new Map(channels.map((channel) => [channel.id, channel]));
+    return starred.flatMap((entry) => {
+      const channel = byId.get(entry.channelId);
+      if (
+        !channel ||
+        channel.archived ||
+        channel.huddle ||
+        channel.metadataPending
+      )
+        return [];
+      return [{ entry, channel }];
+    });
+  }, [chatsOnly, preferences.data?.starredThreads, channels]);
+  const [threadMenu, setThreadMenu] = useState<
+    | {
+        channelId: string;
+        rootEventId: string;
+        title: string;
+        anchor?: HTMLElement | undefined;
+        triggerId?: string | undefined;
+      }
+    | undefined
+  >(undefined);
+  const [threadContextPresent, setThreadContextPresent] = useState<
+    string | undefined
+  >(undefined);
   const openRowMenu = useCallback(
     (
       channel: ChannelSummary,
@@ -1878,6 +1912,7 @@ export function ChannelInventory({
       triggerId?: string,
     ) => {
       readAction.reset();
+      setThreadMenu(undefined);
       removedRowFocus.current = undefined;
       recoveryFocus.current = undefined;
       setActingOn(channel.id);
@@ -1888,7 +1923,39 @@ export function ChannelInventory({
   const closeRowMenu = useCallback(() => {
     readAction.reset();
     closeMenu();
+    setThreadMenu(undefined);
   }, [closeMenu, readAction.reset]);
+  const openThreadMenu = useCallback(
+    (
+      channelId: string,
+      rootEventId: string,
+      title: string,
+      anchor?: HTMLElement,
+      triggerId?: string,
+    ) => {
+      readAction.reset();
+      closeMenu();
+      setThreadMenu({ channelId, rootEventId, title, anchor, triggerId });
+      if (!triggerId) setThreadContextPresent(`${channelId}:${rootEventId}`);
+    },
+    [closeMenu, readAction.reset],
+  );
+  const removeFavoriteThread = useCallback(
+    (channelId: string, rootEventId: string) => {
+      setThreadMenu(undefined);
+      void preferences
+        .setThreadStar(channelId, rootEventId, false)
+        .catch((cause: unknown) => {
+          notify(
+            cause instanceof Error
+              ? cause.message
+              : "Couldn’t remove from Favorites.",
+            "error",
+          );
+        });
+    },
+    [preferences, notify],
+  );
   const currentRowMenu = useRef(rowMenu);
   // Hidden-state callbacks run in child layout effects, before parent effects.
   currentRowMenu.current = rowMenu;
@@ -1939,23 +2006,73 @@ export function ChannelInventory({
   }
   const openContextForTarget = useCallback(
     (target: EventTarget | null) => {
-      const element =
-        target instanceof Element
-          ? target.closest<HTMLElement>("[data-channel-row-context]")
-          : null;
-      if (!element) return false;
-      const channelId = element.dataset.channelRowContext;
-      const sectionKey = element.dataset.channelRowSection;
-      if (!channelId || !sectionKey) return false;
-      const channel = shownSections
-        .find((section) => section.key === sectionKey)
-        ?.rows.find((candidate) => candidate.id === channelId);
-      if (!channel) return false;
-      openRowMenu(channel, sectionKey);
+      if (!(target instanceof Element)) return false;
+      const element = target.closest<HTMLElement>("[data-channel-row-context]");
+      if (element) {
+        const channelId = element.dataset.channelRowContext;
+        const sectionKey = element.dataset.channelRowSection;
+        if (!channelId || !sectionKey) return false;
+        const channel = shownSections
+          .find((section) => section.key === sectionKey)
+          ?.rows.find((candidate) => candidate.id === channelId);
+        if (!channel) return false;
+        openRowMenu(channel, sectionKey);
+        return true;
+      }
+      const threadElement = target.closest<HTMLElement>(
+        "[data-favorite-thread-root]",
+      );
+      if (!threadElement) return false;
+      const channelId = threadElement.dataset.favoriteThreadChannel;
+      const rootEventId = threadElement.dataset.favoriteThreadRoot;
+      if (!channelId || !rootEventId) return false;
+      const match = favoriteThreads.find(
+        ({ entry }) =>
+          entry.channelId === channelId && entry.rootEventId === rootEventId,
+      );
+      if (!match) return false;
+      openThreadMenu(
+        channelId,
+        rootEventId,
+        threadElement.dataset.favoriteThreadTitle ?? "Thread",
+      );
       return true;
     },
-    [shownSections, openRowMenu],
+    [shownSections, openRowMenu, favoriteThreads, openThreadMenu],
   );
+  const threadMenuEntry = threadMenu
+    ? favoriteThreads.find(
+        ({ entry }) =>
+          entry.channelId === threadMenu.channelId &&
+          entry.rootEventId === threadMenu.rootEventId,
+      )
+    : undefined;
+  const threadMenuContent =
+    threadMenu && threadMenuEntry ? (
+      <FavoriteThreadMenuItems
+        channelId={threadMenu.channelId}
+        rootEventId={threadMenu.rootEventId}
+        writable={preferences.threadStarWritable}
+        onRemove={() =>
+          removeFavoriteThread(threadMenu.channelId, threadMenu.rootEventId)
+        }
+      />
+    ) : undefined;
+  const threadActionsMenuOpen = !!(threadMenu?.triggerId && threadMenuEntry);
+  const threadContextMenuOpen = !!(
+    threadMenu &&
+    !threadMenu.triggerId &&
+    threadMenuEntry
+  );
+  const activeThreadContextMenu =
+    threadContextMenuOpen && threadMenu
+      ? {
+          channelId: `thread:${threadMenu.channelId}:${threadMenu.rootEventId}`,
+          label: `Actions for ${threadMenu.title}`,
+          anchor: threadMenu.anchor,
+          content: threadMenuContent,
+        }
+      : undefined;
   const lastActionsMenu = useRef<
     { channelId: string; label: string; content: ReactNode } | undefined
   >(undefined);
@@ -1966,15 +2083,37 @@ export function ChannelInventory({
         label: `Actions for ${actionsChannel.name}`,
         content: actionsMenuContent,
       };
+    } else if (
+      threadActionsMenuOpen &&
+      threadMenu &&
+      threadMenuContent !== undefined
+    ) {
+      lastActionsMenu.current = {
+        channelId: `thread:${threadMenu.channelId}:${threadMenu.rootEventId}`,
+        label: `Actions for ${threadMenu.title}`,
+        content: threadMenuContent,
+      };
     }
-  }, [actionsChannel, actionsMenuContent]);
+  }, [
+    actionsChannel,
+    actionsMenuContent,
+    threadActionsMenuOpen,
+    threadMenu,
+    threadMenuContent,
+  ]);
   const activeActionsMenu = actionsChannel
     ? {
         channelId: actionsChannel.id,
         label: `Actions for ${actionsChannel.name}`,
         content: actionsMenuContent,
       }
-    : lastActionsMenu.current;
+    : threadActionsMenuOpen && threadMenu
+      ? {
+          channelId: `thread:${threadMenu.channelId}:${threadMenu.rootEventId}`,
+          label: `Actions for ${threadMenu.title}`,
+          content: threadMenuContent,
+        }
+      : lastActionsMenu.current;
   const activeContextMenu =
     contextChannel && contextRowMenu
       ? {
@@ -2031,6 +2170,13 @@ export function ChannelInventory({
   }, []);
   const handleContextMenuClosed = useCallback(
     (channelId: string, sectionKey: string) => {
+      if (channelId.startsWith("thread:")) {
+        const key = channelId.slice("thread:".length);
+        setThreadContextPresent((previous) =>
+          previous === key ? undefined : previous,
+        );
+        return;
+      }
       setContextMenuPresent((previous) =>
         previous?.channelId === channelId && previous.sectionKey === sectionKey
           ? undefined
@@ -2051,6 +2197,22 @@ export function ChannelInventory({
   const rowFocusTarget = useCallback(
     (channelId: string) => {
       const list = sidebar.list.current;
+      if (channelId.startsWith("thread:")) {
+        const rest = channelId.slice("thread:".length);
+        const splitAt = rest.lastIndexOf(":");
+        const parentId = splitAt > 0 ? rest.slice(0, splitAt) : "";
+        const rootId = splitAt > 0 ? rest.slice(splitAt + 1) : "";
+        const button =
+          parentId && rootId
+            ? list?.querySelector<HTMLElement>(
+                `button[data-favorite-thread-id="${CSS.escape(rootId)}"][data-favorite-thread-parent="${CSS.escape(parentId)}"]`,
+              )
+            : null;
+        if (button) return button;
+        return list?.querySelector<HTMLElement>(
+          '[data-sidebar-section="starred"] :is(details > summary, button[aria-expanded]:not([aria-haspopup]))',
+        );
+      }
       const row = activeChannelRows(list).find(
         (candidate) => candidate.dataset.channelId === channelId,
       );
@@ -2813,13 +2975,17 @@ export function ChannelInventory({
                         <SectionRowContextMenu
                           sectionKey={section.key}
                           open={
-                            contextMenuOpen &&
-                            contextRowMenu?.sectionKey === section.key
+                            (section.key === "starred" &&
+                              threadContextMenuOpen) ||
+                            (contextMenuOpen &&
+                              contextRowMenu?.sectionKey === section.key)
                           }
                           activeMenu={
-                            contextRowMenu?.sectionKey === section.key
-                              ? activeContextMenu
-                              : undefined
+                            section.key === "starred" && activeThreadContextMenu
+                              ? activeThreadContextMenu
+                              : contextRowMenu?.sectionKey === section.key
+                                ? activeContextMenu
+                                : undefined
                           }
                           onOpenTarget={openContextForTarget}
                           onClose={closeRowMenu}
@@ -2958,6 +3124,45 @@ export function ChannelInventory({
                                   />
                                 );
                               }),
+                              ...(section.key === "starred"
+                                ? favoriteThreads.map(({ entry, channel }) => {
+                                    const menuKey = `${entry.channelId}:${entry.rootEventId}`;
+                                    const threadMenuMatches =
+                                      threadMenu?.channelId ===
+                                        entry.channelId &&
+                                      threadMenu.rootEventId ===
+                                        entry.rootEventId;
+                                    return (
+                                      <FavoriteThreadSidebarItem
+                                        key={`thread:${menuKey}`}
+                                        session={queries}
+                                        scope={scope}
+                                        navigator={navigator}
+                                        entry={entry}
+                                        channel={channel}
+                                        onOpenThread={openActivityThread}
+                                        actionsMenuHandle={actionsMenuHandle}
+                                        actionsMenuOpen={
+                                          threadMenuMatches &&
+                                          !!threadMenu?.triggerId
+                                        }
+                                        menuOpen={
+                                          (threadMenuMatches &&
+                                            !threadMenu?.triggerId) ||
+                                          threadContextPresent === menuKey
+                                        }
+                                        onOpenMenu={(item, title, anchor) =>
+                                          openThreadMenu(
+                                            item.channelId,
+                                            item.rootEventId,
+                                            title,
+                                            anchor,
+                                          )
+                                        }
+                                      />
+                                    );
+                                  })
+                                : []),
                             ]}
                           </ChannelSidebarRows>
                         </SectionRowContextMenu>
@@ -3237,12 +3442,30 @@ export function ChannelInventory({
           )}
         <MenuRoot
           handle={actionsMenuHandle}
-          open={actionsMenuOpen}
-          triggerId={actionsMenuOpen ? actionsRowMenu.triggerId : null}
+          open={actionsMenuOpen || threadActionsMenuOpen}
+          triggerId={
+            actionsMenuOpen
+              ? actionsRowMenu.triggerId
+              : threadActionsMenuOpen && threadMenu?.triggerId
+                ? threadMenu.triggerId
+                : null
+          }
           onOpenChange={(open, details) => {
             const trigger =
               details.trigger instanceof HTMLElement ? details.trigger : null;
             if (open && trigger) {
+              const threadChannel = trigger.dataset.rowActionThreadChannel;
+              const threadRoot = trigger.dataset.rowActionThreadRoot;
+              if (threadChannel && threadRoot && trigger.id) {
+                openThreadMenu(
+                  threadChannel,
+                  threadRoot,
+                  trigger.dataset.rowActionThreadTitle ?? "Thread",
+                  trigger,
+                  trigger.id,
+                );
+                return;
+              }
               const sectionKey = trigger.dataset.rowActionSection;
               const channelId = trigger.dataset.rowActionChannel;
               const channel =
@@ -3253,7 +3476,10 @@ export function ChannelInventory({
                   : undefined;
               if (channel && sectionKey && trigger.id)
                 openRowMenu(channel, sectionKey, trigger, trigger.id);
-            } else if (!open && currentRowMenu.current?.triggerId) {
+            } else if (
+              !open &&
+              (currentRowMenu.current?.triggerId || threadMenu?.triggerId)
+            ) {
               closeRowMenu();
             }
           }}
@@ -3480,7 +3706,9 @@ function SectionRowContextMenu({
         onTouchStart={(event) => {
           const element =
             event.target instanceof Element
-              ? event.target.closest<HTMLElement>("[data-channel-row-context]")
+              ? event.target.closest<HTMLElement>(
+                  "[data-channel-row-context], [data-favorite-thread-root]",
+                )
               : null;
           if (!element) {
             lastTarget.current = null;

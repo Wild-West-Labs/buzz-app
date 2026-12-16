@@ -2394,6 +2394,7 @@ export const test = base.extend({
           "channel-mutes",
           "channel-sections",
           "channel-stars",
+          "thread-stars",
           "channel-sort",
           "channel-filter",
           "channel-workspaces",

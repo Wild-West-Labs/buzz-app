@@ -7,6 +7,8 @@ import {
   PencilSimpleIcon,
   PinIcon,
   PinOffIcon,
+  StarIcon,
+  StarOffIcon,
   TrashIcon,
 } from "../../shared/design-system/icons";
 import {
@@ -33,6 +35,12 @@ import type { MessageAttention } from "../relay/unread";
 import type { AgentOwnerAuthorization } from "../relay/messages";
 import type { OutgoingEvent } from "../relay/outbox";
 import { PIN_KIND, refusedPinCommand, UNPIN_KIND } from "../relay/pins";
+import {
+  isThreadFavorited,
+  seedFavoriteThreadTitle,
+} from "../relay/favorite-threads";
+import { validSidebarThreadEventId } from "../relay/sidebar-edits";
+import { threadTitleText } from "./thread-title-line";
 import { RefusedPin } from "./RefusedPin";
 import { followUpQueue } from "./follow-up-queue";
 import { usePinnedMessages } from "./use-pins";
@@ -547,6 +555,7 @@ export function MessageManagementItems({
     return group === "edit" ? <UnsentMessageItems {...props} /> : null;
   return group === "more" ? (
     <>
+      <FavoriteThreadItem {...props} />
       <FollowThreadItem {...props} />
       <PinMessageItem {...props} />
     </>
@@ -591,6 +600,74 @@ function UnsentMessageItems({
       {row.delivery === "unknown"
         ? "Remove from this device"
         : "Delete message"}
+    </MenuItem>
+  );
+}
+
+function FavoriteThreadItem({
+  row,
+  session,
+}: {
+  row: ChannelMessage;
+  session: RelaySession;
+}) {
+  const management = useManagedMessage(row, session);
+  const solo = useListedChannel(
+    session.channels,
+    row.channelId,
+    (channel) => channel?.channelType === "solo",
+  );
+  const preferences = session.sidebarPreferences;
+  const threadRootId = row.threadRootId ?? row.id;
+  const eligible =
+    !!management &&
+    !!preferences?.available &&
+    validSidebarThreadEventId(threadRootId) &&
+    (!solo || !!row.threadRootId || row.replyCount > 0);
+  const snapshot = useSyncExternalStore(
+    preferences?.subscribe ?? noop,
+    () => preferences?.snapshot(),
+    () => preferences?.snapshot(),
+  );
+  useEffect(() => {
+    if (eligible && preferences?.available && snapshot?.status === "idle") {
+      void preferences.ensure();
+    }
+  }, [eligible, preferences, snapshot?.status]);
+  if (!eligible || !preferences) return null;
+  const favorited = isThreadFavorited(
+    snapshot?.data?.starredThreads,
+    row.channelId,
+    threadRootId,
+  );
+  return (
+    <MenuItem
+      disabled={!preferences.threadStarWritable}
+      onClick={() => {
+        management.report(undefined);
+        if (!favorited && !row.threadRootId) {
+          const title = threadTitleText(row.content, row.attachments);
+          if (title)
+            seedFavoriteThreadTitle(
+              session,
+              row.channelId,
+              threadRootId,
+              title,
+            );
+        }
+        preferences
+          .setThreadStar(row.channelId, threadRootId, !favorited)
+          .catch((cause: unknown) =>
+            management.report(
+              cause instanceof Error
+                ? cause.message
+                : "Could not update Favorites. Try again.",
+            ),
+          );
+      }}
+    >
+      <MenuIcon>{favorited ? <StarOffIcon /> : <StarIcon />}</MenuIcon>
+      {favorited ? "Remove from Favorites" : "Add to Favorites"}
     </MenuItem>
   );
 }

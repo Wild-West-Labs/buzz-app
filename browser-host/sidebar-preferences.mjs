@@ -19,13 +19,14 @@ import {
   WORKSPACE_PREFERENCE_COORDINATES,
   WORKSPACE_SORT_COORDINATE,
   WORKSPACE_FILTER_COORDINATE,
+  THREAD_STARS_COORDINATE,
   workspaceBaseRecord,
   expandWorkspaceRecord,
   decodeLegacyWorkspaceEnvelope,
   workspacePayloadForSigning,
 } from "../src/features/relay/sidebar-preferences.ts";
 
-export const SIDEBAR_REQUEST_BYTES = 960 * 1024; // Five bounded encrypted coordinates.
+export const SIDEBAR_REQUEST_BYTES = 1152 * 1024; // Six bounded encrypted coordinates.
 export const SIDEBAR_HEAD_BYTES = 192 * 1024 + 4096; // One signed coordinate plus response framing.
 export const SIDEBAR_UPLOAD_SLOTS = 2;
 export const SIDEBAR_UPLOAD_MS = 10_000;
@@ -88,6 +89,7 @@ export function decodeSidebarPreferences(input, secret) {
         decoded.get("channel-mutes"),
         sort ?? decoded.get("channel-sort"),
         filter ?? decoded.get("channel-filter"),
+        decoded.get(THREAD_STARS_COORDINATE),
       );
     return projectSidebarPreferences(
       decoded.get("channel-sections"),
@@ -96,6 +98,8 @@ export function decodeSidebarPreferences(input, secret) {
       decoded.get("channel-sort"),
       undefined,
       decoded.get("channel-filter"),
+      false,
+      decoded.get(THREAD_STARS_COORDINATE),
     );
   } finally {
     key.fill(0);
