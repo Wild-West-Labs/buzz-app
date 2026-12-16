@@ -154,6 +154,7 @@
     "allow-plugin-host-request",
     "allow-plugin-host-community-request",
     "allow-plugin-host-community-browser-auth",
+    "allow-plugin-host-community-browser-auth-cancel",
     "allow-plugin-host-request-bytes",
     "allow-plugin-host-post-bytes",
     "allow-plugin-host-read-page",

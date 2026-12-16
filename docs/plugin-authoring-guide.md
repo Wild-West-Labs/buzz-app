@@ -687,6 +687,14 @@ redirecting to it. The host sends `POST { "code": "…" }` to the completion
 endpoint using the original community and viewer. Return only application
 status. Provider credentials and tokens stay on the server.
 
+Feature-detect `ctx.host.communityBrowserAuthCancelable` to let the person
+retry after closing the external browser. Pass the same request and
+`{ signal, onOpened? }`. `onOpened` runs when the handoff can be cancelled.
+Aborting the signal cancels the native listener, and the browser stays open
+if the person has not closed it. Ignore results from the abandoned attempt
+and await its settlement before starting another. A consent grant that the
+server has already saved may still be available.
+
 ## UI
 
 - The host supplies the shell, navigation, error boundaries, and the outer surface of panels and Settings. Don't add your own page frame, overlays, global styles or theme. Panels sit in a host card, so render only the body. Pages own their padding and scrolling.

@@ -71,6 +71,10 @@ export type HostCommunityBrowserAuth = Readonly<{
   startPath: string;
   completePath: string;
 }>;
+export type HostCommunityBrowserAuthOptions = Readonly<{
+  signal: AbortSignal;
+  onOpened?: () => void;
+}>;
 /** A multipart POST of one local `.tar.gz` file in the home directory, with
  * text fields beside it, to an origin the plugin declares. */
 export type HostUpload = Readonly<{
@@ -423,6 +427,13 @@ export interface Host {
   /** Browser authorization with a native-owned, one-use loopback handoff. */
   readonly communityBrowserAuth?:
     | ((input: HostCommunityBrowserAuth) => Promise<HostResponse>)
+    | undefined;
+  /** Cancellable browser handoff. Wait for it to settle before starting another. */
+  readonly communityBrowserAuthCancelable?:
+    | ((
+        input: HostCommunityBrowserAuth,
+        options: HostCommunityBrowserAuthOptions,
+      ) => Promise<HostResponse>)
     | undefined;
   /** POST-only, desktop and compatible native host required. A repeated call
    * authority rejects with unknown outcome, never resubmits or caches success.
@@ -1197,9 +1208,47 @@ export class HostService extends Service implements Host, HostFileWrites {
       this.communityCall("plugin_host_community_browser_auth", request);
   }
 
+  get communityBrowserAuthCancelable(): Host["communityBrowserAuthCancelable"] {
+    const owner = this.ctx.pluginOwner;
+    if (!owner || !isTauri()) return undefined;
+    return async (request, { signal, onOpened }) => {
+      signal.throwIfAborted();
+      let attempt: string | undefined;
+      const cancel = () => {
+        if (attempt !== undefined) {
+          // If the callback won the race, native completion may already be in flight.
+          // Keep awaiting the original invocation before letting the caller retry.
+          void invoke("plugin_host_community_browser_auth_cancel", {
+            id: owner.id,
+            attempt,
+          }).catch(() => {});
+        }
+      };
+      const opened = new Channel<string>((id) => {
+        attempt = id;
+        if (signal.aborted) cancel();
+        else onOpened?.();
+      });
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        const result = await this.communityCall(
+          "plugin_host_community_browser_auth",
+          request,
+          opened,
+        );
+        signal.throwIfAborted();
+        return result;
+      } finally {
+        signal.removeEventListener("abort", cancel);
+        opened.onmessage = () => {};
+      }
+    };
+  }
+
   private async communityCall(
     command: string,
     request: HostCommunityRequest | HostCommunityBrowserAuth,
+    onOpened?: Channel<string>,
   ): Promise<HostResponse> {
     const owner = this.ctx.pluginOwner;
     const relay = this.ctx.relay;
@@ -1219,6 +1268,7 @@ export class HostService extends Service implements Host, HostFileWrites {
       origin: before.origin,
       viewer: before.viewer,
       request,
+      ...(onOpened && { onOpened }),
     }).catch(rethrow);
     const after = relay.snapshot();
     if (

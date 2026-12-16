@@ -287,6 +287,14 @@ impl OAuthCallbackHost {
             .retain(|_, attempt| attempt.id != id);
         Ok(())
     }
+
+    pub(crate) fn cancel_handoff(&self, owner: &str, id: &str) -> Result<(), String> {
+        let mut attempts = self.0.lock().map_err(|_| "Sign-in unavailable")?;
+        if attempts.get(owner).is_some_and(|attempt| attempt.id == id) {
+            attempts.remove(owner);
+        }
+        Ok(())
+    }
 }
 
 async fn receive_callback(
