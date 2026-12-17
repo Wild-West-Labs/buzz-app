@@ -715,6 +715,7 @@ it("keeps a reply selected during a reopened thread's repair", async () => {
   const view = h.session.thread("a", root.id);
   const repair = view.refresh();
   const rootRead = h.next();
+  const repairWindow = h.next();
   const selecting = view.retarget(first.id, new AbortController().signal);
   h.next().respond([first]);
   await flush();
@@ -722,7 +723,7 @@ it("keeps a reply selected during a reopened thread's repair", async () => {
   expect(await selecting).toBe("selected");
   // Newer replies pushed it past the repair's range; it was still read.
   rootRead.respond([root]);
-  await respondWindow(h, []);
+  await threadWindowAnswer(by, repairWindow, []);
   await repair;
   expect(view.snapshot().replies.map((row) => row.id)).toEqual([first.id]);
 });
@@ -737,14 +738,18 @@ it("keeps a resume when its reopened view closes mid-read, and drops every resum
   const quick = h.session.thread("a", root.id);
   const pending = quick.refresh();
   const read = h.next();
+  const quickWindow = h.next();
   quick.dispose();
   expect(read.signal?.aborted).toBe(true);
+  expect(quickWindow.signal?.aborted).toBe(true);
   await pending;
   const view = h.session.thread("a", root.id);
   expect(view.snapshot().status).toBe("ready");
   const denied = view.refresh();
   h.next().fail(new ReadError("denied", "Relay read failed (403)"));
+  const deniedWindow = h.next();
   await denied;
+  expect(deniedWindow.signal?.aborted).toBe(true);
   view.dispose();
   expect(h.session.thread("a", root.id).snapshot().status).toBe("idle");
 });
@@ -890,7 +895,6 @@ it("purges atomically on access loss, fences late results and allows explicit re
   await loading;
   expect(h.view.snapshot().replies).toEqual([]);
   const fresh = h.view.refresh();
-  h.next().respond([root]);
   await respondThread(h, [reply("fresh", 13)]);
   await fresh;
   expect(h.view.snapshot().replies.map((row) => row.content)).toEqual([

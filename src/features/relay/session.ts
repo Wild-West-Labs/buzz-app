@@ -3751,6 +3751,65 @@ export function createRelaySession(
         throw new Error("Relay view capacity unavailable");
       if (!/^[0-9a-f]{64}$/.test(messageId))
         throw new Error("Thread needs a valid message ID");
+      // Unadmitting channel-scoped reader for ordinary threads so createThreadView
+      // can overlap root revalidation with the first thread_window read while still
+      // admitting the verified root strictly before window rows/aux.
+      const ordinaryReader: RelayReader = {
+        async read(filters, settings) {
+          if (!transport) throw new Error("Relay is disconnected");
+          if (
+            storeCachedOnly ||
+            filters.some((filter) =>
+              filter["#h"]?.some((id) => channels.queries.get?.(id)?.cached),
+            )
+          )
+            throw new ReadError(
+              "unavailable",
+              "Reconnect to refresh conversation access.",
+            );
+          const start = startingChannel(channelId);
+          if (start) {
+            const aborted = settings?.signal;
+            aborted?.throwIfAborted();
+            let stop = () => {};
+            await Promise.race([
+              start.catch(() => {
+                throw new ReadError(
+                  "unavailable",
+                  "This chat isn't available.",
+                );
+              }),
+              ...(aborted
+                ? [
+                    new Promise<void>((resolve) => {
+                      const done = () => resolve();
+                      aborted.addEventListener("abort", done, { once: true });
+                      stop = () => aborted.removeEventListener("abort", done);
+                    }),
+                  ]
+                : []),
+            ]).finally(() => stop());
+            aborted?.throwIfAborted();
+          }
+          const epoch = accessEpoch;
+          let events: readonly RelayEvent[];
+          try {
+            events = await requests.reader.read(filters, settings);
+          } catch (error) {
+            if (
+              !closed &&
+              epoch === accessEpoch &&
+              readErrorKind(error) === "denied"
+            )
+              channels.denyChannel(channelId, error);
+            throw error;
+          }
+          if (closed || epoch !== accessEpoch)
+            throw new DOMException("Stale relay read", "AbortError");
+          settings?.signal?.throwIfAborted();
+          return events.filter((event) => event.kind !== PRODUCT_FEEDBACK_KIND);
+        },
+      };
       // Exact selection is available to an existing ordinary thread too; its
       // raw evidence keeps the same access, cap and atomic-admission checks.
       const targetReader: RelayReader = {
@@ -3798,14 +3857,14 @@ export function createRelaySession(
         relayAuthor: transport?.relayAuthor ?? "",
         signingAuthority: transport?.archiveAuthority,
         agentOwner: profiles.queries.owner,
-        reader: options?.exact ? targetReader : verified,
+        reader: options?.exact ? targetReader : ordinaryReader,
         targetReader,
         admitTarget: (events) => accept(events, false),
         exact: options?.exact ?? false,
         openedRoot: options?.openedRoot,
         subthread: options?.subthread ?? false,
         priority: options?.priority,
-        admit: options?.exact ? (events) => accept(events, false) : undefined,
+        admit: (events) => accept(events, !options?.exact),
         seed,
         resume,
         local: localViews,

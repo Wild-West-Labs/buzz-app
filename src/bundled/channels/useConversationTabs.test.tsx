@@ -2887,3 +2887,212 @@ it.each([
     );
   },
 );
+
+it("offers Add to Favorites / Remove from Favorites in the right-pane tab context menu alongside Rename tab for supported thread and conversation tabs", async () => {
+  const user = userEvent.setup();
+  const rootId = "a".repeat(64);
+  const alpha = { id: "alpha", name: "Alpha" };
+  const beta = { id: "beta", name: "Beta", channelType: "dm" as const };
+  const archived = {
+    id: "old",
+    name: "Archived",
+    archived: true,
+    readOnly: true,
+  };
+  let starred: string[] = [];
+  let starredThreads: {
+    channelId: string;
+    rootEventId: string;
+    updatedAt: number;
+  }[] = [];
+  const prefListeners = new Set<() => void>();
+  let prefSnap = {
+    status: "ready" as const,
+    data: {
+      sections: [],
+      assignments: {},
+      starred,
+      starredThreads,
+      muted: [],
+    },
+  };
+  const emitPrefs = () => {
+    prefSnap = {
+      status: "ready",
+      data: {
+        sections: [],
+        assignments: {},
+        starred,
+        starredThreads,
+        muted: [],
+      },
+    };
+    for (const listener of prefListeners) listener();
+  };
+  const setThreadStar = vi.fn(
+    async (channelId: string, rootEventId: string, value: boolean) => {
+      starredThreads = value
+        ? [...starredThreads, { channelId, rootEventId, updatedAt: 1 }]
+        : starredThreads.filter(
+            (item) =>
+              !(
+                item.channelId === channelId && item.rootEventId === rootEventId
+              ),
+          );
+      emitPrefs();
+    },
+  );
+  const setStar = vi.fn(async (channelId: string, value: boolean) => {
+    starred = value
+      ? [...starred, channelId]
+      : starred.filter((id) => id !== channelId);
+    emitPrefs();
+  });
+  const session = {
+    viewer: "viewer",
+    scope: "https://relay.example:viewer",
+    channels: {
+      list: () => ({ status: "ready", channels: [alpha, beta, archived] }),
+      window: (id: string) => ({
+        rows:
+          id === "alpha"
+            ? [{ id: rootId, content: "Launch checklist", attachments: [] }]
+            : [],
+      }),
+    },
+    sidebarPreferences: {
+      available: true,
+      starWritable: true,
+      threadStarWritable: true,
+      snapshot: () => prefSnap,
+      subscribe: (listener: () => void) => {
+        prefListeners.add(listener);
+        return () => void prefListeners.delete(listener);
+      },
+      ensure: vi.fn(async () => {}),
+      setThreadStar,
+      setStar,
+    },
+  } as unknown as RelaySession;
+  const profilePanel: RegisteredPanel = {
+    key: "buzz.profiles/profile",
+    pluginId: "buzz.profiles",
+    revision: "1",
+    id: "profile",
+    title: "Profile",
+    matches: () => true,
+    component: () => <div>Profile</div>,
+  };
+  const panelList = [profilePanel];
+  const panels = {
+    snapshot: () => panelList,
+    subscribe: () => () => {},
+    resolve: () => profilePanel,
+  } as unknown as Panels;
+  const relay = {
+    snapshot: () => ({ status: "ready", session }),
+  } as unknown as RelayData;
+
+  let state!: ReturnType<typeof useChannelTabState>;
+  let workspace!: ReturnType<typeof useConversationTabs>;
+  function Harness() {
+    state = useChannelTabState(session, "alpha");
+    workspace = useConversationTabs({
+      profiles: new Map(),
+      state,
+      relay,
+      session,
+      panels,
+      current: alpha,
+      channels: [alpha, beta, archived],
+      scope: "https://relay.example:viewer",
+      conversationIcon: () => null,
+      leadingIds: [],
+      continuingVisit: true,
+      isLive: () => true,
+      openLink: () => false,
+    });
+    return (
+      <PanelWorkspace
+        label="Right pane tabs"
+        value={workspace.selectedTab}
+        select={workspace.selectPanelTab}
+        items={workspace.items.map((item) => ({ ...item, content: null }))}
+        tabMenu={{
+          key: "side",
+          closeAll: workspace.closeAllTabs,
+          closeOthers: workspace.closeOtherTabs,
+        }}
+      />
+    );
+  }
+
+  render(<Harness />);
+  act(() => {
+    state.openThreadTab("alpha", rootId, rootId, undefined, "side");
+    state.setTabs((tabs) => [
+      ...tabs,
+      { id: "conversation:beta", kind: "conversation", channelId: "beta" },
+      {
+        id: `thread:old:${"b".repeat(64)}`,
+        kind: "thread",
+        channelId: "old",
+        messageId: "b".repeat(64),
+      },
+    ]);
+    workspace.open(
+      { panel: profilePanel, channelId: "alpha", target: "profile" },
+      true,
+    );
+  });
+
+  // Thread tab offers Add to Favorites alongside Rename tab and toggles to Remove from Favorites.
+  const threadTab = screen.getByRole("tab", { name: "Launch checklist" });
+  fireEvent.contextMenu(threadTab);
+  expect(
+    (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
+  ).toEqual([
+    "Add to Favorites",
+    "Rename tab",
+    "Close other tabs",
+    "Close all tabs",
+  ]);
+  await user.click(screen.getByRole("menuitem", { name: "Add to Favorites" }));
+  await vi.waitFor(() =>
+    expect(setThreadStar).toHaveBeenCalledWith("alpha", rootId, true),
+  );
+
+  fireEvent.contextMenu(threadTab);
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Remove from Favorites" }),
+  );
+  await vi.waitFor(() =>
+    expect(setThreadStar).toHaveBeenCalledWith("alpha", rootId, false),
+  );
+
+  // Conversation (DM) tab offers Add to Favorites / Remove from Favorites.
+  const dmTab = screen.getByRole("tab", { name: "Beta" });
+  fireEvent.contextMenu(dmTab);
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Add to Favorites" }),
+  );
+  await vi.waitFor(() => expect(setStar).toHaveBeenCalledWith("beta", true));
+
+  fireEvent.contextMenu(dmTab);
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Remove from Favorites" }),
+  );
+  await vi.waitFor(() => expect(setStar).toHaveBeenCalledWith("beta", false));
+
+  // Panel tabs and archived channel tabs do NOT offer Favorites actions.
+  fireEvent.contextMenu(screen.getByRole("tab", { name: "Profile" }));
+  expect(
+    (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
+  ).toEqual(["Close other tabs", "Close all tabs"]);
+  await user.keyboard("{Escape}");
+
+  fireEvent.contextMenu(screen.getByRole("tab", { name: "Thread · Archived" }));
+  expect(
+    (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
+  ).toEqual(["Rename tab", "Close other tabs", "Close all tabs"]);
+});

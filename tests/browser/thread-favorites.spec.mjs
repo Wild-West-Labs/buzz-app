@@ -397,3 +397,327 @@ test.describe("nested Favorites layout and per-thread notification badges", () =
     await expect(favBeta.locator("[data-channel-needs-you]")).toHaveCount(0);
   });
 });
+
+test.describe("Favorites right-click rename, active highlight sync, and right-pane tab Favorites action", () => {
+  test.use({
+    productionBroker: true,
+    savedSidebar: true,
+    historyCounts: { alpha: 3, beta: 2 },
+  });
+
+  test("renames saved threads via Favorites context menu in top-level and nested layouts, syncs open tabs and persists across reload", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const favorites = page.locator('[data-sidebar-section="starred"]');
+
+    // Open Beta (not in Favorites -> top-level) and favorite a thread.
+    await page.locator('button[data-channel-id="beta"]').click();
+    const betaRow = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary beta message 1" })
+      .first();
+    await expect(betaRow).toBeVisible();
+    const betaRootId = await betaRow.getAttribute("data-message-id");
+    expect(betaRootId).toMatch(/^[0-9a-f]{64}$/);
+
+    const starSaved = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/sidebar-thread-star") &&
+        response.ok(),
+    );
+    await betaRow.click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: "Add to Favorites", exact: true })
+      .click();
+    await starSaved;
+
+    const topLevelFavorite = favorites.locator(
+      `button[data-favorite-thread-id="${betaRootId}"]`,
+    );
+    await expect(topLevelFavorite).toBeVisible();
+
+    // Open the thread so its right-pane tab is open too.
+    await topLevelFavorite.click();
+    const betaTab = page.locator(
+      `[role="tab"][data-tab-value="thread:beta:${betaRootId}"]`,
+    );
+    await expect(betaTab).toBeVisible();
+
+    // Right-click the saved thread directly in Favorites and rename it in place.
+    await topLevelFavorite.click({ button: "right" });
+    const renameItem = page.getByRole("menuitem", {
+      name: "Rename",
+      exact: true,
+    });
+    await expect(renameItem).toBeVisible();
+    await renameItem.click();
+    const renameInput = favorites.getByRole("textbox", {
+      name: "Thread name",
+      exact: true,
+    });
+    await expect(renameInput).toBeFocused();
+    await renameInput.fill("Beta Launch Spec");
+    await renameInput.press("Enter");
+
+    // Both Favorites row (top-level with #Beta) and open right-pane tab update immediately.
+    await expect(topLevelFavorite).toContainText("Beta Launch Spec");
+    await expect(topLevelFavorite).toContainText("#Beta");
+    await expect(betaTab).toContainText("Beta Launch Spec");
+
+    // Now favorite a thread in Alpha (Alpha IS in Favorites -> nested layout).
+    await favorites.locator('button[data-channel-id="alpha"]').click();
+    const alphaRow = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary alpha message 1" })
+      .first();
+    await expect(alphaRow).toBeVisible();
+    const alphaRootId = await alphaRow.getAttribute("data-message-id");
+    expect(alphaRootId).toMatch(/^[0-9a-f]{64}$/);
+
+    const alphaStarSaved = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/sidebar-thread-star") &&
+        response.ok(),
+    );
+    await alphaRow.click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: "Add to Favorites", exact: true })
+      .click();
+    await alphaStarSaved;
+
+    const nestedFavorite = favorites.locator(
+      `[data-favorite-thread-row][data-favorite-thread-nested] button[data-favorite-thread-id="${alphaRootId}"]`,
+    );
+    await expect(nestedFavorite).toBeVisible();
+
+    // Escape cancels rename on nested row without changing title.
+    await nestedFavorite.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+    const cancelInput = favorites.getByRole("textbox", {
+      name: "Thread name",
+      exact: true,
+    });
+    await expect(cancelInput).toBeFocused();
+    await cancelInput.fill("Should Not Save");
+    await cancelInput.press("Escape");
+    await expect(nestedFavorite).toContainText("primary alpha message 1");
+
+    // Rename nested saved thread and confirm it stays nested without #Alpha subtitle.
+    await nestedFavorite.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+    const nestedInput = favorites.getByRole("textbox", {
+      name: "Thread name",
+      exact: true,
+    });
+    await expect(nestedInput).toBeFocused();
+    await nestedInput.fill("Alpha Architecture Notes");
+    await nestedInput.press("Enter");
+    await expect(nestedFavorite).toContainText("Alpha Architecture Notes");
+    await expect(nestedFavorite).not.toContainText("#Alpha");
+
+    // Reload and verify both renamed Favorites titles persist.
+    await page.reload();
+    const reloadedFavorites = page.locator('[data-sidebar-section="starred"]');
+    await expect(
+      reloadedFavorites.locator(
+        `button[data-favorite-thread-id="${betaRootId}"]`,
+      ),
+    ).toContainText("Beta Launch Spec");
+    await expect(
+      reloadedFavorites.locator(
+        `[data-favorite-thread-row][data-favorite-thread-nested] button[data-favorite-thread-id="${alphaRootId}"]`,
+      ),
+    ).toContainText("Alpha Architecture Notes");
+
+    // Clearing the custom name from Favorites restores the original root message title.
+    const reloadedBeta = reloadedFavorites.locator(
+      `button[data-favorite-thread-id="${betaRootId}"]`,
+    );
+    await reloadedBeta.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Rename", exact: true }).click();
+    const clearInput = reloadedFavorites.getByRole("textbox", {
+      name: "Thread name",
+      exact: true,
+    });
+    await expect(clearInput).toBeFocused();
+    await clearInput.fill("");
+    await clearInput.press("Enter");
+    await expect(reloadedBeta).toContainText("primary beta message 1");
+  });
+
+  test("keeps Favorites active highlight synced when navigating right-pane thread tabs and lets users favorite/unfavorite from the right-pane tab menu", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const favorites = page.locator('[data-sidebar-section="starred"]');
+    const alphaFavorite = favorites.locator('button[data-channel-id="alpha"]');
+    await expect(alphaFavorite).toBeVisible();
+
+    // Locate three messages in Alpha (two will be favorited, one stays unfavorited).
+    const row1 = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary alpha message 0" })
+      .first();
+    const row2 = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary alpha message 1" })
+      .first();
+    const row3 = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary alpha message 2" })
+      .first();
+    await expect(row1).toBeVisible();
+    await expect(row2).toBeVisible();
+    await expect(row3).toBeVisible();
+    const id1 = (await row1.getAttribute("data-message-id")) ?? "";
+    const id2 = (await row2.getAttribute("data-message-id")) ?? "";
+    const id3 = (await row3.getAttribute("data-message-id")) ?? "";
+
+    // Open threads 1, 2, and 3 in the right panel via message context menu -> Reply.
+    for (const row of [row1, row2, row3]) {
+      await row.click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Reply", exact: true }).click();
+    }
+    const tab1 = page.locator(
+      `[role="tab"][data-tab-value="thread:alpha:${id1}"]`,
+    );
+    const tab2 = page.locator(
+      `[role="tab"][data-tab-value="thread:alpha:${id2}"]`,
+    );
+    const tab3 = page.locator(
+      `[role="tab"][data-tab-value="thread:alpha:${id3}"]`,
+    );
+    await expect(tab1).toBeVisible();
+    await expect(tab2).toBeVisible();
+    await expect(tab3).toBeVisible();
+
+    // Add thread 1 and thread 2 to Favorites directly from the right-pane tab context menu!
+    for (const tab of [tab1, tab2]) {
+      const saved = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname.endsWith("/sidebar-thread-star") &&
+          response.ok(),
+      );
+      await tab.click({ button: "right" });
+      const menu = page.getByRole("menu", { name: /^Actions for .* tab$/ });
+      await expect(
+        menu.getByRole("menuitem", { name: "Rename tab", exact: true }),
+      ).toBeVisible();
+      const addFav = menu.getByRole("menuitem", {
+        name: "Add to Favorites",
+        exact: true,
+      });
+      await expect(addFav).toBeVisible();
+      await addFav.click();
+      await saved;
+    }
+
+    const fav1 = favorites.locator(`button[data-favorite-thread-id="${id1}"]`);
+    const fav2 = favorites.locator(`button[data-favorite-thread-id="${id2}"]`);
+    await expect(fav1).toBeVisible();
+    await expect(fav2).toBeVisible();
+
+    // Currently thread 3 (unfavorited) is selected in the right pane -> neither fav1 nor fav2 is highlighted, #Alpha IS highlighted.
+    await expect(fav1).not.toHaveAttribute("aria-current", "page");
+    await expect(fav2).not.toHaveAttribute("aria-current", "page");
+    await expect(alphaFavorite).toHaveAttribute("aria-current", "page");
+
+    // Click thread 1's tab in the right panel -> fav1 highlights immediately, parent #Alpha is not double-highlighted.
+    await tab1.click();
+    await expect(fav1).toHaveAttribute("aria-current", "page");
+    await expect(fav2).not.toHaveAttribute("aria-current", "page");
+    await expect(alphaFavorite).not.toHaveAttribute("aria-current", "page");
+
+    // Switch to thread 2's tab in the right panel -> highlight moves from fav1 to fav2 (no stale highlight!).
+    await tab2.click();
+    await expect(fav2).toHaveAttribute("aria-current", "page");
+    await expect(fav1).not.toHaveAttribute("aria-current", "page");
+    await expect(alphaFavorite).not.toHaveAttribute("aria-current", "page");
+
+    // Switch to unfavorited thread 3's tab in the right panel -> saved thread highlight clears, parent #Alpha highlights again.
+    await tab3.click();
+    await expect(fav1).not.toHaveAttribute("aria-current", "page");
+    await expect(fav2).not.toHaveAttribute("aria-current", "page");
+    await expect(alphaFavorite).toHaveAttribute("aria-current", "page");
+
+    // Switch back to thread 2, then close thread 2's tab -> highlight moves to adjacent thread tab (or clears cleanly).
+    await tab2.click();
+    await expect(fav2).toHaveAttribute("aria-current", "page");
+
+    // Right-click thread 2's tab -> now shows Remove from Favorites alongside Rename tab.
+    const removed = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/sidebar-thread-star") &&
+        response.ok(),
+    );
+    await tab2.click({ button: "right" });
+    const menu2 = page.getByRole("menu", { name: /^Actions for .* tab$/ });
+    await expect(
+      menu2.getByRole("menuitem", { name: "Rename tab", exact: true }),
+    ).toBeVisible();
+    await menu2
+      .getByRole("menuitem", { name: "Remove from Favorites", exact: true })
+      .click();
+    await removed;
+    await expect(fav2).toHaveCount(0);
+
+    // Switch to thread 1 -> fav1 highlighted; close the right panel -> fav1 highlight clears and #Alpha highlights.
+    await tab1.click();
+    await expect(fav1).toHaveAttribute("aria-current", "page");
+    await page.getByRole("button", { name: "Toggle tab pane" }).click();
+    await expect(fav1).not.toHaveAttribute("aria-current", "page");
+    await expect(alphaFavorite).toHaveAttribute("aria-current", "page");
+
+    // Verify top-level saved thread highlight sync in #Beta (parent not in Favorites).
+    await page.locator('button[data-channel-id="beta"]').click();
+    const betaRow0 = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary beta message 0" })
+      .first();
+    const betaRow1 = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary beta message 1" })
+      .first();
+    await expect(betaRow0).toBeVisible();
+    await expect(betaRow1).toBeVisible();
+    const betaId0 = (await betaRow0.getAttribute("data-message-id")) ?? "";
+    const betaId1 = (await betaRow1.getAttribute("data-message-id")) ?? "";
+    for (const row of [betaRow0, betaRow1]) {
+      await row.click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Reply", exact: true }).click();
+    }
+    const betaTab0 = page.locator(
+      `[role="tab"][data-tab-value="thread:beta:${betaId0}"]`,
+    );
+    const betaTab1 = page.locator(
+      `[role="tab"][data-tab-value="thread:beta:${betaId1}"]`,
+    );
+    await expect(betaTab0).toBeVisible();
+    await expect(betaTab1).toBeVisible();
+    const betaSaved = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/sidebar-thread-star") &&
+        response.ok(),
+    );
+    await betaTab0.click({ button: "right" });
+    await page
+      .getByRole("menu", { name: /^Actions for .* tab$/ })
+      .getByRole("menuitem", { name: "Add to Favorites", exact: true })
+      .click();
+    await betaSaved;
+    const favBeta0 = favorites.locator(
+      `button[data-favorite-thread-id="${betaId0}"]`,
+    );
+    await expect(favBeta0).toBeVisible();
+    await expect(favBeta0).toContainText("#Beta");
+    // betaTab1 (unfavorited) is active -> favBeta0 is not highlighted; click betaTab0 -> favBeta0 highlights.
+    await expect(favBeta0).not.toHaveAttribute("aria-current", "page");
+    await betaTab0.click();
+    await expect(favBeta0).toHaveAttribute("aria-current", "page");
+    await betaTab1.click();
+    await expect(favBeta0).not.toHaveAttribute("aria-current", "page");
+  });
+});

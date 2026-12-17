@@ -164,7 +164,7 @@ export function createThreadView({
   openedRoot,
   subthread = false,
   priority = "foreground",
-  admit = (events) => events,
+  admit: admitEvents,
   clock = new MessageClock(),
   dropped: openedDropped = false,
   now = Date.now,
@@ -230,10 +230,14 @@ export function createThreadView({
   });
   const reader = retrying(sourceReader);
   const targetReader = retrying(sourceTargetReader);
+  const admit = admitEvents ?? ((events: readonly RelayEvent[]) => events);
   const acceptTarget = admitTarget ?? admit;
-  // Only a view created exact reads through a reader that returns rows
-  // unadmitted; a retarget makes a view exact but keeps its reader.
-  const unadmitted = exact;
+  // A reader paired with an explicit `admit` callback (or an exact view) returns
+  // unadmitted rows, so root revalidation and the first window read can safely
+  // overlap and admit in root-first order. Callers passing an admitting reader
+  // without `admit` stay sequential so root aux is never dropped before the root.
+  const startedExact = Boolean(exact);
+  const unadmitted = startedExact || admitEvents !== undefined;
   const subthreadId = subthread ? messageId : undefined;
   let branchOpening: Parameters<ThreadView["refresh"]>[0];
   let disposed = false;
@@ -999,23 +1003,80 @@ export function createThreadView({
           }
         }
       }
-      if (!rootId) {
-        const selected = await reader.read(
-          [{ ids: [messageId], "#h": [channelId], limit: 1 }],
-          { signal: owned.signal },
+      const windowReadFor = (targetRoot: string, signal: AbortSignal) =>
+        reader.read(
+          [
+            {
+              kinds: THREAD_WINDOW_KINDS,
+              "#h": [channelId],
+              "#e": [targetRoot],
+              depth_limit: 100,
+              limit: nextPages === 0 ? INITIAL_WINDOW_SIZE : PAGE_SIZE,
+              include_aux: true,
+              thread_window: true,
+              ...(nextCursor
+                ? { until: nextCursor.created_at, before_id: nextCursor.id }
+                : {}),
+            },
+          ],
+          { signal, ...yielding },
         );
-        if (!active()) return;
-        const event = selected.find(
+      let prefetchedRoot: readonly RelayEvent[] | undefined;
+      let firstWindow: ReturnType<typeof windowReadFor> | undefined;
+      if (!rootId) {
+        // When opening an unseeded thread with a root hint matching `messageId`
+        // (e.g. Favorites or a channel thread link), overlap the initial window
+        // read with the root lookup. A mismatched hint cancels the speculative
+        // window and falls back to the verified root cleanly.
+        let speculative: AbortController | undefined;
+        let speculativeWindow: ReturnType<typeof windowReadFor> | undefined;
+        const selectedRead = reader.read(
+          [{ ids: [messageId], "#h": [channelId], limit: 1 }],
+          { signal: owned.signal, ...yielding },
+        );
+        const overlapWindow = unadmitted && (startedExact || !established);
+        if (overlapWindow && openedRoot === messageId) {
+          speculative = new AbortController();
+          speculativeWindow = windowReadFor(
+            messageId,
+            AbortSignal.any([owned.signal, speculative.signal]),
+          );
+          speculativeWindow.catch(() => undefined);
+        }
+        let selected: readonly RelayEvent[];
+        try {
+          selected = await selectedRead;
+        } catch (error) {
+          speculative?.abort();
+          throw error;
+        }
+        if (!active()) {
+          speculative?.abort();
+          return;
+        }
+        const candidates = unadmitted ? visible(selected) : selected;
+        const event = candidates.find(
           (event) =>
             event.id === messageId &&
             isThreadContent(event) &&
             inChannel(event, channelId),
         );
         if (!event) {
+          speculative?.abort();
           missing = true;
           throw new Error("The selected message is unavailable.");
         }
-        rootId = threadReference(event)?.rootId ?? event.id;
+        const ref = threadReference(event);
+        rootId = ref?.rootId ?? event.id;
+        if (!ref) {
+          // `selected` is already this run's fresh root response; reuse it and
+          // any matching speculative window instead of issuing a duplicate root read.
+          prefetchedRoot = selected;
+          firstWindow = speculativeWindow;
+        } else {
+          speculative?.abort();
+          if (unadmitted) admit(selected);
+        }
       }
       const threadRoot = rootId;
       const requireRoot = (events: readonly RelayEvent[]) => {
@@ -1038,36 +1099,22 @@ export function createThreadView({
         }
         if (proofEpoch === rootProofEpoch) verifiedRootId = threadRoot;
       };
-      const windowRead = () =>
-        reader.read(
-          [
-            {
-              kinds: THREAD_WINDOW_KINDS,
-              "#h": [channelId],
-              "#e": [threadRoot],
-              depth_limit: 100,
-              limit: nextPages === 0 ? INITIAL_WINDOW_SIZE : PAGE_SIZE,
-              include_aux: true,
-              thread_window: true,
-              ...(nextCursor
-                ? { until: nextCursor.created_at, before_id: nextCursor.id }
-                : {}),
-            },
-          ],
-          { signal: owned.signal, ...yielding },
-        );
+      const windowRead = () => windowReadFor(threadRoot, owned.signal);
       // Window requests cannot batch an ID lookup with a window. Admit the
       // verified root first so channel-less root aux has visibility evidence:
       // the first window's rows are read only after it.
       // Revalidate once per run, not once per page of a retained-range repair.
-      const rootRead = reader.read(
-        [{ ids: [threadRoot], "#h": [channelId], limit: 1 }],
-        { signal: owned.signal, ...yielding },
-      );
-      let firstWindow: ReturnType<typeof windowRead> | undefined;
+      const rootRead = prefetchedRoot
+        ? Promise.resolve(prefetchedRoot)
+        : reader.read([{ ids: [threadRoot], "#h": [channelId], limit: 1 }], {
+            signal: owned.signal,
+            ...yielding,
+          });
       // An admitting reader would drop root aux from a window answered
       // before the root; only an unadmitting one overlaps the window.
-      if (unadmitted) {
+      // Ordinary reconnect repairs (`established`) keep root revalidation ahead
+      // of the window read so a failed repair reads no extra page.
+      if (unadmitted && (startedExact || !established) && !firstWindow) {
         firstWindow = windowRead();
         firstWindow.catch(() => undefined);
       }

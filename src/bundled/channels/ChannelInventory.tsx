@@ -13,6 +13,7 @@ import {
   FavoriteThreadMenuItems,
   FavoriteThreadSidebarItem,
 } from "./FavoriteThreadSidebarItem";
+import { useActiveThread } from "./useChannelTabState";
 import { SoloChatName } from "./SoloChatName";
 import { ChannelMembersDialog } from "./ChannelMembersDialog";
 import { ConvertToChannel } from "../../features/solo/ConvertToChannel";
@@ -887,18 +888,27 @@ export function ChannelInventory({
     visit: AbortSignal;
   }>();
   const [renamingChat, setRenamingChat] = useState<string>();
+  const [renamingThread, setRenamingThread] = useState<
+    { channelId: string; rootEventId: string } | undefined
+  >();
+  const pendingRenameThread = useRef<
+    { channelId: string; rootEventId: string } | undefined
+  >(undefined);
+  const renamingThreadActive = useRef(false);
+  renamingThreadActive.current = !!renamingThread;
   const renameFocus = useRef<{ id: string; from: Element | null } | undefined>(
     undefined,
   );
   const pendingChatClick = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const renamingSection = sections.find(({ rows }) =>
-    rows.some(
-      (channel) =>
-        channel.id === renamingChat && channel.channelType === "solo",
-    ),
-  )?.key;
+  const renamingSection =
+    sections.find(({ rows }) =>
+      rows.some(
+        (channel) =>
+          channel.id === renamingChat && channel.channelType === "solo",
+      ),
+    )?.key ?? (renamingThread ? "starred" : undefined);
   if (renamingChat && !renamingSection) setRenamingChat(undefined);
   const renameChat = useCallback((id: string) => {
     setRenamingChat(id);
@@ -1891,6 +1901,23 @@ export function ChannelInventory({
       return [{ entry, channel }];
     });
   }, [chatsOnly, preferences.data?.starredThreads, channels]);
+  const activeThread = useActiveThread(
+    queries,
+    navigator,
+    scope,
+    preserveSidebar || composingMessage,
+  );
+  if (
+    renamingThread &&
+    !favoriteThreads.some(
+      ({ entry }) =>
+        entry.channelId === renamingThread.channelId &&
+        entry.rootEventId === renamingThread.rootEventId,
+    )
+  ) {
+    pendingRenameThread.current = undefined;
+    setRenamingThread(undefined);
+  }
   const [threadMenu, setThreadMenu] = useState<
     | {
         channelId: string;
@@ -1939,6 +1966,32 @@ export function ChannelInventory({
       if (!triggerId) setThreadContextPresent(`${channelId}:${rootEventId}`);
     },
     [closeMenu, readAction.reset],
+  );
+  const startRenameFavoriteThread = useCallback(
+    (channelId: string, rootEventId: string) => {
+      pendingRenameThread.current = { channelId, rootEventId };
+      setThreadMenu(undefined);
+      setRenamingChat(undefined);
+    },
+    [],
+  );
+  const finishRenameFavoriteThread = useCallback(
+    (channelId: string, rootEventId: string, focus: boolean) => {
+      pendingRenameThread.current = undefined;
+      renameFocus.current = focus
+        ? {
+            id: `thread:${channelId}:${rootEventId}`,
+            from: document.activeElement,
+          }
+        : undefined;
+      setRenamingThread((previous) =>
+        previous?.channelId === channelId &&
+        previous.rootEventId === rootEventId
+          ? undefined
+          : previous,
+      );
+    },
+    [],
   );
   const removeFavoriteThread = useCallback(
     (channelId: string, rootEventId: string) => {
@@ -2053,6 +2106,12 @@ export function ChannelInventory({
         channelId={threadMenu.channelId}
         rootEventId={threadMenu.rootEventId}
         writable={preferences.threadStarWritable}
+        onRename={() =>
+          startRenameFavoriteThread(
+            threadMenu.channelId,
+            threadMenu.rootEventId,
+          )
+        }
         onRemove={() =>
           removeFavoriteThread(threadMenu.channelId, threadMenu.rootEventId)
         }
@@ -2167,6 +2226,16 @@ export function ChannelInventory({
       setCreatingFor({ channel: pendingCreate.current });
       pendingCreate.current = undefined;
     }
+    const pendingThread = pendingRenameThread.current;
+    if (
+      pendingThread &&
+      channelId ===
+        `thread:${pendingThread.channelId}:${pendingThread.rootEventId}`
+    ) {
+      pendingRenameThread.current = undefined;
+      renamingThreadActive.current = true;
+      setRenamingThread(pendingThread);
+    }
   }, []);
   const handleContextMenuClosed = useCallback(
     (channelId: string, sectionKey: string) => {
@@ -2175,6 +2244,7 @@ export function ChannelInventory({
         setThreadContextPresent((previous) =>
           previous === key ? undefined : previous,
         );
+        rowMenuClosed(channelId);
         return;
       }
       setContextMenuPresent((previous) =>
@@ -2229,7 +2299,9 @@ export function ChannelInventory({
   );
   const rowMenuFinalFocus = useCallback(
     (channelId: string) =>
-      pendingCreate.current
+      pendingCreate.current ||
+      pendingRenameThread.current ||
+      renamingThreadActive.current
         ? false
         : recoveryFocus.current
           ? (rowFocusTarget(recoveryFocus.current) ?? false)
@@ -2260,7 +2332,7 @@ export function ChannelInventory({
   }, [rowFocus, rowFocusTarget, sidebarFocusFallback, slotsMounted]);
   useLayoutEffect(() => {
     const intent = renameFocus.current;
-    if (renamingChat || !intent || !slotsMounted) return;
+    if (renamingChat || renamingThread || !intent || !slotsMounted) return;
     // Let the editor unmount and the disclosure finish committing before
     // restoring focus. Preserve any focus the user has moved in the meantime.
     const frame = requestAnimationFrame(() => {
@@ -2271,7 +2343,9 @@ export function ChannelInventory({
         document.activeElement !== intent.from
       )
         return;
-      const section = channelSectionKey(intent.id);
+      const section = intent.id.startsWith("thread:")
+        ? "starred"
+        : channelSectionKey(intent.id);
       const summary = sidebar.collapsed.includes(section)
         ? sidebar.list.current?.querySelector<HTMLElement>(
             `[data-sidebar-section="${CSS.escape(section)}"] details > summary`,
@@ -2284,6 +2358,7 @@ export function ChannelInventory({
     return () => cancelAnimationFrame(frame);
   }, [
     renamingChat,
+    renamingThread,
     slotsMounted,
     channelSectionKey,
     rowFocusTarget,
@@ -3010,6 +3085,15 @@ export function ChannelInventory({
                                 const threadMenuMatches =
                                   threadMenu?.channelId === entry.channelId &&
                                   threadMenu.rootEventId === entry.rootEventId;
+                                const isThreadSelected =
+                                  !!activeThread &&
+                                  activeThread.channelId === entry.channelId &&
+                                  activeThread.rootId === entry.rootEventId;
+                                const isThreadRenaming =
+                                  renamingThread?.channelId ===
+                                    entry.channelId &&
+                                  renamingThread.rootEventId ===
+                                    entry.rootEventId;
                                 return (
                                   <FavoriteThreadSidebarItem
                                     key={`thread:${menuKey}`}
@@ -3019,6 +3103,15 @@ export function ChannelInventory({
                                     entry={entry}
                                     channel={threadChannel}
                                     nested={nested}
+                                    selected={isThreadSelected}
+                                    renaming={isThreadRenaming}
+                                    onFinishRename={(focus) =>
+                                      finishRenameFavoriteThread(
+                                        entry.channelId,
+                                        entry.rootEventId,
+                                        focus,
+                                      )
+                                    }
                                     onOpenThread={openActivityThread}
                                     actionsMenuHandle={actionsMenuHandle}
                                     actionsMenuOpen={
@@ -3127,8 +3220,19 @@ export function ChannelInventory({
                                         renderFavoriteThread(item, true),
                                       ),
                                     ];
+                                  const hasSelectedNestedThread =
+                                    section.key === "starred" &&
+                                    !!activeThread &&
+                                    nestedThreads.some(
+                                      ({ entry }) =>
+                                        entry.channelId ===
+                                          activeThread.channelId &&
+                                        entry.rootEventId ===
+                                          activeThread.rootId,
+                                    );
                                   const selected =
                                     !preserveSidebar &&
+                                    !hasSelectedNestedThread &&
                                     current?.id === channel.id
                                       ? current.id
                                       : undefined;

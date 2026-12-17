@@ -1,4 +1,8 @@
 import type { Navigation } from "../../features/navigation/controller";
+import {
+  coversWorkspace,
+  type OpenTarget,
+} from "../../features/navigation/targets";
 import { retainTabVisits } from "../../features/messages/tab-visit-lifetime";
 import { threadTabPane } from "../../features/messages/thread-preferences";
 import {
@@ -7,6 +11,7 @@ import {
   useMemo,
   useSyncExternalStore,
 } from "react";
+import { splitPartition } from "../../features/relay/partition";
 import type { RelaySession } from "../../features/relay/session";
 import {
   readSavedThreadTabName,
@@ -73,6 +78,8 @@ type State = {
   selected: string;
   /** Selected main-pane tab; undefined is the channel conversation. */
   mainSelected?: string | undefined;
+  /** The pane most recently activated when both panes hold a thread tab. */
+  activePane?: TabPane | undefined;
   /** Addressed thread visits, separate from the bounded layout snapshots. */
   routedVisits?:
     | Record<string, { channelId: string; messageId: string; rootId: string }>
@@ -284,8 +291,8 @@ function withThread(
     ? state.tabs.map((tab) => (tab.id === id ? next : tab))
     : [...state.tabs, next];
   return tabPane(next) === "main"
-    ? { ...state, tabs, mainSelected: id }
-    : { ...state, tabs, selected: id, paneOpen: true };
+    ? { ...state, tabs, mainSelected: id, activePane: "main" }
+    : { ...state, tabs, selected: id, paneOpen: true, activePane: "side" };
 }
 
 // Pages mount and unmount during navigation; their tab descriptors belong to
@@ -432,12 +439,20 @@ function createTabStore(session: RelaySession) {
   const mounts = new Map<string, number>();
   return {
     visible: (key: string) => mounts.has(key),
+    mountedKeys: () => [...mounts.keys()],
     mount(key: string) {
-      mounts.set(key, (mounts.get(key) ?? 0) + 1);
+      const next = (mounts.get(key) ?? 0) + 1;
+      mounts.set(key, next);
+      if (next === 1) {
+        for (const listener of listeners) listener();
+      }
       return () => {
         const remaining = (mounts.get(key) ?? 1) - 1;
         if (remaining) mounts.set(key, remaining);
-        else mounts.delete(key);
+        else {
+          mounts.delete(key);
+          for (const listener of listeners) listener();
+        }
       };
     },
     prune(ids: ReadonlySet<string>) {
@@ -536,6 +551,214 @@ const named = (tab: ConversationTab, name: string): ConversationTab =>
 export const rootOfTab = (tab: Extract<ConversationTab, { kind: "thread" }>) =>
   tab.rootId ??
   (tab.id.slice(`thread:${tab.channelId}:`.length).split(":")[0] as string);
+/** A thread actively displayed in the current workspace (inline, side pane, or main pane). */
+export type ActiveThread = Readonly<{
+  channelId: string;
+  rootId: string;
+}>;
+
+function activeThreadInState(
+  state: State | undefined,
+): ActiveThread | undefined {
+  if (!state) return undefined;
+  const sideId = state.paneOpen ? sideSelection(state) : "";
+  const sideTab = sideId
+    ? state.tabs.find(
+        (tab): tab is ThreadTab =>
+          tab.kind === "thread" && tabPane(tab) === "side" && tab.id === sideId,
+      )
+    : undefined;
+  const mainTab = state.mainSelected
+    ? state.tabs.find(
+        (tab): tab is ThreadTab =>
+          tab.kind === "thread" &&
+          tabPane(tab) === "main" &&
+          tab.id === state.mainSelected,
+      )
+    : undefined;
+  if (sideTab && mainTab) {
+    const chosen = state.activePane === "main" ? mainTab : sideTab;
+    return { channelId: chosen.channelId, rootId: rootOfTab(chosen) };
+  }
+  if (sideTab)
+    return { channelId: sideTab.channelId, rootId: rootOfTab(sideTab) };
+  if (mainTab)
+    return { channelId: mainTab.channelId, rootId: rootOfTab(mainTab) };
+  return undefined;
+}
+
+/** Subscribes to tab/pane changes across all workspaces in `session`. */
+export function subscribeWorkspaceTabs(
+  session: RelaySession,
+  listener: () => void,
+): () => void {
+  return storeOf(session).subscribe(listener);
+}
+
+/** Resolves the thread currently shown in the active workspace for `target`.
+ * Prefers the live mounted tab workspace (handling side-panel tab switches,
+ * main-pane tabs, panel switches, and pane closes) while preserving inline
+ * sheets and pre-mount route fallbacks. */
+export function activeWorkspaceThread(
+  session: RelaySession,
+  target: OpenTarget,
+  scope: string,
+  entryId?: number | string,
+  preserveSidebar = false,
+): ActiveThread | undefined {
+  if (preserveSidebar || coversWorkspace(target)) return undefined;
+  const parts = splitPartition(scope);
+  if (!parts) return undefined;
+  if (
+    "scope" in target &&
+    target.scope &&
+    (target.scope.viewer !== parts.viewer ||
+      target.scope.communityOrigin !== parts.communityOrigin)
+  )
+    return undefined;
+  const store = storeOf(session);
+  if (target.kind === "conversation") {
+    if (target.inline) {
+      return {
+        channelId: target.inlineChannel ?? target.channelId,
+        rootId: target.inline,
+      };
+    }
+    const key = keyOf("messages", target.channelId);
+    const state = store.snapshot()[key];
+    const pendingRoute =
+      !!target.threadRootId &&
+      entryId !== undefined &&
+      state?.visit !== undefined &&
+      !state.visit.startsWith(`${entryId}:`);
+    if (store.visible(key) && state && !pendingRoute) {
+      return activeThreadInState(state);
+    }
+    if (target.threadRootId) {
+      return { channelId: target.channelId, rootId: target.threadRootId };
+    }
+    return undefined;
+  }
+  if (target.kind === "page") {
+    const params =
+      target.route?.params &&
+      typeof target.route.params === "object" &&
+      !Array.isArray(target.route.params)
+        ? (target.route.params as Record<string, unknown>)
+        : undefined;
+    if (
+      target.pluginId === "buzz.bestie" &&
+      typeof params?.inline === "string" &&
+      typeof params?.channelId === "string"
+    ) {
+      return {
+        channelId:
+          typeof params.inlineChannel === "string"
+            ? params.inlineChannel
+            : params.channelId,
+        rootId: params.inline,
+      };
+    }
+    const pageKey = keyOf(`page:${target.pageId}`, "");
+    if (store.visible(pageKey)) {
+      return activeThreadInState(store.snapshot()[pageKey]);
+    }
+    if (target.pluginId === "buzz.bestie") {
+      for (const mountedKey of store.mountedKeys()) {
+        if (mountedKey.startsWith('["messages",')) {
+          const active = activeThreadInState(store.snapshot()[mountedKey]);
+          if (active) return active;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Subscribes to the authoritative active thread across navigation and workspace tabs. */
+export function useActiveThread(
+  session: RelaySession,
+  navigator: Navigation,
+  scope: string,
+  preserveSidebar = false,
+): ActiveThread | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const stopNav = navigator.subscribe?.(listener);
+      const stopTabs = subscribeWorkspaceTabs(session, listener);
+      return () => {
+        stopNav?.();
+        stopTabs();
+      };
+    },
+    [navigator, session],
+  );
+  const encoded = useSyncExternalStore(
+    subscribe,
+    () => {
+      const entry = navigator.snapshot?.()?.entry;
+      if (!entry?.target) return "";
+      const active = activeWorkspaceThread(
+        session,
+        entry.target,
+        scope,
+        entry.id,
+        preserveSidebar,
+      );
+      return active ? `${active.channelId}\0${active.rootId}` : "";
+    },
+    () => "",
+  );
+  return useMemo(() => {
+    if (!encoded) return undefined;
+    const splitAt = encoded.indexOf("\0");
+    if (splitAt <= 0) return undefined;
+    return {
+      channelId: encoded.slice(0, splitAt),
+      rootId: encoded.slice(splitAt + 1),
+    };
+  }, [encoded]);
+}
+
+/** Renames a thread across all open workspaces in `session` and persists its
+ * custom name in scoped `tab-names` view state (or clears it when blank). */
+export function renameSessionThread(
+  session: RelaySession,
+  channelId: string,
+  rootId: string,
+  name: string,
+): void {
+  const store = storeOf(session);
+  const trimmed = name.trim();
+  const snapshot = store.snapshot();
+  let updatedOpenTab = false;
+  for (const [key, state] of Object.entries(snapshot)) {
+    const matches = state.tabs.some(
+      (tab) =>
+        tab.kind === "thread" &&
+        tab.channelId === channelId &&
+        rootOfTab(tab) === rootId,
+    );
+    if (!matches) continue;
+    updatedOpenTab = true;
+    store.update(key, (current) => ({
+      ...current,
+      tabs: current.tabs.map((tab) =>
+        tab.kind === "thread" &&
+        tab.channelId === channelId &&
+        rootOfTab(tab) === rootId
+          ? named(tab, trimmed)
+          : tab,
+      ),
+    }));
+  }
+  setSessionThreadTabName(
+    session,
+    threadTabNameKey(channelId, rootId),
+    trimmed || (updatedOpenTab ? "" : undefined),
+  );
+}
+
 /** A channel's own thread tabs in its workspace, changed from outside the
  * page. Tabs the viewer opened for other channels' threads are left alone.
  * Opening never moves the viewer's selection or focus, and closing refuses
@@ -611,6 +834,7 @@ export function channelTabs(session: RelaySession, navigation?: Navigation) {
           ...opened,
           selected: sideSelection(state) || state.selected,
           mainSelected: state.mainSelected,
+          activePane: state.activePane,
           paneOpen:
             pane === "side" && sideEmpty(state) ? false : state.paneOpen,
         };
@@ -850,6 +1074,7 @@ export function useChannelTabState(
             // that is gone.
             selected: sideSelection(state) || state.selected,
             mainSelected: state.mainSelected,
+            activePane: state.activePane,
             paneOpen:
               (thread?.pane ?? threadTabPane()) === "side" && sideEmpty(state)
                 ? false
@@ -888,11 +1113,13 @@ export function useChannelTabState(
           ...(pane === "main"
             ? {
                 mainSelected: id,
+                activePane: "main" as const,
                 ...(left && state.selected === id ? { selected: "" } : {}),
               }
             : {
                 selected: id,
                 paneOpen: true,
+                activePane: "side" as const,
                 ...(left && state.mainSelected === id
                   ? { mainSelected: undefined }
                   : {}),
@@ -1031,7 +1258,14 @@ export function useChannelTabState(
   const selectMain = useCallback(
     (mainSelected: string | undefined) =>
       update((s) =>
-        s.mainSelected === mainSelected ? s : { ...s, mainSelected },
+        s.mainSelected === mainSelected &&
+        (mainSelected === undefined || s.activePane === "main")
+          ? s
+          : {
+              ...s,
+              mainSelected,
+              ...(mainSelected !== undefined ? { activePane: "main" } : {}),
+            },
       ),
     [update],
   );
@@ -1040,7 +1274,7 @@ export function useChannelTabState(
       update((s) => ({
         ...s,
         selected,
-        ...(selected ? { paneOpen: true } : {}),
+        ...(selected ? { paneOpen: true, activePane: "side" } : {}),
       })),
     [update],
   );
@@ -1106,8 +1340,8 @@ export function useChannelTabState(
         const tab = threadTab(s.tabs, channelId, rootId);
         if (!tab) return s;
         return tabPane(tab) === "main"
-          ? { ...s, mainSelected: tab.id }
-          : { ...s, selected: tab.id, paneOpen: true };
+          ? { ...s, mainSelected: tab.id, activePane: "main" }
+          : { ...s, selected: tab.id, paneOpen: true, activePane: "side" };
       }),
     [update],
   );

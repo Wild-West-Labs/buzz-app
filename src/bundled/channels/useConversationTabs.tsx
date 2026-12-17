@@ -12,6 +12,14 @@ import {
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
+import {
+  isThreadFavorited,
+  seedFavoriteThreadTitle,
+} from "../../features/relay/favorite-threads";
+import { validSidebarThreadEventId } from "../../features/relay/sidebar-edits";
+import { threadTitleText } from "../../features/messages/thread-title-line";
+import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
+import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { ByteLru } from "../../features/relay/budget";
 import type { ConversationExtensions } from "../../features/conversation/contracts";
 import { MAX_MARKDOWN_LENGTH } from "../../features/relay/message-content";
@@ -297,6 +305,17 @@ export function useConversationTabs({
 }) {
   const currentId = current?.id;
   const viewer = queries.viewer;
+  const notify = useToastNotification();
+  const soloRegions = useSoloNavigation(queries);
+  const preferences = queries.sidebarPreferences;
+  const prefSnapshot = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => preferences?.subscribe(listener) ?? (() => {}),
+      [preferences],
+    ),
+    () => preferences?.snapshot(),
+    () => preferences?.snapshot(),
+  );
   const { entries, setEntries } = tabState;
   const panelHistory = useRef({ onVisitPanel, onClosePanel });
   panelHistory.current = { onVisitPanel, onClosePanel };
@@ -1016,6 +1035,76 @@ export function useConversationTabs({
       parent: confirmed && parentOf(tab, confirmed),
     };
   }
+  function favoriteAction(tab: Tab, target: ChannelSummary | undefined) {
+    if (
+      !preferences?.available ||
+      !target ||
+      target.archived ||
+      target.huddle ||
+      target.cached ||
+      (target.readOnly && target.viewerRole !== "guest")
+    )
+      return undefined;
+    if (tab.kind === "thread") {
+      const rootId = rootOfTab(tab);
+      if (!preferences.threadStarWritable || !validSidebarThreadEventId(rootId))
+        return undefined;
+      const favorited = isThreadFavorited(
+        prefSnapshot?.data?.starredThreads,
+        tab.channelId,
+        rootId,
+      );
+      return {
+        label: favorited ? "Remove from Favorites" : "Add to Favorites",
+        run: () => {
+          if (!favorited) {
+            const root = queries.channels
+              .window(tab.channelId)
+              .rows.find((row) => row.id === rootId);
+            const title = root
+              ? threadTitleText(root.content, root.attachments)
+              : undefined;
+            if (title)
+              seedFavoriteThreadTitle(queries, tab.channelId, rootId, title);
+          }
+          if (preferences.snapshot().status === "idle") {
+            void preferences.ensure();
+          }
+          void preferences
+            .setThreadStar(tab.channelId, rootId, !favorited)
+            .catch((cause: unknown) =>
+              notify(
+                cause instanceof Error
+                  ? cause.message
+                  : "Couldn’t update Favorites.",
+                "error",
+              ),
+            );
+        },
+      };
+    }
+    if (!preferences.starWritable || soloRegions.managed.has(target.id))
+      return undefined;
+    const favorited = !!prefSnapshot?.data?.starred.includes(tab.channelId);
+    return {
+      label: favorited ? "Remove from Favorites" : "Add to Favorites",
+      run: () => {
+        if (preferences.snapshot().status === "idle") {
+          void preferences.ensure();
+        }
+        void preferences
+          .setStar(tab.channelId, !favorited)
+          .catch((cause: unknown) =>
+            notify(
+              cause instanceof Error
+                ? cause.message
+                : "Couldn’t update Favorites.",
+              "error",
+            ),
+          );
+      },
+    };
+  }
   function tabItem(tab: Tab) {
     const target = tabChannel(tab);
     const openChannel = openInChannel(tab, target);
@@ -1023,6 +1112,7 @@ export function useConversationTabs({
       tab.kind === "thread" && target && moveThreadInline?.can(tab)
         ? () => closeConversationTab(tab.id, true)
         : undefined;
+    const favorite = favoriteAction(tab, target);
     const actions = [
       ...(moveInline ? [{ label: "Move inline", run: moveInline }] : []),
       ...(openChannel
@@ -1034,6 +1124,7 @@ export function useConversationTabs({
             },
           ]
         : []),
+      ...(favorite ? [favorite] : []),
     ];
     return {
       id: tab.id,
