@@ -107,6 +107,11 @@ import { JumpToLatestButton } from "./JumpToLatestButton";
 import { correctScrollTop } from "./scroll-correction";
 import { contentSelector } from "./useFloatingActionBar";
 import { markThreadRoot } from "./missing-thread-roots";
+import { threadTitleText } from "./thread-title-line";
+import {
+  isThreadFavorited,
+  seedFavoriteThreadTitle,
+} from "../relay/favorite-threads";
 
 export type ThreadPanelProps = {
   intro?: ReactNode;
@@ -872,6 +877,24 @@ function ThreadMessages({
     else if (resolvedRoot)
       markThreadRoot(session.scope, channelId, resolvedRoot, true);
   }, [rootMissing, resolvedRoot, session.scope, channelId, messageId]);
+  const rootTitle =
+    !snapshot.resumed && snapshot.root
+      ? threadTitleText(snapshot.root.content, snapshot.root.attachments) ||
+        "Untitled thread"
+      : undefined;
+  useEffect(() => {
+    if (
+      resolvedRoot &&
+      rootTitle &&
+      isThreadFavorited(
+        session.sidebarPreferences?.snapshot().data?.starredThreads,
+        channelId,
+        resolvedRoot,
+      )
+    ) {
+      seedFavoriteThreadTitle(session, channelId, resolvedRoot, rootTitle);
+    }
+  }, [session, channelId, resolvedRoot, rootTitle]);
   // Read the current root only when sharing; paging must not invalidate every reply row.
   const getThreadRoot = useCallback(() => {
     const current = view.snapshot();

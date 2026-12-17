@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
+import { needsYouForThread, nothingNeedsYou } from "../../features/relay/inbox";
 import { rowUnread } from "../../features/relay/unread";
 import {
   useConfirmedMute,
@@ -167,6 +168,131 @@ export function UnreadCount({
   const needs = useNeedsYou(session, channelId);
   if (!needs.waiting)
     return <UnreadBadge session={session} channelId={channelId} dm={dm} />;
+  return (
+    <span data-channel-needs-you="">
+      <CountBadge
+        count={needs.count}
+        label={needsYouLabel(needs.count)}
+        placement="corner"
+      />
+    </span>
+  );
+}
+
+/** Per-thread unread and notification state, reusing the same inbox + read-state
+ * semantics as conversation rows while staying scoped to one thread root. */
+export function useThreadUnreadState(
+  session: RelaySession,
+  channelId: string,
+  rootEventId: string,
+  dm: boolean,
+) {
+  const target = useMemo(
+    () => ({ kind: "thread" as const, channelId, rootId: rootEventId }),
+    [channelId, rootEventId],
+  );
+  const subscribeTarget = useCallback(
+    (listener: () => void) => session.unread.subscribe(target, listener),
+    [session, target],
+  );
+  const getTarget = useCallback(
+    () => session.unread.snapshot(target),
+    [session, target],
+  );
+  const snapshot = useSyncExternalStore(subscribeTarget, getTarget, getTarget);
+  const getInboxNeeds = useCallback(
+    () => needsYouForThread(session.unread.inbox(), channelId, rootEventId),
+    [session, channelId, rootEventId],
+  );
+  const inboxNeeds = useSyncExternalStore(
+    session.unread.subscribeInbox,
+    getInboxNeeds,
+    getInboxNeeds,
+  );
+  const muted = useConfirmedMute(session, channelId);
+  const count = snapshot.observedCount ?? 0;
+  const attention = snapshot.attentionCount ?? 0;
+  const manual = snapshot.manual !== "none";
+  const needs = muted
+    ? nothingNeedsYou
+    : inboxNeeds.waiting
+      ? inboxNeeds
+      : attention > 0
+        ? { waiting: true, count: attention }
+        : manual
+          ? { waiting: true, count: 1 }
+          : nothingNeedsYou;
+  const unread =
+    manual || needs.waiting || (count > 0 && (dm || !muted || attention > 0));
+  const ordinary = manual || (!muted && (dm ? count > 0 : count > attention));
+  return { snapshot, count, manual, unread, ordinary, muted, needs };
+}
+
+export function ThreadUnreadBadge({
+  session,
+  channelId,
+  rootEventId,
+  dm = false,
+}: {
+  session: RelaySession;
+  channelId: string;
+  rootEventId: string;
+  dm?: boolean;
+}) {
+  const { snapshot, count, manual, unread, muted, needs } =
+    useThreadUnreadState(session, channelId, rootEventId, dm);
+  if (!unread && !needs.waiting) return null;
+  const unreadLabel = manual
+    ? `Marked unread${snapshot.manual === "local-only" ? " on this device only" : ""}`
+    : `${count} observed unread messages${snapshot.freshness === "stale" ? "; may be out of date" : ""}. Not an exact total.`;
+  const status = needs.waiting
+    ? manual
+      ? `${needsYouLabel(needs.count)}. ${unreadLabel}`
+      : needsYouLabel(needs.count)
+    : unreadLabel;
+  return (
+    <>
+      <span
+        className={styles.unreadState}
+        data-channel-unread={unread || undefined}
+        data-channel-muted={muted || undefined}
+        role="img"
+        aria-label={status}
+      />
+      {needs.waiting && (
+        <span
+          className={styles.needsYouDot}
+          data-channel-needs-you=""
+          aria-hidden="true"
+        />
+      )}
+    </>
+  );
+}
+
+/** Per-thread corner notification count for icon-only tile display. */
+export function ThreadUnreadCount({
+  session,
+  channelId,
+  rootEventId,
+  dm = false,
+}: {
+  session: RelaySession;
+  channelId: string;
+  rootEventId: string;
+  dm?: boolean;
+}) {
+  const { needs } = useThreadUnreadState(session, channelId, rootEventId, dm);
+  if (!needs.waiting) {
+    return (
+      <ThreadUnreadBadge
+        session={session}
+        channelId={channelId}
+        rootEventId={rootEventId}
+        dm={dm}
+      />
+    );
+  }
   return (
     <span data-channel-needs-you="">
       <CountBadge

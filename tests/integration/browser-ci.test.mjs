@@ -373,10 +373,20 @@ test("image verification rejects version/image mismatch and never silently omits
 
 test("setup calls pinned entry points and fails before caching an empty pnpm path", (t) => {
   const { steps } = parse(read(".github/actions/setup/action.yml")).runs;
+  const bootstrap = steps.find((step) => step.name === "Bootstrap Hermit");
+  const activate = steps.find((step) =>
+    step.uses?.startsWith("cashapp/activate-hermit@"),
+  );
   const verify = steps.find(
     (step) => step.name === "Verify pinned tool entry points",
   );
   const store = steps.find((step) => step.id === "pnpm");
+  assert.ok(bootstrap && activate, "Hermit bootstrap and activation exist");
+  assert.ok(steps.indexOf(bootstrap) < steps.indexOf(activate));
+  assert.equal(
+    bootstrap.run.trim(),
+    "scripts/ci-retry.sh 3 120 ./bin/hermit list",
+  );
   assert.ok(steps.indexOf(verify) < steps.indexOf(store));
   assert.deepEqual(verify.run.trim().split("\n"), [
     "scripts/ci-retry.sh 3 120 ./bin/node --version",

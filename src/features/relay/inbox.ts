@@ -142,6 +142,45 @@ export function needsYou(inbox: InboxSnapshot, channelId: string): NeedsYou {
   return needsYouByChannel(inbox).get(channelId) ?? nothingNeedsYou;
 }
 
+const needsYouThreadCache = new WeakMap<
+  InboxSnapshot,
+  ReadonlyMap<string, NeedsYou>
+>();
+
+/** Each specific thread that needs you, keyed `<channelId>:<rootId>`. Excludes
+ * channel-wide aggregates (DM/Solo timelines) and unrelated messages/threads. */
+function needsYouByThread(inbox: InboxSnapshot) {
+  let threads = needsYouThreadCache.get(inbox);
+  if (!threads) {
+    const counts = new Map<string, number>();
+    for (const item of inbox.items) {
+      if (!hasUnread(item) || item.target.kind === "channel") continue;
+      const rootId =
+        item.target.kind === "thread"
+          ? item.target.rootId
+          : (item.rootId ?? item.target.messageId);
+      const key = `${item.channelId}:${rootId}`;
+      counts.set(key, (counts.get(key) ?? 0) + Math.max(item.unreadCount, 1));
+    }
+    threads = new Map(
+      [...counts].map(([key, count]) => [key, waitingNeedsYou(count)]),
+    );
+    needsYouThreadCache.set(inbox, threads);
+  }
+  return threads;
+}
+
+/** Whether one specific thread needs you, and its count. */
+export function needsYouForThread(
+  inbox: InboxSnapshot,
+  channelId: string,
+  rootId: string,
+): NeedsYou {
+  return (
+    needsYouByThread(inbox).get(`${channelId}:${rootId}`) ?? nothingNeedsYou
+  );
+}
+
 const needsYouChannelCache = new WeakMap<InboxSnapshot, ReadonlySet<string>>();
 /** The conversations that need you, for ordering. */
 export function needsYouChannels(inbox: InboxSnapshot) {

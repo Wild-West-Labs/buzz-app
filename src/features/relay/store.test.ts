@@ -1067,10 +1067,18 @@ describe("channel store", () => {
     ).session.channels;
     live.receive([roster(relay, "c", [viewer.pubkey])]);
     queries.ensure("c");
-    const [older, head, stray, tail, latest] = [5, 10, 20, 30, 40].map((at) =>
-      message(alice, "c", `at ${at}`, at),
+    const [older, head, stray, firstAt30, latest] = [5, 10, 20, 30, 40].map(
+      (at) => message(alice, "c", `at ${at}`, at),
     );
-    assert(older && head && stray && tail && latest);
+    assert(older && head && stray && firstAt30 && latest);
+    // Assign the two same-second rows by ID instead of signing until a random
+    // cursor happens to sort first: that search has no bounded cost.
+    const secondAt30 = message(alice, "c", "after", 30);
+    // Relay order at a tie is ID ascending: `after` sorts below the cursor.
+    const [tail, after] =
+      firstAt30.id < secondAt30.id
+        ? [firstAt30, secondAt30]
+        : [secondAt30, firstAt30];
     const take = () => {
       const read = scripted.pending.find(
         (entry) =>
@@ -1097,10 +1105,6 @@ describe("channel store", () => {
       }),
     ]);
     await flush();
-    // Relay order at a tie is ID ascending: `after` sorts below the cursor.
-    let after = message(alice, "c", "after", 30);
-    for (let n = 0; after.id < tail.id; n++)
-      after = message(alice, "c", `after ${n}`, 30);
     // The stream delivers rows; what it missed before them is unknown.
     live.receive([stray, tail, after]);
     queries.ensure("d");

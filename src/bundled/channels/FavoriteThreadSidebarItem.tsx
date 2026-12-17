@@ -29,6 +29,11 @@ import styles from "./Channels.module.css";
 import rowStyles from "./ChannelSidebarRow.module.css";
 import { FadingLabel } from "./FadingLabel";
 import { SidebarCardDisplayContext } from "./SidebarCardDisplay";
+import {
+  ThreadUnreadBadge,
+  ThreadUnreadCount,
+  useThreadUnreadState,
+} from "./UnreadBadge";
 
 function openThreadFor(
   target: OpenTarget,
@@ -105,6 +110,7 @@ export const FavoriteThreadSidebarItem = memo(
     navigator,
     entry,
     channel,
+    nested = false,
     onOpenThread,
     actionsMenuHandle,
     actionsMenuOpen = false,
@@ -116,6 +122,8 @@ export const FavoriteThreadSidebarItem = memo(
     navigator: Navigation;
     entry: StarredThread;
     channel: ChannelSummary;
+    /** Rendered directly beneath its favorited parent channel in list view. */
+    nested?: boolean | undefined;
     onOpenThread: (channelId: string, rootEventId: string) => void;
     actionsMenuHandle?: MenuHandle | undefined;
     actionsMenuOpen?: boolean;
@@ -148,6 +156,14 @@ export const FavoriteThreadSidebarItem = memo(
     );
     const selected = openKey === `${entry.channelId}\0${entry.rootEventId}`;
     const tiled = useContext(SidebarCardDisplayContext) === "icons";
+    const dm = channel.channelType === "dm";
+    const { ordinary, unread, needs } = useThreadUnreadState(
+      session,
+      entry.channelId,
+      entry.rootEventId,
+      dm,
+    );
+    const hasIndicator = unread || needs.waiting;
     const menuLabel = `More actions for ${title}`;
     const accessibleLabel = `${title}, ${parentLabel}`;
 
@@ -204,6 +220,7 @@ export const FavoriteThreadSidebarItem = memo(
           className={rowStyles.tileRow}
           data-channel-sidebar-row=""
           data-favorite-thread-row=""
+          data-ordinary={ordinary || undefined}
           data-selected={selected || undefined}
         >
           <Tooltip content={`${title} · ${parentLabel}`} hint="dock">
@@ -232,6 +249,18 @@ export const FavoriteThreadSidebarItem = memo(
                     </span>
                   }
                   label={title}
+                  trailing={
+                    hasIndicator && (
+                      <span className={rowStyles.tileBadge}>
+                        <ThreadUnreadCount
+                          session={session}
+                          channelId={entry.channelId}
+                          rootEventId={entry.rootEventId}
+                          dm={dm}
+                        />
+                      </span>
+                    )
+                  }
                 />,
               )}
             </span>
@@ -245,6 +274,8 @@ export const FavoriteThreadSidebarItem = memo(
         className={rowStyles.row}
         data-channel-sidebar-row=""
         data-favorite-thread-row=""
+        data-favorite-thread-nested={nested ? "" : undefined}
+        data-ordinary={ordinary || undefined}
         data-selected={selected || undefined}
         data-row-action="channel"
         data-action-menu-open={actionsMenuOpen || undefined}
@@ -253,7 +284,7 @@ export const FavoriteThreadSidebarItem = memo(
           {contextWrap(
             <NavigationItem
               type="button"
-              multiline
+              multiline={!nested}
               selected={selected}
               aria-current={selected ? "page" : undefined}
               aria-label={accessibleLabel}
@@ -266,12 +297,30 @@ export const FavoriteThreadSidebarItem = memo(
                 </span>
               }
               label={
-                <span className={rowStyles.threadLabel}>
+                nested ? (
                   <FadingLabel className={rowStyles.label}>{title}</FadingLabel>
-                  <span className={`${rowStyles.threadParent} text-caption`}>
-                    {parentLabel}
+                ) : (
+                  <span className={rowStyles.threadLabel}>
+                    <FadingLabel className={rowStyles.label}>
+                      {title}
+                    </FadingLabel>
+                    <span className={`${rowStyles.threadParent} text-caption`}>
+                      {parentLabel}
+                    </span>
                   </span>
-                </span>
+                )
+              }
+              trailing={
+                hasIndicator && (
+                  <span className={rowStyles.badges}>
+                    <ThreadUnreadBadge
+                      session={session}
+                      channelId={entry.channelId}
+                      rootEventId={entry.rootEventId}
+                      dm={dm}
+                    />
+                  </span>
+                )
               }
             />,
           )}

@@ -3,6 +3,10 @@ import { linkedMessage } from "../conversation/linked-message";
 import { threadTitleText } from "../messages/thread-title-line";
 import type { RelaySession } from "./session";
 import type { StarredThread } from "./sidebar-preferences";
+import {
+  readFavoriteThreadCustomName,
+  subscribeThreadTabNames,
+} from "./thread-tab-names";
 import type { ThreadView } from "./threads";
 
 export type FavoriteThreadTitle =
@@ -233,6 +237,16 @@ export function useFavoriteThreadTitle(
   const cache = cacheFor(session);
   const key = favoriteThreadKey(channelId, rootEventId);
 
+  const subscribeCustomTitle = useCallback(
+    (listener: () => void) => subscribeThreadTabNames(session, listener),
+    [session],
+  );
+  const customTitle = useSyncExternalStore(
+    subscribeCustomTitle,
+    () => readFavoriteThreadCustomName(session, channelId, rootEventId),
+    () => undefined,
+  );
+
   const subscribeWindow = useCallback(
     (listener: () => void) =>
       session.channels.subscribeWindow(channelId, listener),
@@ -266,9 +280,11 @@ export function useFavoriteThreadTitle(
       cache.seed(channelId, rootEventId, windowRowTitle);
       return;
     }
+    if (customTitle !== undefined) return;
     if (!cached) return cache.want(channelId, rootEventId);
-  }, [cache, channelId, rootEventId, windowRowTitle, cached]);
+  }, [cache, channelId, rootEventId, windowRowTitle, customTitle, cached]);
 
+  if (customTitle !== undefined) return { status: "ready", title: customTitle };
   if (windowRowTitle !== undefined)
     return { status: "ready", title: windowRowTitle };
   return cached ?? loadingTitle;
