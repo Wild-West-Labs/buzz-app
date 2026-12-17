@@ -47,6 +47,7 @@ test("a tab's Close other tabs keeps only that tab", async ({
   await expect(menu).toBeFocused();
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Move inline",
+    "Add to Favorites",
     "Rename tab",
     "Close other tabs",
     "Close all tabs",

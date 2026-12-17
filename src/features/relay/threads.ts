@@ -236,7 +236,8 @@ export function createThreadView({
   // unadmitted rows, so root revalidation and the first window read can safely
   // overlap and admit in root-first order. Callers passing an admitting reader
   // without `admit` stay sequential so root aux is never dropped before the root.
-  const unadmitted = exact || admitEvents !== undefined;
+  const startedExact = Boolean(exact);
+  const unadmitted = startedExact || admitEvents !== undefined;
   const subthreadId = subthread ? messageId : undefined;
   let branchOpening: Parameters<ThreadView["refresh"]>[0];
   let disposed = false;
@@ -1033,7 +1034,8 @@ export function createThreadView({
           [{ ids: [messageId], "#h": [channelId], limit: 1 }],
           { signal: owned.signal, ...yielding },
         );
-        if (unadmitted && openedRoot === messageId) {
+        const overlapWindow = unadmitted && (startedExact || !established);
+        if (overlapWindow && openedRoot === messageId) {
           speculative = new AbortController();
           speculativeWindow = windowReadFor(
             messageId,
@@ -1110,7 +1112,9 @@ export function createThreadView({
           });
       // An admitting reader would drop root aux from a window answered
       // before the root; only an unadmitting one overlaps the window.
-      if (unadmitted && !firstWindow) {
+      // Ordinary reconnect repairs (`established`) keep root revalidation ahead
+      // of the window read so a failed repair reads no extra page.
+      if (unadmitted && (startedExact || !established) && !firstWindow) {
         firstWindow = windowRead();
         firstWindow.catch(() => undefined);
       }

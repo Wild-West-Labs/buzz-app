@@ -941,19 +941,17 @@ it("repairs retained thread pages through the real channel-established catch-up 
   h.traffic.state({ status: "connected", routes: [] });
   h.traffic.established("a");
   const repair = h.next();
-  const repairWindow = h.next();
   await flush(); // EOSE queues the actual retained channel catch-up.
   const head = h.next();
   expect(head.filters[0]?.depth_limit).toBeUndefined();
   expect(head.filters[0]?.["#h"]).toEqual(["a"]);
   expect(repair.signal?.aborted).toBe(false);
-  expect(repairWindow.signal?.aborted).toBe(false);
   head.respond([
     bounds(relay, "a", "head", { has_more: false, next_cursor: null }),
   ]);
   // The repair reads both pages it held again, from the newest.
   repair.respond([root]);
-  await threadWindowAnswer(by, repairWindow, [later, missed], missed);
+  await respondWindow(h, [later, missed], missed);
   expect(await respondWindow(h, [old])).toMatchObject({
     until: missed.created_at,
     before_id: missed.id,
@@ -979,12 +977,11 @@ it("repairs a ready thread on stream establishment without notifying when nothin
 
   h.traffic.established("a");
   const repair = h.next();
-  const repairWindow = h.next();
   expect(h.view.snapshot()).toBe(ready);
   void h.view.loadMore();
   expect(h.pending).toHaveLength(0);
   repair.respond([root]);
-  await threadWindowAnswer(by, repairWindow, [newer], newer);
+  await respondWindow(h, [newer], newer);
   const page = await h.sent();
   // The unchanged repair published nothing; only the queued page shows loading.
   expect(statuses).toEqual(["loading"]);
@@ -1015,11 +1012,9 @@ it("keeps a failed establishment repair visible and drops the older page request
 
   h.traffic.established("a");
   const repair = h.next();
-  const repairWindow = h.next();
   void h.view.loadMore();
   repair.fail(new Error("offline"));
   await flush();
-  expect(repairWindow.signal?.aborted).toBe(true);
   expect(h.pending).toHaveLength(0);
   expect(h.view.snapshot()).toMatchObject({ status: "error" });
   expect(h.view.snapshot().error).toContain("offline");
