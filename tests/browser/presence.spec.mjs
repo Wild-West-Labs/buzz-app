@@ -383,80 +383,156 @@ test("real same-origin windows queue one publisher and transfer its Web Lock on 
   }
 });
 
-test("presence becomes usable during held HTTP work and unfinished subscription setup", async ({
-  page,
-  app,
-}) => {
-  app.relay.holdEose("alpha");
-  app.relay.holdUnread();
-  const snapshotStart = Promise.withResolvers();
-  await page.route("**/presence-snapshot", async (route) => {
-    await snapshotStart.promise;
-    await route.fallback();
-  });
-  const receipts = [];
-  page.on("response", async (response) => {
-    if (response.url().endsWith("/stream-presence"))
-      receipts.push(await response.json());
-  });
-  try {
-    await open(page, app);
-    await expect
-      .poll(() => app.report.unreadHolds.some((hold) => hold.pending))
-      .toBe(true);
-    await expect.poll(() => app.relay.hasRoute("primary", "alpha")).toBe(true);
-    await page
-      .getByRole("button", { name: "View Alice Fixture profile", exact: true })
-      .first()
-      .click();
-    snapshotStart.resolve(); // Begin broker dispatch only after ordinary HTTP is held.
-    await expect
-      .poll(() => receipts.some(({ accepted }) => accepted === true))
-      .toBe(true);
-    await expect(
-      page
-        .getByRole("region", { name: "Profile details" })
-        .getByRole("img", { name: "Alice Fixture avatar, online" })
-        .first(),
-    ).toBeVisible();
-    expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
-    expect(
-      app.report.socketFrames.some(
-        ({ socket, frame: [kind, id] }) =>
-          kind === "EOSE" &&
-          app.relay.requests.some(
-            (req) =>
-              req.socket === socket &&
-              req.id === id &&
-              req.community === "primary" &&
-              req.routes.includes("alpha"),
+test.describe(() => {
+  // Alpha's EOSE and the unread batch stay held through startup, opening
+  // Alice's profile, the 5 s presence-snapshot pacing gate, and sending a
+  // message. On slower runners (especially WebKit) that real-time span can
+  // cross the broker's 10 s live-setup deadline, which closes Alpha's REQ
+  // before the chat message publishes. This test is about working during
+  // unfinished setup, not that deadline.
+  test.use({ liveSetupTimeoutMs: 120_000 });
+  test("presence becomes usable during held HTTP work and unfinished subscription setup", async ({
+    page,
+    app,
+  }) => {
+    // The held unread query must also outlive the app's 10 s read deadline and
+    // the broker's 20 s upstream deadline on slower runners. Deadlines of those
+    // lengths started while it is held are deferred and restarted on release.
+    const timeout = AbortSignal.timeout;
+    let deferredUpstream = [];
+    AbortSignal.timeout = (ms) => {
+      if (!deferredUpstream || ms !== 20_000)
+        return timeout.call(AbortSignal, ms);
+      const deadline = new AbortController();
+      deferredUpstream.push(deadline);
+      return deadline.signal;
+    };
+    const releaseUpstreamDeadlines = () => {
+      for (const deadline of deferredUpstream ?? [])
+        timeout
+          .call(AbortSignal, 20_000)
+          .addEventListener("abort", (event) =>
+            deadline.abort(event.target.reason),
+          );
+      deferredUpstream = undefined;
+    };
+    await page.addInitScript(() => {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      const schedule = window.setTimeout.bind(window);
+      const clear = window.clearTimeout.bind(window);
+      let deferred = new Map();
+      const started = new Map();
+      let next = -1;
+      AbortSignal.timeout = (ms) => {
+        if (!deferred || ms !== 10_000) return timeout(ms);
+        const deadline = new AbortController();
+        deferred.set(next--, () =>
+          timeout(ms).addEventListener("abort", (event) =>
+            deadline.abort(event.target.reason),
           ),
-      ),
-    ).toBe(false);
-    const composer = page.getByRole("textbox", {
-      name: "Message #Alpha",
-      exact: true,
+        );
+        return deadline.signal;
+      };
+      window.setTimeout = (callback, ms, ...args) => {
+        if (!deferred || ms !== 10_000) return schedule(callback, ms, ...args);
+        const id = next--;
+        deferred.set(id, () =>
+          started.set(id, schedule(callback, ms, ...args)),
+        );
+        return id;
+      };
+      window.clearTimeout = (id) => {
+        if (deferred?.delete(id)) return;
+        clear(started.get(id) ?? id);
+        started.delete(id);
+      };
+      window.__releaseReadDeadlines = () => {
+        const held = deferred;
+        deferred = undefined;
+        for (const start of held?.values() ?? []) start();
+      };
     });
-    await composer.fill("Presence and chat during startup");
-    await composer.press("Enter");
-    await expect
-      .poll(() =>
-        app.report.publications.some(
-          ({ event }) => event.content === "Presence and chat during startup",
+    app.relay.holdEose("alpha");
+    app.relay.holdUnread();
+    const snapshotStart = Promise.withResolvers();
+    await page.route("**/presence-snapshot", async (route) => {
+      await snapshotStart.promise;
+      await route.fallback();
+    });
+    const receipts = [];
+    page.on("response", async (response) => {
+      if (response.url().endsWith("/stream-presence"))
+        receipts.push(await response.json());
+    });
+    try {
+      await open(page, app);
+      await expect
+        .poll(() => app.report.unreadHolds.some((hold) => hold.pending))
+        .toBe(true);
+      await expect
+        .poll(() => app.relay.hasRoute("primary", "alpha"))
+        .toBe(true);
+      await page
+        .getByRole("button", {
+          name: "View Alice Fixture profile",
+          exact: true,
+        })
+        .first()
+        .click();
+      snapshotStart.resolve(); // Begin broker dispatch only after ordinary HTTP is held.
+      await expect
+        .poll(() => receipts.some(({ accepted }) => accepted === true))
+        .toBe(true);
+      await expect(
+        page
+          .getByRole("region", { name: "Profile details" })
+          .getByRole("img", { name: "Alice Fixture avatar, online" })
+          .first(),
+      ).toBeVisible();
+      expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
+      expect(
+        app.report.socketFrames.some(
+          ({ socket, frame: [kind, id] }) =>
+            kind === "EOSE" &&
+            app.relay.requests.some(
+              (req) =>
+                req.socket === socket &&
+                req.id === id &&
+                req.community === "primary" &&
+                req.routes.includes("alpha"),
+            ),
         ),
-      )
-      .toBe(true);
-    expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
-    expect(
-      app.report.presencePublications.some(
-        ({ event }) => event.content === "online",
-      ),
-    ).toBe(true);
-  } finally {
-    snapshotStart.resolve();
-    app.relay.releaseUnread();
-    app.relay.releaseEose("alpha");
-  }
+      ).toBe(false);
+      const composer = page.getByRole("textbox", {
+        name: "Message #Alpha",
+        exact: true,
+      });
+      await composer.fill("Presence and chat during startup");
+      await composer.press("Enter");
+      await expect
+        .poll(() =>
+          app.report.publications.some(
+            ({ event }) => event.content === "Presence and chat during startup",
+          ),
+        )
+        .toBe(true);
+      expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
+      expect(
+        app.report.presencePublications.some(
+          ({ event }) => event.content === "online",
+        ),
+      ).toBe(true);
+    } finally {
+      snapshotStart.resolve();
+      await page
+        .evaluate(() => window.__releaseReadDeadlines?.())
+        .catch(() => {});
+      releaseUpstreamDeadlines();
+      AbortSignal.timeout = timeout;
+      app.relay.releaseUnread();
+      app.relay.releaseEose("alpha");
+    }
+  });
 });
 
 // Real account controls -> shared activity -> retained session -> production
