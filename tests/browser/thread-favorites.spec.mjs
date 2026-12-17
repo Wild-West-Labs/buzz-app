@@ -87,11 +87,18 @@ test("adds an individual thread to Favorites via context menu, navigates to it a
   await moveToFavorites.click();
   await chatStarSaved;
   await page.keyboard.press("Escape");
+  // Starring Beta nests its saved thread directly beneath Beta without the redundant #Beta subtitle.
   await expect(
     favorites.locator('button[data-channel-id="beta"]'),
   ).toBeVisible();
+  await expect(
+    favorites.locator(
+      `[data-favorite-thread-row][data-favorite-thread-nested] button[data-favorite-thread-id="${rootEventId}"]`,
+    ),
+  ).toBeVisible();
+  await expect(threadFavorite).not.toContainText("#Beta");
 
-  // Reload and verify both conversation favorites (channel-stars) and thread favorite (thread-stars) persist from relay sync.
+  // Reload and verify both conversation favorites (channel-stars) and nested thread favorite (thread-stars) persist from relay sync.
   await page.reload();
   const reloadedFavorites = page.locator('[data-sidebar-section="starred"]');
   await expect(
@@ -105,7 +112,12 @@ test("adds an individual thread to Favorites via context menu, navigates to it a
   );
   await expect(reloadedThreadFavorite).toBeVisible();
   await expect(reloadedThreadFavorite).toContainText(messageText);
-  await expect(reloadedThreadFavorite).toContainText("#Beta");
+  await expect(reloadedThreadFavorite).not.toContainText("#Beta");
+  await expect(
+    reloadedFavorites.locator(
+      `[data-favorite-thread-row][data-favorite-thread-nested] button[data-favorite-thread-id="${rootEventId}"]`,
+    ),
+  ).toBeVisible();
 
   // Remove the thread favorite from the Favorites sidebar context menu; Alpha and Beta stay favorited.
   const starRemoved = page.waitForResponse(
@@ -238,4 +250,150 @@ test("updates a favorited thread's Favorites sidebar title immediately on rename
   await clearInput.press("Enter");
 
   await expect(reloadedThreadFavorite).toContainText(originalTitle);
+});
+
+test.describe("nested Favorites layout and per-thread notification badges", () => {
+  test.use({
+    productionBroker: true,
+    savedSidebar: true,
+    readState: true,
+    threadUnread: true,
+    threadUnreadMentions: true,
+    historyCounts: { alpha: 3, beta: 2 },
+  });
+
+  test("nests under favorited parent channel, shows per-thread notification badge without leaking from other threads, and clears badge on read", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const favorites = page.locator('[data-sidebar-section="starred"]');
+    const alphaFavorite = favorites.locator('button[data-channel-id="alpha"]');
+    await expect(alphaFavorite).toBeVisible();
+
+    const roots = app.histories
+      .get("primary/alpha")
+      .filter((row) => row.content.startsWith("Thread root"));
+    expect(roots).toHaveLength(2);
+    const [root0, root1] = roots;
+
+    // Favorite both Alpha threads (Alpha is already in Favorites -> both nest under Alpha without #Alpha subtitle).
+    for (const root of [root0, root1]) {
+      const row = page.locator(`[data-message-id="${root.id}"]`).first();
+      await expect(row).toBeVisible();
+      const saved = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname.endsWith("/sidebar-thread-star") &&
+          response.ok(),
+      );
+      await row.click({ button: "right" });
+      await page
+        .getByRole("menuitem", { name: "Add to Favorites", exact: true })
+        .click();
+      await saved;
+    }
+
+    // Also favorite a Beta thread (Beta is NOT in Favorites -> top-level WITH #Beta subtitle).
+    await page.locator('button[data-channel-id="beta"]').click();
+    const betaRow = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "primary beta message 1" })
+      .first();
+    await expect(betaRow).toBeVisible();
+    const betaRootId = await betaRow.getAttribute("data-message-id");
+    expect(betaRootId).toMatch(/^[0-9a-f]{64}$/);
+    const betaSaved = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/sidebar-thread-star") &&
+        response.ok(),
+    );
+    await betaRow.click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: "Add to Favorites", exact: true })
+      .click();
+    await betaSaved;
+
+    const fav0 = favorites.locator(
+      `button[data-favorite-thread-id="${root0.id}"]`,
+    );
+    const fav1 = favorites.locator(
+      `button[data-favorite-thread-id="${root1.id}"]`,
+    );
+    const favBeta = favorites.locator(
+      `button[data-favorite-thread-id="${betaRootId}"]`,
+    );
+
+    // Alpha threads are nested (no #Alpha subtitle); Beta thread is top-level (with #Beta subtitle).
+    await expect(
+      favorites.locator(
+        `[data-favorite-thread-row][data-favorite-thread-nested] button[data-favorite-thread-id="${root0.id}"]`,
+      ),
+    ).toBeVisible();
+    await expect(fav0).not.toContainText("#Alpha");
+    await expect(fav1).not.toContainText("#Alpha");
+    await expect(favBeta).toContainText("#Beta");
+    await expect(
+      favorites.locator(
+        `[data-favorite-thread-row][data-favorite-thread-nested] button[data-favorite-thread-id="${betaRootId}"]`,
+      ),
+    ).toHaveCount(0);
+
+    // Both Alpha threads have unread notifications (root0 followed reply, root1 mention),
+    // parent #Alpha has its aggregate badge, and Beta thread has NO badge.
+    await expect(
+      alphaFavorite.locator("[data-channel-needs-you]"),
+    ).toBeVisible();
+    await expect(fav0.locator("[data-channel-needs-you]")).toBeVisible();
+    await expect(fav1.locator("[data-channel-needs-you]")).toBeVisible();
+    await expect(favBeta.locator("[data-channel-needs-you]")).toHaveCount(0);
+
+    // Open and read Thread root 0 (including its collapsed unread branch) -> clears root0's badge while keeping root1 and parent #Alpha badged.
+    await fav0.click();
+    const threadPanel = page.getByRole("complementary", { name: "Thread" });
+    await expect(threadPanel.getByText("Unread reply 0")).toBeVisible();
+    const expandBranch = threadPanel.getByRole("button", {
+      name: /^View 1 reply/,
+    });
+    if (await expandBranch.isVisible()) {
+      await expandBranch.click();
+    }
+    await threadPanel.getByRole("textbox", { name: "Reply to thread" }).focus();
+    await expect(fav0.locator("[data-channel-needs-you]")).toHaveCount(0);
+    await expect(fav1.locator("[data-channel-needs-you]")).toBeVisible();
+    await expect(
+      alphaFavorite.locator("[data-channel-needs-you]"),
+    ).toBeVisible();
+
+    // Switch back to #Beta before unstarring #Alpha so #Alpha's channel timeline does not dwell-read root1.
+    await page.locator('button[data-channel-id="beta"]').click();
+
+    // Unstar #Alpha -> Alpha threads move to top-level with #Alpha subtitle, and root1 keeps its badge while root0 stays cleared.
+    const unstarSaved = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname.endsWith("/sidebar-star") &&
+        response.ok(),
+    );
+    await alphaFavorite.click({ button: "right" });
+    const moveTo = page.getByRole("menuitem", { name: "Move to" });
+    await expect(moveTo).toBeVisible();
+    await moveTo.hover();
+    const removeFav = page.getByRole("menuitemradio", { name: /Favorites/ });
+    await expect(removeFav).toBeVisible();
+    await removeFav.click();
+    await unstarSaved;
+    await page.keyboard.press("Escape");
+
+    await expect(
+      favorites.locator('button[data-channel-id="alpha"]'),
+    ).toHaveCount(0);
+    await expect(fav0).toContainText("#Alpha");
+    await expect(fav1).toContainText("#Alpha");
+    await expect(fav0.locator("[data-channel-needs-you]")).toHaveCount(0);
+    await expect(fav1.locator("[data-channel-needs-you]")).toBeVisible();
+
+    // A new peer reply in root0 re-badges ONLY root0 (not beta) even in top-level layout.
+    app.reply(root0.id);
+    await expect(fav0.locator("[data-channel-needs-you]")).toBeVisible();
+    await expect(favBeta.locator("[data-channel-needs-you]")).toHaveCount(0);
+  });
 });
