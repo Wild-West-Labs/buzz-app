@@ -94,6 +94,7 @@ afterEach(() => {
 async function setup(
   answer: (
     filter: ReadFilter,
+    signal?: AbortSignal | null,
   ) => readonly RelayEvent[] | Promise<readonly RelayEvent[]>,
 ) {
   const requests: ReadFilter[][] = [];
@@ -110,7 +111,13 @@ async function setup(
       );
     const filters = JSON.parse(options?.body as string) as ReadFilter[];
     requests.push(filters);
-    return Response.json((await Promise.all(filters.map(answer))).flat());
+    return Response.json(
+      (
+        await Promise.all(
+          filters.map((filter) => answer(filter, options?.signal)),
+        )
+      ).flat(),
+    );
   });
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
@@ -1110,8 +1117,11 @@ it("revalidates a missing strict root before repair and preserves tombstones on 
   missing = true;
   const before = h.requests.length;
   await h.view.refresh();
-  expect(h.requests.slice(before)).toEqual([
+  // Ordinary refreshes overlap root revalidation with the first window read;
+  // when the root is missing, the overlapped window is aborted and never admitted.
+  expect(h.requests.slice(before)).toMatchObject([
     [{ ids: [root.id], "#h": [channel], limit: 1 }],
+    [{ thread_window: true, "#e": [root.id] }],
   ]);
   expect(h.view.snapshot()).toMatchObject({
     status: "error",
@@ -1299,7 +1309,8 @@ it.each([
   });
   let pending: ReadFilter | undefined;
   const h = await setup((filter) => {
-    if (phase === "window" && filter.ids) return [root];
+    const holds = phase === "root" ? !!filter.ids : !!filter.thread_window;
+    if (!holds) return filter.ids ? [root] : [reply(0), bounds(filter)];
     pending = filter;
     return held;
   });
@@ -1317,7 +1328,7 @@ it.each([
   await loading;
   expect(h.view.snapshot().replies).toEqual([]);
   expect(h.view.snapshot().root).toBeUndefined();
-  expect(h.requests).toHaveLength(phase === "root" ? 1 : 2);
+  expect(h.requests).toHaveLength(2);
 });
 
 it("rejects signed timestamps outside chrono's domain before admission", async () => {
@@ -2647,6 +2658,105 @@ it("retries a stream-drop cancelled older-page read immediately on explicit load
   } finally {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+it("overlaps root revalidation and initial thread_window in 1 RTT for ordinary opens while admitting root before window aux", async () => {
+  const row = reply(0);
+  const rootEdit = signed(author, {
+    kind: 40003,
+    created_at: 50,
+    content: "edited root from overlapped window",
+    tags: [["e", root.id]],
+  });
+  let releaseRoot!: () => void;
+  const rootHeld = new Promise<void>((resolve) => {
+    releaseRoot = resolve;
+  });
+  let rootStarted = false;
+  let windowAnswered = false;
+  const h = await setup(async (filter) => {
+    if (filter.ids?.includes(root.id)) {
+      rootStarted = true;
+      await rootHeld;
+      return [root];
+    }
+    if (filter.thread_window) {
+      windowAnswered = true;
+      return [row, rootEdit, bounds(filter)];
+    }
+    return [];
+  });
+  h.view.dispose();
+
+  // Open an ordinary thread view with root hint (matching Favorites / channel clicks).
+  // Both root lookup and thread_window must fire concurrently without a duplicate root read,
+  // and even when thread_window responds before rootRead, the root edit must be preserved.
+  const view = h.session.thread(channel, root.id, {
+    openedRoot: root.id,
+    reading: true,
+  });
+  try {
+    const refreshing = view.refresh();
+    await vi.waitFor(() => {
+      expect(rootStarted).toBe(true);
+      expect(windowAnswered).toBe(true);
+    });
+    releaseRoot();
+    await refreshing;
+
+    expect(view.snapshot()).toMatchObject({
+      status: "ready",
+      root: { id: root.id, content: "edited root from overlapped window" },
+    });
+    expect(view.snapshot().replies.map((r) => r.id)).toEqual([row.id]);
+    // Exactly 1 root read + 1 thread_window read (no duplicate root lookup).
+    const rootReads = h.requests.filter(([f]) => f?.ids?.includes(root.id));
+    const windowReads = h.requests.filter(([f]) => f?.thread_window);
+    expect(rootReads).toHaveLength(1);
+    expect(windowReads).toHaveLength(1);
+  } finally {
+    view.dispose();
+  }
+});
+
+it("cancels a speculative overlapped window cleanly when an unseeded openedRoot hint turns out to be a reply", async () => {
+  const row = reply(0);
+  let speculativeSignal: AbortSignal | null | undefined;
+  let releaseSpeculative!: () => void;
+  const speculativeHeld = new Promise<void>((resolve) => {
+    releaseSpeculative = resolve;
+  });
+  const h = await setup(async (filter, signal) => {
+    if (filter.ids?.includes(row.id)) return [row];
+    if (filter.ids?.includes(root.id)) return [root];
+    if (filter.thread_window && filter["#e"]?.includes(row.id)) {
+      speculativeSignal = signal;
+      await speculativeHeld;
+      return [bounds(filter)];
+    }
+    if (filter.thread_window && filter["#e"]?.includes(root.id)) {
+      return [row, bounds(filter)];
+    }
+    return [];
+  });
+  h.view.dispose();
+
+  const view = h.session.thread(channel, row.id, {
+    openedRoot: row.id,
+    reading: true,
+  });
+  try {
+    await view.refresh();
+    expect(speculativeSignal?.aborted).toBe(true);
+    expect(view.snapshot()).toMatchObject({
+      status: "ready",
+      root: { id: root.id },
+    });
+    expect(view.snapshot().replies.map((r) => r.id)).toEqual([row.id]);
+  } finally {
+    releaseSpeculative();
     view.dispose();
   }
 });

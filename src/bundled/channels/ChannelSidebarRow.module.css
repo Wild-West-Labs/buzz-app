@@ -246,6 +246,20 @@
   content: "";
   pointer-events: none;
 }
+.threadRenameForm {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 1;
+  min-width: 0;
+  padding-inline: calc(var(--space-2) + var(--space-half))
+    var(--sidebar-row-inset);
+  padding-block: var(--space-half);
+}
+.threadRenameField {
+  flex: 1;
+  min-width: 0;
+}
 .muted {
   display: inline-flex;
   flex-shrink: 0;

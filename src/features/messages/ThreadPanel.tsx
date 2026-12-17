@@ -358,7 +358,7 @@ function RetainedThreadPanel(props: ThreadPanelProps) {
   const [attempt, retry] = useState(0);
   // A route to the thread already shown waits while retarget confirms it.
   const [routing, setRouting] = useState<PageNavigation>();
-  useEffect(
+  useLayoutEffect(
     () => () => {
       current.current?.view.dispose();
       current.current = undefined;
@@ -408,8 +408,10 @@ function RetainedThreadPanel(props: ThreadPanelProps) {
     else retry((value) => value + 1);
   }, [navigation, onRetryNavigation]);
   // A new request never clears a previously opened editor while evidence loads.
+  // Allocate and start the refresh before paint so resumed threads render on
+  // the first frame and fresh reads don't wait an extra paint cycle.
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt retries the selected request; outer identity owns session/channel lifetime.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (navigation?.signal.aborted) return;
     const request = new AbortController();
     const signal = navigation
@@ -641,9 +643,10 @@ function OwnedThreadPanel({
   const [error, setError] = useState<string>();
   useSheetReady(!!error);
   const [attempt, setAttempt] = useState(0);
-  // Allocate in the effect, not render/useMemo: StrictMode must not leak owned views.
+  // Allocate in the layout effect, not render/useMemo: StrictMode must not leak
+  // owned views, and starting before paint avoids a blank loading frame.
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt is explicit recovery after view allocation fails.
-  useEffect(() => {
+  useLayoutEffect(() => {
     try {
       if (navigation?.signal.aborted) return;
       const exact =

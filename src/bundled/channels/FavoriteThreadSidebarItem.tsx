@@ -1,21 +1,33 @@
-import { memo, useContext, useMemo, useSyncExternalStore } from "react";
+import {
+  memo,
+  useContext,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { channelText } from "../../features/channels/channel-icon";
 import type { Navigation } from "../../features/navigation/controller";
-import type { OpenTarget } from "../../features/navigation/targets";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { useFavoriteThreadTitle } from "../../features/relay/favorite-threads";
-import { splitPartition } from "../../features/relay/partition";
 import type { RelaySession } from "../../features/relay/session";
 import type { StarredThread } from "../../features/relay/sidebar-preferences";
+import { readFavoriteThreadCustomName } from "../../features/relay/thread-tab-names";
 import { writeClipboardText } from "../../shared/clipboard";
 import {
   DotsThreeIcon,
   LinkIcon,
+  PencilSimpleIcon,
   StarOffIcon,
   ThreadIcon,
+  XIcon,
 } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { Button } from "../../shared/design-system/ui/Button";
+import { Dialog } from "../../shared/design-system/ui/Dialog";
+import { Field } from "../../shared/design-system/ui/Field";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
+import { Input } from "../../shared/design-system/ui/Input";
 import {
   MenuIcon,
   MenuItem,
@@ -34,41 +46,20 @@ import {
   ThreadUnreadCount,
   useThreadUnreadState,
 } from "./UnreadBadge";
-
-function openThreadFor(
-  target: OpenTarget,
-  scope: string,
-): { channelId: string; rootId: string } | undefined {
-  if (target.kind !== "conversation") return undefined;
-  const parts = splitPartition(scope);
-  if (
-    !parts ||
-    target.scope.viewer !== parts.viewer ||
-    target.scope.communityOrigin !== parts.communityOrigin
-  )
-    return undefined;
-  if (target.inline) {
-    return {
-      channelId: target.inlineChannel ?? target.channelId,
-      rootId: target.inline,
-    };
-  }
-  if (target.threadRootId) {
-    return { channelId: target.channelId, rootId: target.threadRootId };
-  }
-  return undefined;
-}
+import { renameSessionThread, useActiveThread } from "./useChannelTabState";
 
 /** Shared context and actions menu items for a favorited thread sidebar row. */
 export function FavoriteThreadMenuItems({
   channelId,
   rootEventId,
   writable,
+  onRename,
   onRemove,
 }: {
   channelId: string;
   rootEventId: string;
   writable: boolean;
+  onRename?: (() => void) | undefined;
   onRemove: () => void;
 }) {
   const notify = useToastNotification();
@@ -80,6 +71,14 @@ export function FavoriteThreadMenuItems({
   const link = `buzz://message?${params}`;
   return (
     <>
+      {onRename && (
+        <MenuItem onClick={onRename}>
+          <MenuIcon>
+            <PencilSimpleIcon size={14} />
+          </MenuIcon>
+          Rename
+        </MenuItem>
+      )}
       <MenuItem
         onClick={() =>
           writeClipboardText(link).then(
@@ -103,6 +102,190 @@ export function FavoriteThreadMenuItems({
   );
 }
 
+function FavoriteThreadInlineRename({
+  session,
+  entry,
+  initialValue,
+  displayTitle,
+  nested,
+  onFinish,
+}: {
+  session: RelaySession;
+  entry: StarredThread;
+  initialValue: string;
+  displayTitle: string;
+  nested: boolean;
+  onFinish: (focus: boolean) => void;
+}) {
+  const [draft, setDraft] = useState(initialValue);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const done = useRef(false);
+  const initialRef = useRef(initialValue.trim());
+
+  useLayoutEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  const finish = (save: boolean, focus: boolean) => {
+    if (done.current) return;
+    done.current = true;
+    if (save) {
+      const trimmed = draft.trim();
+      if (trimmed !== initialRef.current) {
+        renameSessionThread(
+          session,
+          entry.channelId,
+          entry.rootEventId,
+          trimmed,
+        );
+      }
+    }
+    onFinish(focus);
+  };
+
+  return (
+    <div
+      className={rowStyles.row}
+      data-channel-sidebar-row=""
+      data-favorite-thread-row=""
+      data-favorite-thread-nested={nested ? "" : undefined}
+    >
+      <form
+        className={rowStyles.threadRenameForm}
+        aria-label={`Rename ${displayTitle}`}
+        onSubmit={(event) => {
+          event.preventDefault();
+          finish(true, true);
+        }}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) {
+            finish(true, false);
+          }
+        }}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (
+            event.nativeEvent.isComposing ||
+            event.nativeEvent.keyCode === 229
+          )
+            return;
+          if (event.key === "Escape") {
+            event.preventDefault();
+            finish(false, true);
+          }
+        }}
+        onContextMenu={(event) => {
+          event.nativeEvent.stopPropagation();
+        }}
+      >
+        <span className={rowStyles.iconSpace} aria-hidden="true">
+          <ThreadIcon size={16} />
+        </span>
+        <div className={rowStyles.threadRenameField}>
+          <Field label="Thread name" labelVisibility="hidden">
+            <Input
+              ref={inputRef}
+              controlSize="sm"
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  (event.nativeEvent.isComposing ||
+                    event.nativeEvent.keyCode === 229)
+                ) {
+                  event.preventDefault();
+                }
+              }}
+            />
+          </Field>
+        </div>
+        <IconButton
+          type="button"
+          variant="bare"
+          size="compact"
+          aria-label="Cancel rename"
+          icon={<XIcon size={14} />}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => finish(false, true)}
+        />
+      </form>
+    </div>
+  );
+}
+
+function FavoriteThreadRenameDialog({
+  session,
+  entry,
+  initialValue,
+  onFinish,
+}: {
+  session: RelaySession;
+  entry: StarredThread;
+  initialValue: string;
+  onFinish: (focus: boolean) => void;
+}) {
+  const [draft, setDraft] = useState(initialValue);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const initialRef = useRef(initialValue.trim());
+
+  useLayoutEffect(() => {
+    inputRef.current?.select();
+  }, []);
+
+  const save = () => {
+    const trimmed = draft.trim();
+    if (trimmed !== initialRef.current) {
+      renameSessionThread(session, entry.channelId, entry.rootEventId, trimmed);
+    }
+    onFinish(true);
+  };
+
+  return (
+    <Dialog
+      open
+      size="compact"
+      title="Rename thread"
+      description="Leave blank to restore the thread’s original title."
+      initialFocus={inputRef}
+      onOpenChange={(open) => {
+        if (!open) onFinish(true);
+      }}
+      actions={
+        <>
+          <Button type="button" variant="subtle" onClick={() => onFinish(true)}>
+            Cancel
+          </Button>
+          <Button
+            type="submit"
+            variant="prominent"
+            form="favorite-thread-rename-form"
+          >
+            Save
+          </Button>
+        </>
+      }
+    >
+      <form
+        id="favorite-thread-rename-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          save();
+        }}
+      >
+        <Field label="Thread name">
+          <Input
+            ref={inputRef}
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+          />
+        </Field>
+      </form>
+    </Dialog>
+  );
+}
+
 export const FavoriteThreadSidebarItem = memo(
   function FavoriteThreadSidebarItem({
     session,
@@ -111,6 +294,9 @@ export const FavoriteThreadSidebarItem = memo(
     entry,
     channel,
     nested = false,
+    selected: selectedOverride,
+    renaming = false,
+    onFinishRename,
     onOpenThread,
     actionsMenuHandle,
     actionsMenuOpen = false,
@@ -124,6 +310,11 @@ export const FavoriteThreadSidebarItem = memo(
     channel: ChannelSummary;
     /** Rendered directly beneath its favorited parent channel in list view. */
     nested?: boolean | undefined;
+    /** Authoritative active-thread selection computed by the sidebar inventory. */
+    selected?: boolean | undefined;
+    /** Inline (or dialog in icon-only mode) rename active for this row. */
+    renaming?: boolean | undefined;
+    onFinishRename?: ((focus: boolean) => void) | undefined;
     onOpenThread: (channelId: string, rootEventId: string) => void;
     actionsMenuHandle?: MenuHandle | undefined;
     actionsMenuOpen?: boolean;
@@ -146,15 +337,12 @@ export const FavoriteThreadSidebarItem = memo(
           ? "Unavailable thread"
           : "Thread";
     const parentLabel = channelText(channel);
-    const openKey = useSyncExternalStore(
-      navigator.subscribe,
-      () => {
-        const active = openThreadFor(navigator.snapshot().entry.target, scope);
-        return active ? `${active.channelId}\0${active.rootId}` : "";
-      },
-      () => "",
-    );
-    const selected = openKey === `${entry.channelId}\0${entry.rootEventId}`;
+    const activeThread = useActiveThread(session, navigator, scope);
+    const selected =
+      selectedOverride ??
+      (!!activeThread &&
+        activeThread.channelId === entry.channelId &&
+        activeThread.rootId === entry.rootEventId);
     const tiled = useContext(SidebarCardDisplayContext) === "icons";
     const dm = channel.channelType === "dm";
     const { ordinary, unread, needs } = useThreadUnreadState(
@@ -166,6 +354,13 @@ export const FavoriteThreadSidebarItem = memo(
     const hasIndicator = unread || needs.waiting;
     const menuLabel = `More actions for ${title}`;
     const accessibleLabel = `${title}, ${parentLabel}`;
+
+    const initialRenameValue =
+      readFavoriteThreadCustomName(
+        session,
+        entry.channelId,
+        entry.rootEventId,
+      ) ?? (titleState.status === "ready" ? titleState.title : "");
 
     const menuAction = useMemo(
       () =>
@@ -213,6 +408,19 @@ export const FavoriteThreadSidebarItem = memo(
         {content}
       </div>
     );
+
+    if (renaming && !tiled && onFinishRename) {
+      return (
+        <FavoriteThreadInlineRename
+          session={session}
+          entry={entry}
+          initialValue={initialRenameValue}
+          displayTitle={title}
+          nested={nested}
+          onFinish={onFinishRename}
+        />
+      );
+    }
 
     if (tiled) {
       return (
@@ -265,6 +473,14 @@ export const FavoriteThreadSidebarItem = memo(
               )}
             </span>
           </Tooltip>
+          {renaming && onFinishRename && (
+            <FavoriteThreadRenameDialog
+              session={session}
+              entry={entry}
+              initialValue={initialRenameValue}
+              onFinish={onFinishRename}
+            />
+          )}
         </div>
       );
     }

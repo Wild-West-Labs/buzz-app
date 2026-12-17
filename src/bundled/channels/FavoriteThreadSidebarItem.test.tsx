@@ -1011,3 +1011,537 @@ it("shows per-thread notification badges on saved threads (nested, top-level, an
     ).not.toHaveAttribute("data-favorite-thread-nested");
   });
 });
+
+it("renames saved threads directly from the Favorites context menu in top-level, nested, and icon-only layouts, syncing open tabs and persisting across reload", async () => {
+  const viewer = keypair();
+  const relay = keypair();
+  const rootEvent = message(
+    viewer,
+    "alpha",
+    "Original incident thread",
+    1_700_000_010,
+  );
+  const savedThreads: StarredThread[] = [
+    {
+      channelId: "alpha",
+      rootEventId: rootEvent.id,
+      updatedAt: 1_700_000_020_000,
+    },
+  ];
+  let savedStars = ["beta"];
+  const scope = `https://relay.example:${viewer.pubkey}`;
+  const alphaMeta = metadata(relay, "alpha", "engineering");
+  const betaMeta = metadata(relay, "beta", "design");
+  const makeOwner = () => {
+    const owner = createRelaySession({
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      scope,
+      media: () => undefined,
+      query: async (filters) => {
+        const f = filters[0] as Record<string, unknown> | undefined;
+        if (Array.isArray(f?.kinds) && f.kinds.includes(39002)) {
+          return [
+            roster(relay, "alpha", [viewer.pubkey]),
+            roster(relay, "beta", [viewer.pubkey]),
+          ];
+        }
+        if (Array.isArray(f?.kinds) && f.kinds.includes(39000)) {
+          return [alphaMeta, betaMeta];
+        }
+        if (Array.isArray(f?.ids) && f.ids.includes(rootEvent.id)) {
+          return [rootEvent];
+        }
+        return [];
+      },
+      decodeSidebarPreferences: async (): Promise<SidebarPreferences> => ({
+        sections: [],
+        assignments: {},
+        starred: savedStars,
+        starredThreads: savedThreads,
+        muted: [],
+      }),
+      writeSidebarAssignment: async () => ({ sections: [], assignments: {} }),
+      writeSidebarStar: async ({ channelId, starred }) => {
+        savedStars = starred
+          ? [...savedStars.filter((id) => id !== channelId), channelId]
+          : savedStars.filter((id) => id !== channelId);
+        return savedStars;
+      },
+      writeSidebarThreadStar: async () => savedThreads,
+    });
+    owners.push(owner);
+    return owner;
+  };
+
+  const renderSidebar = (
+    owner: ReturnType<typeof createRelaySession>,
+    display: "list" | "icons" = "list",
+  ) => {
+    const target: OpenTarget = {
+      version: 1,
+      kind: "conversation",
+      channelId: "beta",
+      scope: {
+        viewer: viewer.pubkey,
+        communityOrigin: "https://relay.example",
+      },
+    };
+    const navigator = createNavigator(target);
+    const snapshot: RelaySnapshot = {
+      status: "ready",
+      generation: 1,
+      session: owner.session,
+      scope,
+      viewer: viewer.pubkey,
+      origin: "https://relay.example",
+    };
+    const relayService: RelayData = {
+      snapshot: () => snapshot,
+      subscribe: () => () => {},
+      tryAgain: () => {},
+      retry: () => {},
+      disconnect: () => {},
+      clearCache: async () => {},
+    };
+    return render(
+      <ToastProvider>
+        <SidebarCardDisplayContext.Provider value={display}>
+          <ChannelNavigationProvider relay={relayService}>
+            <PrimarySidebar
+              relay={relayService}
+              navigator={navigator}
+              target={target}
+            >
+              {null}
+            </PrimarySidebar>
+          </ChannelNavigationProvider>
+        </SidebarCardDisplayContext.Provider>
+      </ToastProvider>,
+    );
+  };
+
+  const firstOwner = makeOwner();
+  const tabHook = renderHook(() =>
+    useChannelTabState(firstOwner.session, "alpha"),
+  );
+  act(() => {
+    tabHook.result.current.openThreadTab("alpha", rootEvent.id, rootEvent.id);
+  });
+
+  const view = renderSidebar(firstOwner);
+  const favorites = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>(
+      '[data-sidebar-section="starred"]',
+    );
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  // Top-level saved thread: right-click -> Rename -> updates Favorites row and open tab immediately.
+  const topButton = await waitFor(() =>
+    within(favorites).getByRole("button", {
+      name: "Original incident thread, #engineering",
+    }),
+  );
+  fireEvent.contextMenu(topButton);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  const input = await within(favorites).findByRole("textbox", {
+    name: "Thread name",
+  });
+  expect(input).toHaveValue("Original incident thread");
+  fireEvent.change(input, { target: { value: "SEV-1 Follow-up" } });
+  fireEvent.submit(input.closest("form") as HTMLFormElement);
+
+  await waitFor(() => {
+    expect(
+      within(favorites).getByRole("button", {
+        name: "SEV-1 Follow-up, #engineering",
+      }),
+    ).toBeVisible();
+  });
+  expect(tabHook.result.current.tabs).toMatchObject([
+    { id: `thread:alpha:${rootEvent.id}`, name: "SEV-1 Follow-up" },
+  ]);
+
+  // Star parent channel so thread nests; Escape cancels rename without modifying title.
+  await act(async () => {
+    await firstOwner.session.sidebarPreferences.setStar("alpha", true);
+  });
+  const nestedButton = await waitFor(() => {
+    const btn = within(favorites).getByRole("button", {
+      name: "SEV-1 Follow-up, #engineering",
+    });
+    expect(btn.closest("[data-favorite-thread-row]")).toHaveAttribute(
+      "data-favorite-thread-nested",
+      "",
+    );
+    return btn;
+  });
+  fireEvent.contextMenu(nestedButton);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  const nestedInput = await within(favorites).findByRole("textbox", {
+    name: "Thread name",
+  });
+  expect(nestedInput.closest("[data-favorite-thread-row]")).toHaveAttribute(
+    "data-favorite-thread-nested",
+    "",
+  );
+  fireEvent.change(nestedInput, { target: { value: "Discarded draft" } });
+  fireEvent.keyDown(nestedInput, { key: "Escape" });
+
+  await waitFor(() => {
+    expect(
+      within(favorites).getByRole("button", {
+        name: "SEV-1 Follow-up, #engineering",
+      }),
+    ).toBeVisible();
+  });
+
+  // Rename nested thread and verify persistence across reload on a fresh session.
+  fireEvent.contextMenu(
+    within(favorites).getByRole("button", {
+      name: "SEV-1 Follow-up, #engineering",
+    }),
+  );
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  const nestedRenameInput = await within(favorites).findByRole("textbox", {
+    name: "Thread name",
+  });
+  fireEvent.change(nestedRenameInput, {
+    target: { value: "Postmortem Action Items" },
+  });
+  fireEvent.submit(nestedRenameInput.closest("form") as HTMLFormElement);
+
+  await waitFor(() => {
+    const renamed = within(favorites).getByRole("button", {
+      name: "Postmortem Action Items, #engineering",
+    });
+    expect(renamed).toBeVisible();
+    expect(renamed).not.toHaveTextContent("#engineering");
+  });
+  expect(tabHook.result.current.tabs).toMatchObject([
+    { id: `thread:alpha:${rootEvent.id}`, name: "Postmortem Action Items" },
+  ]);
+
+  tabHook.unmount();
+  view.unmount();
+
+  const secondOwner = makeOwner();
+  const reloadedView = renderSidebar(secondOwner);
+  const reloadedFavorites = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>(
+      '[data-sidebar-section="starred"]',
+    );
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+  const reloadedButton = await waitFor(() =>
+    within(reloadedFavorites).getByRole("button", {
+      name: "Postmortem Action Items, #engineering",
+    }),
+  );
+
+  // Submitting blank clears the custom name and restores the automatic root title.
+  fireEvent.contextMenu(reloadedButton);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  const clearInput = await within(reloadedFavorites).findByRole("textbox", {
+    name: "Thread name",
+  });
+  fireEvent.change(clearInput, { target: { value: "   " } });
+  fireEvent.submit(clearInput.closest("form") as HTMLFormElement);
+
+  await waitFor(() => {
+    expect(
+      within(reloadedFavorites).getByRole("button", {
+        name: "Original incident thread, #engineering",
+      }),
+    ).toBeVisible();
+  });
+  reloadedView.unmount();
+
+  // Icon-only display opens the Rename thread dialog cleanly.
+  const tileView = renderSidebar(secondOwner, "icons");
+  const tileButton = await waitFor(() => {
+    const btn = tileView.container.querySelector<HTMLButtonElement>(
+      `button[data-favorite-thread-id="${rootEvent.id}"]`,
+    );
+    expect(btn).not.toBeNull();
+    return btn as HTMLButtonElement;
+  });
+  fireEvent.contextMenu(tileButton);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  const dialog = await screen.findByRole("dialog", { name: "Rename thread" });
+  const dialogInput = within(dialog).getByRole("textbox", {
+    name: "Thread name",
+  });
+  fireEvent.change(dialogInput, { target: { value: "Tile Renamed" } });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  await waitFor(() => {
+    expect(
+      tileView.container.querySelector<HTMLButtonElement>(
+        `button[data-favorite-thread-id="${rootEvent.id}"]`,
+      ),
+    ).toHaveAttribute("aria-label", "Tile Renamed, #engineering");
+  });
+});
+
+it("keeps Favorites active-thread highlight synced across side-panel tab switches, main-pane tabs, panel/pane closes, parent suppression, and PageTabs", async () => {
+  const viewer = keypair();
+  const relay = keypair();
+  const rootA = message(viewer, "alpha", "Thread Alpha One", 1_700_000_010);
+  const rootB = message(viewer, "alpha", "Thread Alpha Two", 1_700_000_011);
+  const rootUnfav = message(
+    viewer,
+    "alpha",
+    "Unfavorited Thread",
+    1_700_000_012,
+  );
+  const rootBeta = message(viewer, "beta", "Thread Beta One", 1_700_000_013);
+  const savedThreads: StarredThread[] = [
+    { channelId: "alpha", rootEventId: rootA.id, updatedAt: 1_700_000_030_000 },
+    { channelId: "alpha", rootEventId: rootB.id, updatedAt: 1_700_000_029_000 },
+    {
+      channelId: "beta",
+      rootEventId: rootBeta.id,
+      updatedAt: 1_700_000_028_000,
+    },
+  ];
+  const scope = `https://relay.example:${viewer.pubkey}`;
+  const navScope = {
+    viewer: viewer.pubkey,
+    communityOrigin: "https://relay.example",
+  };
+  const alphaMeta = metadata(relay, "alpha", "engineering");
+  const betaMeta = metadata(relay, "beta", "design");
+  const owner = createRelaySession({
+    viewer: viewer.pubkey,
+    relayAuthor: relay.pubkey,
+    scope,
+    media: () => undefined,
+    query: async (filters) => {
+      const f = filters[0] as Record<string, unknown> | undefined;
+      if (Array.isArray(f?.kinds) && f.kinds.includes(39002)) {
+        return [
+          roster(relay, "alpha", [viewer.pubkey]),
+          roster(relay, "beta", [viewer.pubkey]),
+        ];
+      }
+      if (Array.isArray(f?.kinds) && f.kinds.includes(39000)) {
+        return [alphaMeta, betaMeta];
+      }
+      if (Array.isArray(f?.ids)) {
+        return [rootA, rootB, rootUnfav, rootBeta].filter((event) =>
+          Array.isArray(f.ids) ? f.ids.includes(event.id) : false,
+        );
+      }
+      return [];
+    },
+    decodeSidebarPreferences: async (): Promise<SidebarPreferences> => ({
+      sections: [],
+      assignments: {},
+      starred: ["alpha"],
+      starredThreads: savedThreads,
+      muted: [],
+    }),
+    writeSidebarAssignment: async () => ({ sections: [], assignments: {} }),
+    writeSidebarStar: async () => ["alpha"],
+    writeSidebarThreadStar: async () => savedThreads,
+  });
+  owners.push(owner);
+
+  const initialTarget: OpenTarget = {
+    version: 1,
+    kind: "conversation",
+    channelId: "alpha",
+    messageId: rootA.id,
+    threadRootId: rootA.id,
+    scope: navScope,
+  };
+  const navigator = createNavigator(initialTarget);
+  const snapshot: RelaySnapshot = {
+    status: "ready",
+    generation: 1,
+    session: owner.session,
+    scope,
+    viewer: viewer.pubkey,
+    origin: "https://relay.example",
+  };
+  const relayService: RelayData = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+    tryAgain: () => {},
+    retry: () => {},
+    disconnect: () => {},
+    clearCache: async () => {},
+  };
+
+  const tabHook = renderHook(() =>
+    useChannelTabState(owner.session, "alpha", "messages", navigator),
+  );
+  act(() => {
+    tabHook.result.current.enterVisit("1:thread", {
+      channelId: "alpha",
+      messageId: rootA.id,
+      rootId: rootA.id,
+      pane: "side",
+    });
+    tabHook.result.current.openThreadTab(
+      "alpha",
+      rootB.id,
+      rootB.id,
+      undefined,
+      "side",
+    );
+    tabHook.result.current.openThreadTab(
+      "alpha",
+      rootUnfav.id,
+      rootUnfav.id,
+      undefined,
+      "side",
+    );
+    tabHook.result.current.select(`thread:alpha:${rootA.id}`);
+  });
+
+  const view = render(
+    <ToastProvider>
+      <ChannelNavigationProvider relay={relayService}>
+        <PrimarySidebar
+          relay={relayService}
+          navigator={navigator}
+          target={initialTarget}
+        >
+          {null}
+        </PrimarySidebar>
+      </ChannelNavigationProvider>
+    </ToastProvider>,
+  );
+
+  const favorites = await waitFor(() => {
+    const el = document.querySelector<HTMLElement>(
+      '[data-sidebar-section="starred"]',
+    );
+    expect(el).not.toBeNull();
+    return el as HTMLElement;
+  });
+
+  const getBtn = (id: string) =>
+    favorites.querySelector<HTMLButtonElement>(
+      `button[data-favorite-thread-id="${id}"]`,
+    );
+  const getAlpha = () =>
+    favorites.querySelector<HTMLButtonElement>(
+      'button[data-channel-id="alpha"]',
+    );
+
+  // Thread A is open in side panel: Thread A is highlighted, parent #alpha is not double-highlighted.
+  await waitFor(() => {
+    expect(getBtn(rootA.id)).toHaveAttribute("aria-current", "page");
+    expect(getBtn(rootB.id)).not.toHaveAttribute("aria-current");
+    expect(getAlpha()).not.toHaveAttribute("aria-current");
+  });
+
+  // Switch to Thread B in the right panel (navigator still points to Thread A!) -> highlight syncs to Thread B.
+  act(() => {
+    tabHook.result.current.select(`thread:alpha:${rootB.id}`);
+  });
+  await waitFor(() => {
+    expect(getBtn(rootB.id)).toHaveAttribute("aria-current", "page");
+    expect(getBtn(rootA.id)).not.toHaveAttribute("aria-current");
+    expect(getAlpha()).not.toHaveAttribute("aria-current");
+  });
+
+  // Switch to unfavorited thread in right panel -> saved thread highlight clears and parent #alpha is highlighted.
+  act(() => {
+    tabHook.result.current.select(`thread:alpha:${rootUnfav.id}`);
+  });
+  await waitFor(() => {
+    expect(getBtn(rootA.id)).not.toHaveAttribute("aria-current");
+    expect(getBtn(rootB.id)).not.toHaveAttribute("aria-current");
+    expect(getAlpha()).toHaveAttribute("aria-current", "page");
+  });
+
+  // Select Thread A again, then close the right panel -> highlight clears and parent #alpha is highlighted.
+  act(() => {
+    tabHook.result.current.select(`thread:alpha:${rootA.id}`);
+  });
+  await waitFor(() => {
+    expect(getBtn(rootA.id)).toHaveAttribute("aria-current", "page");
+  });
+  act(() => {
+    tabHook.result.current.setPaneOpen(false);
+  });
+  await waitFor(() => {
+    expect(getBtn(rootA.id)).not.toHaveAttribute("aria-current");
+    expect(getAlpha()).toHaveAttribute("aria-current", "page");
+  });
+
+  // Move Thread B to the main pane -> Thread B is highlighted even with side pane closed.
+  act(() => {
+    tabHook.result.current.moveTab(`thread:alpha:${rootB.id}`, "main", 0);
+  });
+  await waitFor(() => {
+    expect(getBtn(rootB.id)).toHaveAttribute("aria-current", "page");
+    expect(getAlpha()).not.toHaveAttribute("aria-current");
+  });
+
+  // Switch main pane back to channel conversation -> highlight clears and parent #alpha is highlighted.
+  act(() => {
+    tabHook.result.current.selectMain(undefined);
+  });
+  await waitFor(() => {
+    expect(getBtn(rootB.id)).not.toHaveAttribute("aria-current");
+    expect(getAlpha()).toHaveAttribute("aria-current", "page");
+  });
+
+  // PageTabs (Inbox) hosting a favorited thread in its side panel highlights that thread in Favorites.
+  const inboxTabs = renderHook(() =>
+    useChannelTabState(owner.session, undefined, "page:inbox"),
+  );
+  const inboxTarget: OpenTarget = {
+    version: 1,
+    kind: "page",
+    pluginId: "buzz.inbox",
+    pageId: "inbox",
+    scope: navScope,
+  };
+  act(() => {
+    inboxTabs.result.current.openThreadTab(
+      "beta",
+      rootBeta.id,
+      rootBeta.id,
+      undefined,
+      "side",
+    );
+    navigator.setTarget(inboxTarget);
+  });
+  view.rerender(
+    <ToastProvider>
+      <ChannelNavigationProvider relay={relayService}>
+        <PrimarySidebar
+          relay={relayService}
+          navigator={navigator}
+          target={inboxTarget}
+        >
+          {null}
+        </PrimarySidebar>
+      </ChannelNavigationProvider>
+    </ToastProvider>,
+  );
+  await waitFor(() => {
+    expect(getBtn(rootBeta.id)).toHaveAttribute("aria-current", "page");
+    expect(getBtn(rootA.id)).not.toHaveAttribute("aria-current");
+    expect(getAlpha()).not.toHaveAttribute("aria-current");
+  });
+
+  // Closing the Inbox side pane clears the top-level highlight.
+  act(() => {
+    inboxTabs.result.current.setPaneOpen(false);
+  });
+  await waitFor(() => {
+    expect(getBtn(rootBeta.id)).not.toHaveAttribute("aria-current");
+  });
+
+  inboxTabs.unmount();
+  tabHook.unmount();
+});

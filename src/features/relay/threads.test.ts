@@ -715,6 +715,7 @@ it("keeps a reply selected during a reopened thread's repair", async () => {
   const view = h.session.thread("a", root.id);
   const repair = view.refresh();
   const rootRead = h.next();
+  const repairWindow = h.next();
   const selecting = view.retarget(first.id, new AbortController().signal);
   h.next().respond([first]);
   await flush();
@@ -722,7 +723,7 @@ it("keeps a reply selected during a reopened thread's repair", async () => {
   expect(await selecting).toBe("selected");
   // Newer replies pushed it past the repair's range; it was still read.
   rootRead.respond([root]);
-  await respondWindow(h, []);
+  await threadWindowAnswer(by, repairWindow, []);
   await repair;
   expect(view.snapshot().replies.map((row) => row.id)).toEqual([first.id]);
 });
@@ -737,14 +738,18 @@ it("keeps a resume when its reopened view closes mid-read, and drops every resum
   const quick = h.session.thread("a", root.id);
   const pending = quick.refresh();
   const read = h.next();
+  const quickWindow = h.next();
   quick.dispose();
   expect(read.signal?.aborted).toBe(true);
+  expect(quickWindow.signal?.aborted).toBe(true);
   await pending;
   const view = h.session.thread("a", root.id);
   expect(view.snapshot().status).toBe("ready");
   const denied = view.refresh();
   h.next().fail(new ReadError("denied", "Relay read failed (403)"));
+  const deniedWindow = h.next();
   await denied;
+  expect(deniedWindow.signal?.aborted).toBe(true);
   view.dispose();
   expect(h.session.thread("a", root.id).snapshot().status).toBe("idle");
 });
@@ -890,7 +895,6 @@ it("purges atomically on access loss, fences late results and allows explicit re
   await loading;
   expect(h.view.snapshot().replies).toEqual([]);
   const fresh = h.view.refresh();
-  h.next().respond([root]);
   await respondThread(h, [reply("fresh", 13)]);
   await fresh;
   expect(h.view.snapshot().replies.map((row) => row.content)).toEqual([
@@ -937,17 +941,19 @@ it("repairs retained thread pages through the real channel-established catch-up 
   h.traffic.state({ status: "connected", routes: [] });
   h.traffic.established("a");
   const repair = h.next();
+  const repairWindow = h.next();
   await flush(); // EOSE queues the actual retained channel catch-up.
   const head = h.next();
   expect(head.filters[0]?.depth_limit).toBeUndefined();
   expect(head.filters[0]?.["#h"]).toEqual(["a"]);
   expect(repair.signal?.aborted).toBe(false);
+  expect(repairWindow.signal?.aborted).toBe(false);
   head.respond([
     bounds(relay, "a", "head", { has_more: false, next_cursor: null }),
   ]);
   // The repair reads both pages it held again, from the newest.
   repair.respond([root]);
-  await respondWindow(h, [later, missed], missed);
+  await threadWindowAnswer(by, repairWindow, [later, missed], missed);
   expect(await respondWindow(h, [old])).toMatchObject({
     until: missed.created_at,
     before_id: missed.id,
@@ -973,11 +979,12 @@ it("repairs a ready thread on stream establishment without notifying when nothin
 
   h.traffic.established("a");
   const repair = h.next();
+  const repairWindow = h.next();
   expect(h.view.snapshot()).toBe(ready);
   void h.view.loadMore();
   expect(h.pending).toHaveLength(0);
   repair.respond([root]);
-  await respondWindow(h, [newer], newer);
+  await threadWindowAnswer(by, repairWindow, [newer], newer);
   const page = await h.sent();
   // The unchanged repair published nothing; only the queued page shows loading.
   expect(statuses).toEqual(["loading"]);
@@ -1008,9 +1015,11 @@ it("keeps a failed establishment repair visible and drops the older page request
 
   h.traffic.established("a");
   const repair = h.next();
+  const repairWindow = h.next();
   void h.view.loadMore();
   repair.fail(new Error("offline"));
   await flush();
+  expect(repairWindow.signal?.aborted).toBe(true);
   expect(h.pending).toHaveLength(0);
   expect(h.view.snapshot()).toMatchObject({ status: "error" });
   expect(h.view.snapshot().error).toContain("offline");
