@@ -395,10 +395,19 @@ test.describe("pages inside one second", () => {
   // rows by send time, so the next page lands among the loaded rows of that second.
   test.use({ historyRowsPerSecond: 30 });
   // Hold the read ahead on open while reading `depth` px above the newest rows.
-  async function reading(page, app, depth) {
+  async function reading(page, app, depth, { headroom = 0 } = {}) {
     await open(page, app, { cold: true, hold: true });
     await history(page).hover();
-    await wheel(page, -depth);
+    let target = depth;
+    if (headroom) {
+      const top = await history(page).evaluate((e) => e.scrollTop);
+      target = Math.min(depth, Math.max(0, top - headroom));
+    }
+    await wheel(page, -target);
+    if (headroom) {
+      const top = await history(page).evaluate((e) => e.scrollTop);
+      if (top < headroom) await wheel(page, headroom - top);
+    }
     expect(app.pending).toHaveLength(1);
     const pending = app.pending.shift();
     // The page starts among the loaded rows of that second.
@@ -870,7 +879,10 @@ test.describe("pages inside one second", () => {
   // measure, before a live message renders.
   function endedBeforeHold(input) {
     return async ({ page, app }) => {
-      const pending = await reading(page, app, 1400);
+      // Leave enough loaded history above the reader for the 300px upward
+      // move to stay unclamped even when a randomized first page is short
+      // and lands the released older rows below the reader's row.
+      const pending = await reading(page, app, 1400, { headroom: 400 });
       const box = await history(page).boundingBox();
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       if (input === "drag") await page.mouse.down();
