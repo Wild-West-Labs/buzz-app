@@ -49,6 +49,7 @@ export function ChatSettingsDialog({
       preventClose={busy}
       dismissOnOutsideClick={dismissOnOutsideClick}
       size="wide"
+      height="stable-tall"
       title={title}
       actions={
         <>

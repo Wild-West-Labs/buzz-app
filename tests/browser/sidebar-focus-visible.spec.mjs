@@ -109,6 +109,55 @@ test("closing a heading's dialog with the mouse leaves its menu button visible",
   await expect.poll(() => more.evaluate(unseen)).toBe("");
 });
 
+test("clicking Cancel while Workspace settings finishes loading still closes the dialog", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  await page.locator('summary[aria-label="Work"]').hover();
+  const more = page.getByRole("button", {
+    name: "More actions for Work",
+    exact: true,
+  });
+  await more.click();
+  let releasePreferences;
+  const preferencesHeld = new Promise((resolve) => {
+    releasePreferences = resolve;
+  });
+  let sawPreferences = false;
+  await page.route(
+    "**/api/relay/primary/sidebar-preferences",
+    async (route) => {
+      sawPreferences = true;
+      await preferencesHeld;
+      await route.continue();
+    },
+  );
+  try {
+    await page.getByRole("menuitem", { name: "Workspace settings" }).click();
+    const dialog = page.getByRole("dialog", { name: "Workspace settings" });
+    const cancel = dialog.getByRole("button", { name: "Cancel" });
+    await expect(cancel).toBeVisible();
+    await expect.poll(() => sawPreferences).toBe(true);
+    const box = await cancel.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    releasePreferences();
+    await expect(
+      dialog.getByRole("textbox", { name: /^Instructions/ }),
+    ).toBeVisible();
+    await page.mouse.up();
+    await expect(dialog).toHaveCount(0);
+    await page.mouse.move(0, 0);
+    await expect(more).toBeFocused();
+    await expect.poll(() => more.evaluate(unseen)).toBe("");
+  } finally {
+    releasePreferences?.();
+  }
+});
+
 test("clicking a heading menu closed releases its trigger", async ({
   page,
   app,
