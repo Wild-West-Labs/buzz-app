@@ -7,6 +7,7 @@ use crate::identity::IdentityHost;
 use crate::oauth_callback::OAuthCallbackHost;
 use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::Deserialize;
+use tauri::ipc::JavaScriptChannelId;
 use tauri::{Manager, State, Webview};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -170,6 +171,7 @@ pub(crate) async fn plugin_host_community_browser_auth<R: tauri::Runtime>(
     origin: String,
     viewer: String,
     request: BrowserAuth,
+    on_opened: Option<JavaScriptChannelId>,
 ) -> Result<HostResponse, String> {
     let page = calls.context(webview.label())?.page;
     let scope = Scope {
@@ -225,6 +227,12 @@ pub(crate) async fn plugin_host_community_browser_auth<R: tauri::Runtime>(
     ) {
         return Err("Could not open the authorization browser".into());
     }
+    if let Some(on_opened) = on_opened {
+        on_opened
+            .channel_on(webview)
+            .send(guard.1.clone())
+            .map_err(|_| "Could not report that the authorization browser opened")?;
+    }
     let callback = callbacks.wait(&guard.1).await?;
     let code = callback
         .parameters
@@ -236,6 +244,18 @@ pub(crate) async fn plugin_host_community_browser_auth<R: tauri::Runtime>(
     scope
         .post(request.complete_path, serde_json::json!({ "code": code }))
         .await
+}
+
+#[tauri::command]
+pub(crate) fn plugin_host_community_browser_auth_cancel<R: tauri::Runtime>(
+    webview: Webview<R>,
+    calls: State<'_, HostCalls>,
+    callbacks: State<'_, OAuthCallbackHost>,
+    id: String,
+    attempt: String,
+) -> Result<(), String> {
+    calls.context(webview.label())?;
+    callbacks.cancel_handoff(&format!("plugin-community:{id}"), &attempt)
 }
 
 #[cfg(test)]

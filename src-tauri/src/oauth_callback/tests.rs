@@ -202,7 +202,22 @@ async fn a_plugin_browser_handoff_only_accepts_its_private_loopback_path_once() 
     assert_way_back(&page, true);
     assert!(!page.contains("fixture"));
     assert!(host.wait(&calendar.id).await.is_err());
-    host.cancel(&tasks.id).unwrap();
+    let owner = "plugin-community:example.tasks";
+    host.cancel_handoff("plugin-community:example.calendar", &tasks.id)
+        .unwrap();
+    assert!(host.begin_handoff(owner, origin).is_err());
+    let (abandoned, ()) = tokio::join!(host.wait(&tasks.id), async {
+        host.cancel_handoff(owner, &tasks.id).unwrap();
+    });
+    assert!(abandoned.is_err());
+
+    let retry = host.begin_handoff(owner, origin).unwrap();
+    host.cancel_handoff(owner, &tasks.id).unwrap();
+    let retry_url = url::Url::parse(&retry.callback_url).unwrap();
+    assert_ne!(retry_url.path(), tasks_url.path());
+    let target = format!("{}?code=fresh", retry_url.path());
+    let (result, _) = tokio::join!(host.wait(&retry.id), send(&retry_url, &target, ""));
+    assert_eq!(result.unwrap(), response(&[("code", "fresh")]));
 }
 
 const RETURN_LINK: &str = "<a class=\"action\" href=\"buzz://\">Return to Buzz</a>";

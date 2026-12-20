@@ -2026,6 +2026,51 @@ it("refuses cached community identity and discards results from a previous viewe
   vi.mocked(isTauri).mockReturnValue(false);
   expect(plugin.host.communityRequest).toBeUndefined();
   expect(plugin.host.communityBrowserAuth).toBeUndefined();
+  expect(plugin.host.communityBrowserAuthCancelable).toBeUndefined();
+});
+
+it("cancels only the opened browser handoff and drains its native call", async () => {
+  const { root, plugin } = pluginContext();
+  const origin = "https://community.example.org";
+  root.provide("relay", {
+    snapshot: () => ({ status: "ready", origin, viewer: "ab".repeat(32) }),
+    selected: () => origin,
+  } as unknown as Context["relay"]);
+  const auth = plugin.host.communityBrowserAuthCancelable;
+  if (!auth) throw new Error("Expected cancellable Desktop browser auth");
+  let reply!: (result: unknown) => void;
+  vi.mocked(invoke)
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        reply = resolve;
+      }),
+    )
+    .mockResolvedValueOnce(undefined);
+  const controller = new AbortController();
+  const onOpened = vi.fn();
+  const result = auth(
+    {
+      startPath: "/plugins/example.plugin/auth/start",
+      completePath: "/plugins/example.plugin/auth/complete",
+    },
+    { signal: controller.signal, onOpened },
+  );
+  const settled = vi.fn();
+  void result.catch(settled);
+  const channel = vi.mocked(invoke).mock.calls[0]?.[1] as {
+    onOpened: { onmessage(id: string): void };
+  };
+  channel.onOpened.onmessage("attempt-one");
+  expect(onOpened).toHaveBeenCalledOnce();
+  controller.abort();
+  expect(invoke).toHaveBeenLastCalledWith(
+    "plugin_host_community_browser_auth_cancel",
+    { id: "example.plugin", attempt: "attempt-one" },
+  );
+  await Promise.resolve();
+  expect(settled).not.toHaveBeenCalled();
+  reply({ status: 200, headers: {}, body: "" });
+  await expect(result).rejects.toMatchObject({ name: "AbortError" });
 });
 
 function gatewayContext(

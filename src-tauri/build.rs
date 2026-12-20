@@ -245,6 +245,7 @@ fn main() {
             "plugin_host_request",
             "plugin_host_community_request",
             "plugin_host_community_browser_auth",
+            "plugin_host_community_browser_auth_cancel",
             "plugin_host_request_bytes",
             "plugin_host_post_bytes",
             "plugin_host_read_page",
