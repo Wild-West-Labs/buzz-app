@@ -83,6 +83,10 @@ function setup() {
     name: "Room",
     members: ["owner", "a", "b"],
   };
+  let parent: Partial<ChannelSummary> | undefined = {
+    id: "parent",
+    members: ["a", "b", "owner"],
+  };
   let running = [agent("a"), agent("b")];
   const connections = new Map<
     string,
@@ -117,8 +121,7 @@ function setup() {
     viewer: "owner",
     session: {
       channels: {
-        get: (id: string) =>
-          id === "room" ? room : { id: "parent", members: ["a", "b", "owner"] },
+        get: (id: string) => (id === "room" ? room : parent),
         subscribeList: m.subscribe,
         resolve: resolveRoom,
       },
@@ -171,6 +174,10 @@ function setup() {
     },
     room: (patch: Partial<ChannelSummary>) => {
       room = { ...room, ...patch };
+      m.notify();
+    },
+    parent: (next: Partial<ChannelSummary> | undefined) => {
+      parent = next;
       m.notify();
     },
     agents: (next: Agent[]) => {
@@ -621,3 +628,26 @@ it("reserves each seat before its bridge opens, and opens none it can't reserve"
   dispose();
   await vi.waitFor(() => expect(order).toContain("end a"));
 });
+
+it.each([
+  ["hides previews", { id: "parent", labels: ["member-sms"] }],
+  ["has no metadata yet", { id: "parent", metadataMissing: true as const }],
+  ["can't be read", undefined],
+])(
+  "seats no agent's voice while the Huddle's channel %s",
+  async (_, parent) => {
+    const f = setup();
+    f.parent(parent);
+    f.start();
+    await vi.waitFor(() => expect(f.resolveRoom).toHaveBeenCalled());
+    await Promise.resolve();
+    expect(f.bridge.open).not.toHaveBeenCalled();
+    // Known to be an ordinary channel, it seats them; the label ends that.
+    f.parent({ id: "parent" });
+    await vi.waitFor(() => expect(f.connections.size).toBe(2));
+    f.parent(parent);
+    await vi.waitFor(() =>
+      expect(required(f.connections.get("a")).close).toHaveBeenCalled(),
+    );
+  },
+);

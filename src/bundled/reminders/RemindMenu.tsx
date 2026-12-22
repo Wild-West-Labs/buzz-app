@@ -26,6 +26,7 @@ import { createFor, savingMessage } from "./saving";
  * landing. Otherwise saves a new item. Read at choice time, since the menu may
  * have opened before a save landed. */
 async function remindAt(
+  session: RelaySession,
   reminders: Reminders,
   message: ChannelMessage,
   notBefore: number,
@@ -45,7 +46,7 @@ async function remindAt(
   else if (landing) await reminders.snooze(await landing, notBefore);
   else {
     const id = await createFor(reminders, message.id, () =>
-      reminders.create(messageTarget(message), notBefore),
+      reminders.create(messageTarget(message, session), notBefore),
     );
     onSaved?.(id);
   }
@@ -68,7 +69,7 @@ export function RemindMenu({
   const now = nowSeconds();
   const remind = (at: number) => {
     // The menu closes on choice, so a toast reports the outcome.
-    void remindAt(reminders, message, at, onSaved).then(
+    void remindAt(session, reminders, message, at, onSaved).then(
       () =>
         notify(`Reminder set for ${presetHint(at, nowSeconds())}`, "success"),
       () => notify("The reminder could not be saved. Try again.", "error"),

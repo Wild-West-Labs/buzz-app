@@ -17,7 +17,10 @@ const message = {
   content: "Ship it",
 } as ChannelMessage;
 const sessionWith = (reminders: object) =>
-  ({ reminders }) as unknown as RelaySession;
+  ({
+    reminders,
+    channels: { list: () => ({ channels: [{ id: "c" }] }) },
+  }) as unknown as RelaySession;
 const state = (saved: boolean) => ({
   status: "ready",
   hydrated: true,
@@ -151,6 +154,7 @@ it("saves and marks unread, keeping a message saved already", async () => {
         {
           reminders: { create, snapshot: () => state(false) },
           unread: { markUnreadLocal },
+          channels: { list: () => ({ channels: [{ id: "c" }] }) },
         } as unknown as RelaySession
       }
       close={close}
@@ -174,6 +178,7 @@ it("saves and marks unread, keeping a message saved already", async () => {
         {
           reminders: { cancel, snapshot: () => state(true) },
           unread: { markUnreadLocal },
+          channels: { list: () => ({ channels: [{ id: "c" }] }) },
         } as unknown as RelaySession
       }
       close={close}
@@ -194,6 +199,7 @@ it("writes one item when the same message is saved again before the first save l
   const session = {
     reminders: { create, snapshot: () => state(false) },
     unread: { markUnreadLocal },
+    channels: { list: () => ({ channels: [{ id: "c" }] }) },
   } as unknown as RelaySession;
   const close = vi.fn();
   const onSaved = vi.fn();

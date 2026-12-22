@@ -33,6 +33,7 @@ import {
 } from "../../features/identity-names/participant-order";
 import type { PagesReader, RegisteredPage } from "../../features/pages/service";
 import type { ChannelSummary } from "../../features/relay/contracts";
+import { mayNameHidden } from "../../features/relay/hidden-previews";
 import type { RelaySession } from "../../features/relay/session";
 import type { Decisions } from "../../features/decisions/service";
 import type { OpenTarget } from "../../features/navigation/targets";
@@ -213,6 +214,11 @@ function VoiceJumpBody({
     () => new Map(pages.map((page) => [page.key, page])),
     [pages],
   );
+  // What is said or typed here goes to the speech and decisions providers, and
+  // may name a channel that hides previews or what it is about.
+  const localOnly = () =>
+    Boolean(scope) && mayNameHidden(session.channels.list());
+  const off = useSyncExternalStore(session.channels.subscribeList, localOnly);
   const [text, setText] = useState("");
   const [phase, setPhase] = useState<Phase>({ kind: "listening" });
   // The likeliest places for the words so far, refined as words land.
@@ -255,6 +261,12 @@ function VoiceJumpBody({
       sources(session, resolveName, pages, bestie, Boolean(scope)),
     ));
   const ask = (said: string, community: string | undefined) => {
+    // Every check passes here, so one that waited its turn is stopped too.
+    if (localOnly())
+      return Promise.resolve<JumpResult>({
+        outcome: "failed",
+        reason: "unavailable",
+      });
     const current = run.current;
     const places = placesNow();
     let answer = current.answers.get(said);
@@ -408,6 +420,7 @@ function VoiceJumpBody({
     setCandidates([]);
     setText("");
     setPhase({ kind: "listening" });
+    if (localOnly()) return;
     start(scope ? { community: scope.communityOrigin } : {});
   };
   const listenRef = useRef(listen);
@@ -419,6 +432,9 @@ function VoiceJumpBody({
       run.current.done = true;
     };
   }, []);
+  useEffect(() => {
+    if (off) cancel();
+  }, [off, cancel]);
   const listening = dictation.state !== "idle";
   useEffect(() => {
     again.current = () => (listening ? stop() : listenRef.current());
@@ -426,18 +442,19 @@ function VoiceJumpBody({
       again.current = undefined;
     };
   }, [again, listening, stop]);
-  const status =
-    phase.kind === "matching" ? (
-      <ShimmerText>Finding it…</ShimmerText>
-    ) : phase.kind === "failed" ? (
-      phase.message
-    ) : dictation.state === "starting" ? (
-      <ShimmerText>Starting the microphone…</ShimmerText>
-    ) : listening ? (
-      <ShimmerText>Listening. Say where to go.</ShimmerText>
-    ) : (
-      "Press Enter to go, or the microphone to speak again."
-    );
+  const status = off ? (
+    "Jump by voice is off while your channels load, and in a community where one of them hides message previews. Use Search instead."
+  ) : phase.kind === "matching" ? (
+    <ShimmerText>Finding it…</ShimmerText>
+  ) : phase.kind === "failed" ? (
+    phase.message
+  ) : dictation.state === "starting" ? (
+    <ShimmerText>Starting the microphone…</ShimmerText>
+  ) : listening ? (
+    <ShimmerText>Listening. Say where to go.</ShimmerText>
+  ) : (
+    "Press Enter to go, or the microphone to speak again."
+  );
   return (
     <div className={styles.body}>
       <SearchField

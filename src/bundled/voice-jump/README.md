@@ -25,3 +25,5 @@ Go to a plugin page or conversation by saying its name.
 - The decisions provider gets what you said with the names, descriptions and
   a few recent messages of up to 200 places, and picks one. It opens a place
   at 50% or more, or at 80% while you're still talking.
+- It is off while you're in a channel that hides message previews, and until
+  your channels load: what you say could name what that channel is about.

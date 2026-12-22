@@ -6,6 +6,7 @@ import type {
   AgentVoiceConnection,
 } from "../agents/service";
 import { relayOrigin } from "../communities/destination";
+import { hidesPreviews } from "../relay/hidden-previews";
 import type { RelayData } from "../relay/service";
 import type { HuddleBridge, HuddleDestination } from "./bridge";
 import type { Huddles } from "./service";
@@ -204,6 +205,9 @@ export function createHuddleVoices(
       connected &&
       (!session.channels.resolve || resolution?.ready) &&
       channel &&
+      // An agent's voice sends the owner's speech to a model provider, and a
+      // Huddle in a channel that hides previews may read its messages aloud.
+      !hidesPreviews(session.channels.get?.(destination.channelId)) &&
       !channel.pending &&
       !channel.cached &&
       !channel.archived &&

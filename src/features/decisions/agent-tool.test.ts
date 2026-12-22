@@ -2,6 +2,7 @@ import { Context } from "@deepseek-ai/cordis";
 import { expect, it, vi } from "vitest";
 import type { BuzzClient } from "../../buzz-mcp/client";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
+import type { RelayData } from "../relay/service";
 import { flush } from "../relay/testing";
 import { AGENT_CALL_LIMIT, registerDecideTool } from "./agent-tool";
 import {
@@ -43,7 +44,22 @@ async function setup(
     model: "jev-1.13.0",
     answers: answerAll(request),
   }),
+  list: Readonly<{ status: string; channels: readonly object[] }> = {
+    status: "ready",
+    channels: [],
+  },
 ) {
+  const relay = {
+    snapshot: () => ({
+      session: {
+        channels: {
+          list: () => list,
+          get: (id: string) =>
+            list.channels.find((item) => "id" in item && item.id === id),
+        },
+      },
+    }),
+  } as unknown as RelayData;
   const root = new Context();
   root.provide("pluginStatus", {
     isActive: () => true,
@@ -74,6 +90,7 @@ async function setup(
   registerDecideTool(
     {
       addTool,
+      relay: () => relay,
       snapshot: () => ({
         running: [{ key: AGENT, relay: "wss://relay.example.com" }],
       }),
@@ -82,8 +99,16 @@ async function setup(
   );
   const tool = addTool.mock.calls[0]?.[0];
   if (!tool) throw new Error("the tool was not added");
-  const call = async (args: Record<string, unknown>, key = AGENT) =>
-    JSON.parse(String(await tool.call({ key } as BuzzClient, {}, args)));
+  const call = async (
+    args: Record<string, unknown>,
+    key = AGENT,
+    context: Parameters<AddedTool["call"]>[1] = {},
+  ) =>
+    JSON.parse(
+      String(
+        await tool.call({ key, pubkey: key } as BuzzClient, context, args),
+      ),
+    );
   /** What the provider was last asked, as the service passed it on. */
   const asked = () => decide.mock.lastCall?.[0];
   return { tool, decide, call, asked };
@@ -333,4 +358,38 @@ it("gives every array in its input schema items", async () => {
   walk(tool.inputSchema);
   expect(arrays.length).toBeGreaterThan(0);
   for (const array of arrays) expect(array).toHaveProperty("items");
+});
+
+it("sends nothing for an agent whose channel hides previews or can't be read yet", async () => {
+  const ask = {
+    state: "quoted text",
+    questions: { spam: { type: "noul", instructions: "Spam?" } },
+  };
+  const open = { id: "open", members: [AGENT] };
+  const hidden = { id: "sms", labels: ["member-sms"], members: [AGENT] };
+  for (const [list, channel] of [
+    // Its own turn is there, or it reads one from somewhere else.
+    [{ status: "ready", channels: [open, { ...hidden, members: [] }] }, "sms"],
+    [{ status: "ready", channels: [open, hidden] }, "open"],
+    [{ status: "ready", channels: [open, hidden] }, undefined],
+    // Unresolved: no metadata, not listed, or no list.
+    [
+      { status: "ready", channels: [{ ...open, metadataMissing: true }] },
+      undefined,
+    ],
+    [{ status: "ready", channels: [open] }, "elsewhere"],
+    [{ status: "loading", channels: [open] }, "open"],
+  ] as const) {
+    const { call, decide } = await setup(undefined, list);
+    await expect(call(ask, AGENT, channel ? { channel } : {})).rejects.toThrow(
+      "hides message previews",
+    );
+    expect(decide).not.toHaveBeenCalled();
+  }
+  const { call, decide } = await setup(undefined, {
+    status: "ready",
+    channels: [open, { ...hidden, members: [] }],
+  });
+  await call(ask, AGENT, { channel: "open" });
+  expect(decide).toHaveBeenCalledOnce();
 });

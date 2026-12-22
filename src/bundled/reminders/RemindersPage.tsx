@@ -20,6 +20,10 @@ import {
 } from "motion/react";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
+import {
+  HIDDEN_PREVIEW,
+  hidesPreviews,
+} from "../../features/relay/hidden-previews";
 import type { Reminder, Reminders } from "../../features/relay/reminders";
 import type { Navigation } from "../../features/navigation/controller";
 import {
@@ -377,6 +381,7 @@ function ReminderSections({
         now={now}
         sender={sender}
         context={context}
+        textHidden={!!target && hidesPreviews(channel)}
         avatar={
           author ? (
             <Avatar
@@ -559,6 +564,7 @@ function ReminderRow({
   now,
   sender,
   context,
+  textHidden,
   avatar,
   open,
   openConversation,
@@ -571,6 +577,8 @@ function ReminderRow({
   now: number;
   sender: string;
   context: string | undefined;
+  /** Its channel hides previews or can't be read, so its text stays out. */
+  textHidden: boolean;
   avatar: ReactElement;
   open: (() => void) | undefined;
   openConversation: (() => void) | undefined;
@@ -587,13 +595,17 @@ function ReminderRow({
   const pending = reminder.status === "pending";
   const overdue =
     pending && reminder.notBefore !== undefined && reminder.notBefore <= now;
-  const preview = reminder.target?.preview
-    ? messagePreview(reminder.target.preview, {
-        storedPreview: true,
-        limit: PREVIEW_LIMIT,
-      })
-    : reminder.note;
-  const note = reminder.target?.preview ? reminder.note : undefined;
+  // Checked as it shows, so losing the channel hides a copy saved before.
+  const preview = textHidden
+    ? HIDDEN_PREVIEW
+    : reminder.target?.preview
+      ? messagePreview(reminder.target.preview, {
+          storedPreview: true,
+          limit: PREVIEW_LIMIT,
+        })
+      : reminder.note;
+  const note =
+    reminder.target?.preview && !textHidden ? reminder.note : undefined;
   const fullDue =
     pending &&
     reminder.notBefore !== undefined &&

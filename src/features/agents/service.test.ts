@@ -11983,6 +11983,37 @@ it("passes the event when the classifier fails, and says why", async () => {
   ]);
 });
 
+it.each([
+  ["hides previews", { labels: ["member-sms"] }],
+  ["has no metadata yet", { metadataMissing: true }],
+])(
+  "keeps a message off the classifier when its channel %s, and tells the turn",
+  async (_, summary) => {
+    const jev = fakeJev();
+    const { service, run, emit, session } = await classifiedAgent(jev);
+    await vi.waitFor(() => expect(service.classifier()).toBe("available"));
+    const { list } = session.channels;
+    Object.assign(session.channels, {
+      list: () => {
+        const listed = list();
+        return {
+          ...listed,
+          channels: listed.channels.map((row) => ({ ...row, ...summary })),
+        };
+      },
+    });
+    emit({ events: [event("w", { content: "synthetic text" })] });
+    await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+    expect(jev.decide).not.toHaveBeenCalled();
+    expect(run.mock.calls[0]?.[0].trigger).toMatchObject({
+      classifier: {
+        outcome: "not-run",
+        reason: "this channel's messages are not sent to a decision provider",
+      },
+    });
+  },
+);
+
 it("without a key the classifier does not run and the turn is told so", async () => {
   const jev = fakeJev(false);
   const { service, run, emit } = await classifiedAgent(jev);

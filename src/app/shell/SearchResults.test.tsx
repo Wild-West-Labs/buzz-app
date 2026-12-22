@@ -1553,6 +1553,88 @@ it("reranks message hits once the decision provider can answer, holding them onc
   }
 });
 
+it.each([
+  ["hides previews", true],
+  ["has no metadata yet", false],
+])(
+  "keeps a search and its hits from the decision provider while any channel %s",
+  async (_, labelled) => {
+    vi.useFakeTimers();
+    const relay = keypair(),
+      viewer = keypair();
+    const discovery = [
+      metadata(relay, "crew", "crew"),
+      roster(relay, "crew", [viewer.pubkey]),
+      ...(labelled
+        ? [
+            metadata(relay, "sms", "sms", undefined, [
+              ["t", "stream"],
+              ["t", "member-sms"],
+            ]),
+          ]
+        : []),
+      roster(relay, "sms", [viewer.pubkey]),
+    ];
+    const owner = createRelaySession({
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      query(filters) {
+        const read = filters.find((filter) => filter.search !== undefined);
+        return Promise.resolve(
+          read
+            ? read.kinds?.includes(9)
+              ? ["one", "two"].map((word, index) =>
+                  message(
+                    viewer,
+                    "crew",
+                    `${read.search} ${word}`,
+                    1700000500 - index,
+                  ),
+                )
+              : []
+            : discovery.filter((event) =>
+                filters.some((filter) => matchFilter(filter as Filter, event)),
+              ),
+        );
+      },
+    });
+    const decide = vi.fn(() => new Promise(() => {}));
+    render(
+      <SearchResults
+        session={owner.session}
+        onQueryChange={() => {}}
+        input={createRef<HTMLInputElement>()}
+        pages={[]}
+        openConversation={() => {}}
+        openNewMessage={() => {}}
+        decisions={
+          {
+            status: () => "ready",
+            subscribe: () => () => {},
+            decide,
+          } as unknown as Decisions
+        }
+        query="synthetic"
+      />,
+    );
+    try {
+      await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+      await act(async () => vi.advanceTimersByTimeAsync(2000));
+      expect(
+        within(screen.getByRole("group", { name: "Messages" })).getAllByRole(
+          "option",
+        ),
+      ).toHaveLength(2);
+      expect(
+        owner.session.channels.list().channels.map(({ id }) => id),
+      ).toContain("sms");
+      expect(decide).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
 it.each([{ from: "crew", to: undefined }])(
   "a move in one conversation's hits doesn't hold the rerank after the scope goes from $from to $to",
   async ({ from, to }) => {

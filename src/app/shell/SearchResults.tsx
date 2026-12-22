@@ -17,6 +17,10 @@ import {
 } from "react";
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 import type { RelayEvent } from "../../features/relay/events";
+import {
+  hidesPreviews,
+  mayNameHidden,
+} from "../../features/relay/hidden-previews";
 import type { RelaySession } from "../../features/relay/session";
 import type { InboxItem } from "../../features/relay/inbox";
 import type { KeyBinding } from "../../features/shortcuts/bindings";
@@ -2374,6 +2378,13 @@ export function SearchResults({
     parsed.from && session.searchFrom
       ? parseAuthorKindFilter(parsed.from)
       : undefined;
+  // The query itself may name someone a channel that hides previews is about,
+  // so one such channel keeps every search here on the relay's own order.
+  const local = () =>
+    mayNameHidden(session.channels.list()) ||
+    messageHits.some(({ channelId }) =>
+      hidesPreviews(session.channels.get?.(channelId)),
+    );
   const rerank = useMessageRerank({
     decisions,
     community,
@@ -2381,7 +2392,12 @@ export function SearchResults({
     authorKind,
     messages: messageHits,
     enabled:
-      rerankable && !!parsed.text && !search.newestFirst && !search.loading,
+      rerankable &&
+      !!parsed.text &&
+      !search.newestFirst &&
+      !search.loading &&
+      !local(),
+    local,
     facts: (message) => {
       const channel = session.channels.get?.(message.channelId);
       return {

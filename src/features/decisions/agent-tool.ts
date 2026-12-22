@@ -6,6 +6,8 @@
 // Jev's `model`, images, box questions and `usage` are left out: the owner's
 // provider answers, and it takes text.
 import type { AddedTool } from "../../buzz-mcp/session-tools";
+import { hidesPreviews } from "../relay/hidden-previews";
+import type { RelayData } from "../relay/service";
 import type {
   DecisionAnswer,
   DecisionFailure,
@@ -125,6 +127,7 @@ function answer(given: DecisionAnswer, criteria: unknown) {
 export function registerDecideTool(
   agents: Readonly<{
     addTool(tool: AddedTool): void;
+    relay(key: string): RelayData | undefined;
     snapshot(): Readonly<{
       running: readonly Readonly<{ key: string; relay: string }>[];
     }>;
@@ -163,7 +166,23 @@ export function registerDecideTool(
       required: ["state", "questions"],
       additionalProperties: false,
     },
-    async call(client, _context, args) {
+    async call(client, context, args) {
+      const channels = agents.relay(client.key)?.snapshot().session?.channels;
+      // What the agent writes here may quote any channel it reads.
+      if (
+        channels?.list().status !== "ready" ||
+        (context.channel && hidesPreviews(channels.get?.(context.channel))) ||
+        channels
+          .list()
+          .channels.some(
+            (channel) =>
+              hidesPreviews(channel) &&
+              channel.members?.includes(client.pubkey),
+          )
+      )
+        throw new Error(
+          "Decisions are off for agents in a channel that hides message previews, or while their channels can't be read. Decide this yourself. (unavailable)",
+        );
       if (!record(args.questions))
         throw new Error("questions must map each name to a question.");
       const questions = Object.fromEntries(

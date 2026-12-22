@@ -1406,4 +1406,11 @@ it("asks for a label only in channels whose text may leave the device", () => {
   expect(suggestsIn(session([{ id: "c", metadataPending: true }]), "c")).toBe(
     false,
   );
+  expect(suggestsIn(session([{ id: "c", metadataMissing: true }]), "c")).toBe(
+    false,
+  );
+  // One that hides previews never leaves the device.
+  expect(suggestsIn(session([{ id: "c", labels: ["member-sms"] }]), "c")).toBe(
+    false,
+  );
 });

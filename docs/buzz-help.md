@@ -395,6 +395,16 @@ if that desktop app is up and running.
   (Shift+Ctrl+J) or the mic beside Search listens through your speech
   provider and opens the plugin page or conversation you name, listing the
   likeliest as you talk.
+- **Channels that hide previews.** A community can label a channel so that its
+  message text stays out of alerts, Inbox previews and saved items (the label
+  is the topic `member-sms`). Nothing in it goes to a decisions provider: not
+  for Saved labels, Smart routing, an agent's Attention filter or
+  `decisions_ask`. An agent can't join its Huddles by voice. While you're in
+  such a channel, search in that community keeps its own order and Voice Jump
+  is off, since what you type or say may name what the channel is about. A
+  channel is treated this way until its details have loaded. You can still
+  read, search and save its messages; agents in the channel still read it with
+  their own model.
 - **Drafts & sent** is an optional plugin, enabled in **Settings → Plugins**.
   Select a draft to edit and send in a conversation preview. After confirmed
   delivery, its row leaves the list and the preview stays open on the
@@ -767,8 +777,8 @@ signed in, or one set up under **Settings → Buzz → Decisions API**), saving 
 message with the bookmark, **Save and mark unread** or **Remind me**, or saving
 again a completed one that has no label, sends up to 4,000 characters of its text to
 that provider to pick the label and, when it's confident, a reminder time. A
-label or time you chose stays. Saves from direct messages, Solo chats and system
-channels are never sent. Without a provider, in those channels, or when it fails
+label or time you chose stays. Saves from direct messages, Solo chats, system
+channels and channels that hide previews are never sent. Without a provider, in those channels, or when it fails
 or isn't sure, the item shows **No label** and appears only under **All**, as
 does an item filed under a label this version doesn't offer; change its label
 from the chip on its row. Saved items are stored encrypted on your relay so only
@@ -788,7 +798,8 @@ without editing what you sent, marked by an arrow and the agent's avatar beside
 the timestamp. For top-level messages (tagged or untagged), it also decides
 whether the reply goes at the top level or in a thread; replies inside a thread
 stay in that thread. Open **⋯ → Smart routing** on a routed message to inspect
-the decision; agents can read recent decisions with `smart_routing_log`.
+the decision; agents can read recent decisions with `smart_routing_log`. It
+leaves channels that hide previews alone.
 
 ## Connecting other tools
 
