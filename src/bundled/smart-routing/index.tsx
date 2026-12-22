@@ -10,6 +10,10 @@ import type { PluginModule } from "../../plugins/api";
 import type { BuzzClient, BuzzEvent } from "../../buzz-mcp/client";
 import { communityDestination } from "../../features/communities/destination";
 import { openMetadata } from "../../features/relay/discovery";
+import {
+  HIDDEN_PREVIEW,
+  hidesPreviews,
+} from "../../features/relay/hidden-previews";
 import { relayPartition, splitPartition } from "../../features/relay/partition";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
@@ -418,6 +422,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
     }));
     if (signal?.aborted)
       return { failed: "cancelled", ms: Date.now() - started } as const;
+    // Its labels can arrive while the context is read.
+    if (!channelOf(session, channel.id))
+      return { failed: "cancelled", ms: Date.now() - started } as const;
     const decideBudgetMs = remaining();
     if (decideBudgetMs <= 0)
       return { failed: "timeout", ms: Date.now() - started } as const;
@@ -521,17 +528,21 @@ export const apply: PluginModule["apply"] = (ctx) => {
     if (
       !channel?.members ||
       channel.huddle ||
+      hidesPreviews(channel) ||
       ["dm", "solo", "system"].includes(channel.channelType ?? "stream")
     )
       return undefined;
     return { ...channel, members: channel.members };
   };
+  /** A log entry's start. The log stays on this device after access to the
+   * channel ends, so it copies text only from a channel routing may read. */
   const base = (event: RelayEvent, channelId: string, name?: string) => ({
     id: event.id,
     at: Date.now(),
     channelId,
     ...(name ? { channelName: name } : {}),
-    snippet: oneLine(messageText(event), 160),
+    snippet:
+      name === undefined ? HIDDEN_PREVIEW : oneLine(messageText(event), 160),
   });
 
   // ---- Tagged: place the tagged agents' replies ----

@@ -105,6 +105,13 @@ const NOT_RUN: ClassifierOutcome = Object.freeze({
 /** The outcome when no classifier can run. */
 export const notRun = () => NOT_RUN;
 
+const KEPT_LOCAL: ClassifierOutcome = Object.freeze({
+  outcome: "not-run",
+  reason: "this channel's messages are not sent to a decision provider",
+});
+/** The outcome for an event whose channel hides previews. */
+export const keptLocal = () => KEPT_LOCAL;
+
 /** Runs the classifier. Any failure lets the event pass, as in Janet. Also
  * returns which provider was asked. */
 export async function classify(

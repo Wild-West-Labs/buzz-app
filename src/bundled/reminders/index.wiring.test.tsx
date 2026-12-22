@@ -38,6 +38,7 @@ function mount({
   channelType = "stream",
   items = [] as Reminder[],
   noProvider = false,
+  labels = [] as string[],
 } = {}) {
   let state = { status: "ready", hydrated: true, reminders: items };
   const listeners = new Set<() => void>();
@@ -84,7 +85,10 @@ function mount({
     viewer,
     reminders,
     channels: {
-      list: () => ({ status: "ready", channels: [{ id: "c", channelType }] }),
+      list: () => ({
+        status: "ready",
+        channels: [{ id: "c", channelType, labels }],
+      }),
     },
     live: {
       subscribe: () => () => {},
@@ -189,4 +193,18 @@ it("shows Save pressed once the save lands, and tells rows to look again", async
   expect(changed).toHaveBeenCalled();
   expect(h.save.pressed?.(message, h.session)).toBe(true);
   off?.();
+});
+
+it("saves a message from a channel that hides previews without its text, and asks no provider", async () => {
+  const h = mount({ labels: ["member-sms"] });
+  h.activate();
+  await waitFor(() => expect(h.close).toHaveBeenCalled());
+  expect(h.reminders.create).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      eventId: message.id,
+      preview: "Open the channel to read this message.",
+    }),
+  );
+  await Promise.resolve();
+  expect(h.decide).not.toHaveBeenCalled();
 });

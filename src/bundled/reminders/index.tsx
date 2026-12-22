@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { PluginModule } from "../../plugins/api";
 import type { RelaySession } from "../../features/relay/session";
 import type { Reminder, Reminders } from "../../features/relay/reminders";
+import { hidesPreviews } from "../../features/relay/hidden-previews";
 import type { OpenTarget } from "../../features/navigation/targets";
 import { plainText } from "../../features/markdown/plain-text";
 import { CountBadge } from "../../shared/design-system/ui/CountBadge";
@@ -61,15 +62,16 @@ function writeChecked(scope: string, at: number) {
 
 /** Whether a save in this channel goes to the decisions provider for a
  * label. Direct messages, Solo chats and system channels stay on the device,
- * and so does a channel not in the list yet or whose metadata hasn't arrived
- * (its type is unknown until then): their saves are filed by hand. */
+ * and so does a channel that hides previews, isn't in the list yet or whose
+ * metadata hasn't arrived (its type and labels are unknown until then): their
+ * saves are filed by hand. */
 export function suggestsIn(session: RelaySession, channelId: string) {
   const channel = session.channels
     .list()
     .channels.find((item) => item.id === channelId);
   return (
     channel !== undefined &&
-    !channel.metadataPending &&
+    !hidesPreviews(channel) &&
     !["dm", "solo", "system"].includes(channel.channelType ?? "stream")
   );
 }
@@ -175,12 +177,14 @@ export const apply: PluginModule["apply"] = (ctx) => {
                   ? `Reminder due · #${channel.name}`
                   : "Reminder due",
               body:
-                [
-                  plainText(reminder.target?.preview ?? "", {
-                    storedPreview: true,
-                  }),
-                  plainText(reminder.note ?? ""),
-                ].find(Boolean) || "A reminder is waiting",
+                (message && hidesPreviews(channel)
+                  ? undefined
+                  : [
+                      plainText(reminder.target?.preview ?? "", {
+                        storedPreview: true,
+                      }),
+                      plainText(reminder.note ?? ""),
+                    ].find(Boolean)) || "A reminder is waiting",
             });
           // Access refuses the message when the viewer isn't in its channel, so
           // that reminder opens Reminders instead of never alerting. The retry

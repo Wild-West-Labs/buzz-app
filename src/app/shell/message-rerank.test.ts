@@ -75,6 +75,7 @@ const settle = async (
       enabled: true,
       facts,
       held: false,
+      local: () => false,
     }),
   );
   await act(async () => {
@@ -118,6 +119,7 @@ it("sends each candidate's searcher and agent facts only when they hold", async 
         member: id === "all",
       }),
       held: false,
+      local: () => false,
     }),
   );
   await act(async () => {
@@ -182,6 +184,7 @@ it("reorders the first hits across every call's answers", async () => {
       enabled: true,
       facts,
       held: false,
+      local: () => false,
     }),
   );
   expect(result.current.messages[0]?.id).toBe("m0");
@@ -218,6 +221,7 @@ it("keeps the relay order when any call fails", async () => {
       enabled: true,
       facts,
       held: false,
+      local: () => false,
     }),
   );
   await act(async () => {
@@ -251,6 +255,7 @@ it("drops an answer that lands after the person moved, keeping the relay order",
         enabled: true,
         facts,
         held,
+        local: () => false,
       }),
     { initialProps: { held: false } },
   );
@@ -285,6 +290,7 @@ it("sends nothing once the person moves during the settle", async () => {
         enabled: true,
         facts,
         held,
+        local: () => false,
       }),
     { initialProps: { held: false } },
   );
@@ -323,6 +329,7 @@ it("asks a provider still checking its setup only once it answers", async () => 
       enabled: true,
       facts,
       held: false,
+      local: () => false,
     }),
   );
   await act(async () => {
@@ -356,6 +363,7 @@ it("keeps an applied order while a later page extends the hits", async () => {
         enabled: true,
         facts,
         held,
+        local: () => false,
       }),
     { initialProps: { messages: ["a", "b"].map(message), held: false } },
   );
@@ -386,6 +394,7 @@ it("keeps an applied order for the hits that stay when one leaves", async () => 
         enabled: true,
         facts,
         held,
+        local: () => false,
       }),
     { initialProps: { messages: ["a", "b", "c"].map(message), held: false } },
   );
@@ -422,6 +431,7 @@ it("sends people_only as a rerank signal and re-evaluates when it toggles", asyn
         enabled: true,
         facts,
         held: false,
+        local: () => false,
       }),
     {
       initialProps: {
@@ -467,6 +477,7 @@ it("sends agents_only as a rerank signal when authorKind is agents", async () =>
       enabled: true,
       facts,
       held: false,
+      local: () => false,
     }),
   );
   await act(async () => {
@@ -478,4 +489,34 @@ it("sends agents_only as a rerank signal when authorKind is agents", async () =>
     agents_only: true,
   });
   expect(seen[0]?.questions.m1?.instructions).toMatch(/agents and workflows/i);
+});
+
+it("sends neither the query nor any hit when a channel turns out to hide previews before the calls go out", async () => {
+  vi.useFakeTimers();
+  const decide = vi.fn<Decisions["decide"]>(async (request) =>
+    answered(request, () => 0.5),
+  );
+  const decisions = decisionsOf(decide);
+  const { result, rerender } = renderHook(
+    ({ hidden }) =>
+      useMessageRerank({
+        decisions,
+        community: undefined,
+        query: "q",
+        messages: ["a", "b"].map(message),
+        enabled: true,
+        facts,
+        held: false,
+        local: () => hidden,
+      }),
+    { initialProps: { hidden: false } },
+  );
+  expect(result.current.pending).toBe(true);
+  rerender({ hidden: true });
+  await act(async () => {
+    vi.advanceTimersByTime(500);
+  });
+  expect(decide).not.toHaveBeenCalled();
+  expect(result.current.pending).toBe(false);
+  expect(result.current.messages.map(({ id }) => id)).toEqual(["a", "b"]);
 });

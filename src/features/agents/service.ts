@@ -219,6 +219,7 @@ import {
   type RelayEvent,
 } from "../relay/events";
 import { relayPartition } from "../relay/partition";
+import { hidesPreviews } from "../relay/hidden-previews";
 import { threadReference } from "../relay/thread-reference";
 import {
   type ModelRouter,
@@ -1794,6 +1795,17 @@ export class AgentsService extends Service implements Agents {
       classifier: () => this.classifier(),
       decisions: () => this.decisions,
       context: (agent, event) => this.context(agent, event),
+      hidesPreviews: (agent, event) => {
+        const id = event.tags.find((tag) => tag[0] === "h")?.[1];
+        const channels = this.bindingOf(agent)?.session.channels;
+        return (
+          !!id &&
+          hidesPreviews(
+            channels?.list().channels.find((channel) => channel.id === id) ??
+              channels?.get?.(id),
+          )
+        );
+      },
       displayName: (agent, pubkey) => this.displayName(agent, pubkey),
       custody: native && {
         ...native,

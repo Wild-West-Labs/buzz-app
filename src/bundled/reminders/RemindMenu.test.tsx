@@ -48,6 +48,7 @@ function open(
   onSaved?: (id: string) => void,
   session = {
     reminders: { snapshot: unsaved, ...reminders },
+    channels: { list: () => ({ channels: [{ id: "c" }, { id: "room" }] }) },
   } as unknown as RelaySession,
 ) {
   render(

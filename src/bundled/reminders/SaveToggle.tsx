@@ -61,7 +61,7 @@ export function SaveToggle({
           // Awaited first: an optional call skips its arguments when unset.
           else
             id = await createFor(reminders, message.id, () =>
-              reminders.create(messageTarget(message)),
+              reminders.create(messageTarget(message, session)),
             );
           if (closed?.label === undefined) onSaved?.(id);
         }

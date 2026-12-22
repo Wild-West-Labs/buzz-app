@@ -509,6 +509,52 @@ describe("smart routing", () => {
     });
   });
 
+  it.each([
+    ["hides previews", { labels: ["member-sms"] }],
+    ["has no metadata yet", { metadataMissing: true }],
+    ["is still loading", { metadataPending: true }],
+  ])(
+    "asks Jev nothing and logs no text in a channel that %s",
+    async (_, summary) => {
+      const f = await setup();
+      const [channel] = f.session.channels.list().channels;
+      f.session.channels.list = () =>
+        ({ channels: [{ ...channel, ...summary }] }) as never;
+      await expect(
+        f.place(top("c", "@ART synthetic text", [["p", ART]])),
+      ).resolves.toBeUndefined();
+      f.live()?.({
+        events: [
+          {
+            kind: 9,
+            pubkey: OWNER,
+            created_at: Math.floor(Date.now() / 1000),
+            ...top("d", "synthetic text"),
+          },
+        ],
+        channelId: CH,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(f.calls).toHaveLength(0);
+      expect(JSON.stringify({ ...localStorage })).not.toContain("synthetic");
+    },
+  );
+
+  it("asks nothing when the channel's labels arrive while its context is read", async () => {
+    const f = await setup();
+    const [channel] = f.session.channels.list().channels;
+    f.session.read.mockImplementation(async () => {
+      f.session.channels.list = () =>
+        ({ channels: [{ ...channel, labels: ["member-sms"] }] }) as never;
+      return [];
+    });
+    await expect(
+      f.place(top("e", "@ART synthetic text", [["p", ART]])),
+    ).resolves.toBeUndefined();
+    expect(f.session.read).toHaveBeenCalled();
+    expect(f.calls).toHaveLength(0);
+  });
+
   it("Jev down: nothing delivered for an untagged message, no placement for a tagged one", async () => {
     const f = await setup();
     f.state.down = true;

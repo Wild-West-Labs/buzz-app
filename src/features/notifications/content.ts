@@ -3,6 +3,7 @@ import {
   shortText,
   type PlainTextOptions,
 } from "../markdown/plain-text";
+import { HIDDEN_PREVIEW, hidesPreviews } from "../relay/hidden-previews";
 import { workflowLabel } from "../relay/workflow-attribution";
 import type { ChannelSummary, Profile } from "../relay/contracts";
 import type { IncomingMessage } from "../relay/incoming";
@@ -51,5 +52,10 @@ export function messageNotificationText(
       : category === "direct"
         ? `${sender} sent you a direct message`
         : `${sender} replied in ${destination}`;
-  return Object.freeze({ title, body: messagePreview(message.previewContent) });
+  return Object.freeze({
+    title,
+    body: hidesPreviews(channel)
+      ? HIDDEN_PREVIEW
+      : messagePreview(message.previewContent),
+  });
 }

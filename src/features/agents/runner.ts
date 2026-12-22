@@ -87,6 +87,7 @@ import {
 } from "./attention-objects";
 import {
   classify,
+  keptLocal,
   notRun,
   type ClassifierContext,
   type ClassifierOutcome,
@@ -803,6 +804,8 @@ export type RunnerHost = RunnerHandleHost & {
   decisions(): Decisions | undefined;
   /** The event's surroundings for the classifier. */
   context(agent: Agent, event: RelayEvent): Promise<ClassifierContext>;
+  /** Whether the event's channel hides previews, or can't be read to tell. */
+  hidesPreviews(agent: Agent, event: RelayEvent): boolean;
   /** A person's name as the agent's community shows it. */
   displayName(agent: Agent, pubkey: string): string | null;
   /** Signs, reads and claims as each agent; absent where agents cannot run. */
@@ -3317,6 +3320,9 @@ export class AgentRunners {
           }
         : { classifier, ...input };
     if (!live()) return undefined;
+    // The agent reads it as a member of the channel; the provider may not.
+    if ("event" in input && this.host.hidesPreviews(agent, input.event))
+      return keptLocal();
     const { pass, result } = await classify(decisions, {
       ...facts,
       community: agent.relay,

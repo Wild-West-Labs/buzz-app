@@ -42,7 +42,8 @@ const session = {
   names: undefined,
   profiles: { snapshot: () => new Map() },
   channels: {
-    list: () => ({ channels }),
+    list: () => ({ status: "ready", channels }),
+    subscribeList: (_listener: () => void) => () => {},
     get: (id: string) => channels.find((channel) => channel.id === id),
     window: (channelId: string) => ({
       channelId,
@@ -418,7 +419,8 @@ test("switching communities while open invalidates cached places and restarts li
   const otherSession = {
     ...session,
     channels: {
-      list: () => ({ channels: otherChannels }),
+      ...session.channels,
+      list: () => ({ status: "ready", channels: otherChannels }),
       get: (id: string) => otherChannels.find((channel) => channel.id === id),
       window: session.channels.window,
     },
@@ -590,7 +592,7 @@ test("DM names omit agent participants when a human is in the DM", async () => {
     profiles: { snapshot: () => dmProfiles },
     channels: {
       ...session.channels,
-      list: () => ({ channels: dmChannels }),
+      list: () => ({ status: "ready", channels: dmChannels }),
       get: (id: string) => dmChannels.find((channel) => channel.id === id),
     },
   } as unknown as typeof session;
@@ -612,4 +614,66 @@ test("DM names omit agent participants when a human is in the DM", async () => {
   expect(Object.keys(request.questions.place.options)).not.toContain(
     "DM with Alice, Helper",
   );
+});
+
+test.each([
+  ["hides previews", { labels: ["member-sms"] }, "ready"],
+  ["has no metadata yet", { metadataMissing: true }, "ready"],
+  ["is in a list still loading", {}, "loading"],
+])(
+  "neither listens nor asks while a channel %s",
+  async (_, summary, status) => {
+    const listed = channels.map((channel) => ({ ...channel, ...summary }));
+    const { listens, decide } = await mount({
+      customSession: {
+        ...session,
+        channels: {
+          ...session.channels,
+          list: () => ({ status, channels: listed }),
+        },
+      },
+    });
+    press();
+    const box = await screen.findByRole("searchbox", {
+      name: "Where to",
+    });
+    fireEvent.change(box, { target: { value: "synthetic name" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Speak again" }));
+    expect(
+      await screen.findByText(/Jump by voice is off while/),
+    ).toBeInTheDocument();
+    expect(listens).toHaveLength(0);
+    expect(decide).not.toHaveBeenCalled();
+  },
+);
+
+test("stops the microphone when a channel's labels arrive while listening", async () => {
+  let listed: object[] = channels;
+  const listeners = new Set<() => void>();
+  const { listens, decide } = await mount({
+    customSession: {
+      ...session,
+      channels: {
+        ...session.channels,
+        list: () => ({ status: "ready", channels: listed as typeof channels }),
+        subscribeList: (listener) => {
+          listeners.add(listener);
+          return () => void listeners.delete(listener);
+        },
+      },
+    },
+  });
+  press();
+  await vi.waitFor(() => expect(listens).toHaveLength(1));
+  expect(
+    screen.getByRole("button", { name: "Stop listening" }),
+  ).toBeInTheDocument();
+  act(() => {
+    listed = [{ ...channels[0], labels: ["member-sms"] }];
+    for (const listener of listeners) listener();
+  });
+  expect(screen.getByRole("button", { name: "Speak again" })).toBeVisible();
+  act(() => (listens[0] as ListenOptions).onText("synthetic name"));
+  expect(decide).not.toHaveBeenCalled();
 });

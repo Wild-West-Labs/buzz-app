@@ -86,6 +86,29 @@ it.each([
   expect(row).not.toHaveTextContent("Rosebud");
 });
 
+it.each([
+  ["hides previews", [{ id: "c", name: "general", labels: ["member-sms"] }]],
+  ["has no metadata yet", [{ id: "c", name: "", metadataMissing: true }]],
+  ["can no longer be read", []],
+])("shows no saved text or note once its channel %s", (_, channels) => {
+  const saved = {
+    ...reminder("synthetic saved text", "pending", 1),
+    note: "synthetic note",
+  };
+  const state = { status: "ready" as const, reminders: [saved] };
+  const list = { status: "ready", channels };
+  page(
+    {
+      snapshot: () => state,
+      subscribe: () => () => {},
+    } as unknown as Reminders,
+    { ...sessionParts.channels, list: () => list },
+  );
+  const row = screen.getByRole("listitem");
+  expect(row).toHaveTextContent("Open the channel to read this message.");
+  expect(row).not.toHaveTextContent("synthetic");
+});
+
 it("lists done and dismissed items newest first under Completed", async () => {
   const user = userEvent.setup();
   const state = {
@@ -421,7 +444,10 @@ it("ages due labels while open, with no reminder or live events", async () => {
   }
 });
 
-function page(source: Reminder[] | Reminders) {
+function page(
+  source: Reminder[] | Reminders,
+  channels: object = sessionParts.channels,
+) {
   const state = { status: "ready" as const, reminders: source };
   const reminders = Array.isArray(source)
     ? ({
@@ -433,7 +459,7 @@ function page(source: Reminder[] | Reminders) {
     status: "ready",
     scope: `https://community:${viewer}`,
     viewer,
-    session: { reminders, ...sessionParts },
+    session: { reminders, ...sessionParts, channels },
   };
   render(
     <RemindersPage

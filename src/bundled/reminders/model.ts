@@ -1,9 +1,14 @@
 import type { ChannelMessage } from "../../features/relay/contracts";
+import {
+  HIDDEN_PREVIEW,
+  hidesPreviews,
+} from "../../features/relay/hidden-previews";
 import type {
   Reminder,
   RemindersState,
   ReminderTarget,
 } from "../../features/relay/reminders";
+import type { RelaySession } from "../../features/relay/session";
 import { messagePreview } from "../../features/notifications/content";
 import { relativeTimestamp } from "../../shared/relative-timestamp";
 
@@ -88,11 +93,22 @@ export function shortNote(note: string) {
   return `${points.slice(0, NOTE_LIMIT).join("").trimEnd()}…`;
 }
 
-/** The target a saved item keeps for a message. */
-export const messageTarget = (message: ChannelMessage): ReminderTarget => ({
+/** The target a saved item keeps for a message. The item outlives access to
+ * the channel and syncs to other devices, so it never copies the text of one
+ * that hides previews. */
+export const messageTarget = (
+  message: ChannelMessage,
+  session: RelaySession,
+): ReminderTarget => ({
   eventId: message.id,
   channelId: message.channelId,
-  preview: messagePreview(message.content, { limit: PREVIEW_LIMIT }),
+  preview: hidesPreviews(
+    session.channels
+      .list()
+      .channels.find((channel) => channel.id === message.channelId),
+  )
+    ? HIDDEN_PREVIEW
+    : messagePreview(message.content, { limit: PREVIEW_LIMIT }),
   authorPubkey: message.authorId,
 });
 

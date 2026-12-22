@@ -160,6 +160,7 @@ export function useMessageRerank({
   enabled,
   facts,
   held,
+  local,
 }: {
   decisions: Decisions | undefined;
   community: string | undefined;
@@ -170,9 +171,14 @@ export function useMessageRerank({
   enabled: boolean;
   facts: (message: SearchMessage) => RerankFacts;
   held: boolean;
+  /** Whether the query or hits must not reach the provider, asked as the calls
+   * go out: a channel's labels can arrive while the results settle. */
+  local: () => boolean;
 }) {
   const hold = useRef(held);
   hold.current = held;
+  const latestLocal = useRef(local);
+  latestLocal.current = local;
   const status = useStatus(decisions);
   const answering = answers(status);
   // Facts are read when the calls start, so a profile that loads while the
@@ -196,7 +202,7 @@ export function useMessageRerank({
     const timer = setTimeout(() => {
       // Someone who moved or chose during the settle keeps this order, so
       // their query and hits aren't sent for an answer that would be dropped.
-      if (hold.current) return setDoneKey(key);
+      if (hold.current || latestLocal.current()) return setDoneKey(key);
       const requests = rerankRequests(
         query,
         messages,

@@ -713,7 +713,8 @@ export function createChannelStore(
         old.pending === channel.pending &&
         sameKeys(old.members, channel.members) &&
         sameKeys(old.owners, channel.owners) &&
-        sameKeys(old.participants, channel.participants)
+        sameKeys(old.participants, channel.participants) &&
+        sameKeys(old.labels, channel.labels)
         ? old
         : Object.freeze({
             ...channel,

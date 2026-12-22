@@ -15,6 +15,10 @@ import {
   type InboxItem,
   type InboxSender,
 } from "../../features/relay/inbox";
+import {
+  HIDDEN_PREVIEW,
+  hidesPreviews,
+} from "../../features/relay/hidden-previews";
 import type { InboxFeedSnapshot } from "../../features/relay/inbox-feed";
 import type { RelaySession } from "../../features/relay/session";
 import { workflowLabel } from "../../features/relay/workflow-attribution";
@@ -408,7 +412,9 @@ export function ReactionRowButton({
         ? channelText(channel)
         : "Conversation";
   const reactions = groupReactions(item.events);
-  const preview = rowPreview(item.message.content);
+  const preview = hidesPreviews(channel)
+    ? HIDDEN_PREVIEW
+    : rowPreview(item.message.content);
   const emojiNames = reactions
     .map((reaction) =>
       reaction.emoji
