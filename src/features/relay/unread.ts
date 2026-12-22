@@ -3,6 +3,7 @@ import { channelRowChannel, channelRowKind, viewerMember } from "./membership";
 import type { ProfileQueries } from "./profile-directory";
 import { workflowOwner } from "./workflow-attribution";
 import { agentAudience, detailsBrief, messageAudience } from "./audience";
+import { HIDDEN_PREVIEW, hidesPreviews } from "./hidden-previews";
 import {
   senderKey,
   type InboxItem,
@@ -1553,7 +1554,9 @@ export function createUnread({
     const mentions: MentionActivityItem[] = [];
     // Only unread activity is presented; most publishes have none.
     let rowsById: Map<string, ChannelMessage> | undefined;
+    const hidden = hidesPreviews(channelById(channelId));
     const previewOf = (event: RelayEvent) => {
+      if (hidden) return HIDDEN_PREVIEW;
       rowsById ??= new Map(
         folded(channelId).map((message) => [message.id, message]),
       );
@@ -1908,6 +1911,7 @@ export function createUnread({
         };
         const dm = channel.channelType === "dm";
         const session = channel.channelType === "solo";
+        const hidden = hidesPreviews(channel);
         const evidence = channelEvidence.filter((entry) => {
           want(entry, dm);
           return (
@@ -2069,13 +2073,14 @@ export function createUnread({
                 : {}),
               authorId: shownSender.authorId,
               workflowOwnerId: shownSender.workflowOwnerId,
-              preview: shownRow
-                ? previewText(shownRow)
-                : previewBody(shown.content, messageAudience(shown)),
+              preview: hidden
+                ? HIDDEN_PREVIEW
+                : shownRow
+                  ? previewText(shownRow)
+                  : previewBody(shown.content, messageAudience(shown)),
               previewMessageId: shown.id,
-              previewMentions: shownRow
-                ? previewMentions(shownRow)
-                : noMentions,
+              previewMentions:
+                shownRow && !hidden ? previewMentions(shownRow) : noMentions,
               createdAt: shown.created_at,
               ...(more.length
                 ? {
@@ -2371,7 +2376,7 @@ export function createUnread({
         .filter((channel) => !channel.cached && viewerMember(channel, viewer))
         .map((channel) => [
           channel.id,
-          `${channel.channelType ?? ""}:${!!channel.huddle}:${!!channel.metadataPending}`,
+          `${channel.channelType ?? ""}:${!!channel.huddle}:${!!channel.metadataPending}:${hidesPreviews(channel)}`,
         ]),
     );
   const cachedIds = (list: ReturnType<ChannelQueries["list"]>) =>

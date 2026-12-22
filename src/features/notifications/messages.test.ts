@@ -59,6 +59,40 @@ it("does not notify workflow owners for another recipient, but still notifies ex
   });
 });
 
+it("alerts for a channel that hides previews without any sender's text", async () => {
+  const h = await setup();
+  h.emit([
+    metadata(h.relay, "room", "sms-1", 1_800_000_000, [
+      ["private"],
+      ["t", "stream"],
+      ["t", "member-sms"],
+    ]),
+  ]);
+  const now = Math.floor(Date.now() / 1000);
+  const mention = ["p", h.viewer.pubkey];
+  const root = message(h.viewer, "room", "Own thread", now - 1);
+  h.emit([root], "live");
+  const rows = [
+    message(h.peer, "room", "!text marker", now, [["e", root.id, "", "reply"]]),
+    message(h.peer, "room", "@me !text marker", now, [mention]),
+    message(h.peer, "room", "marker brief\n\nmarker body", now, [
+      mention,
+      ["audience", "details"],
+    ]),
+  ];
+  h.emit(rows, "live");
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(rows.length));
+  const alerts = h.show.mock.calls.map(([item]) => item);
+  expect(alerts.map((item) => item.title)).toEqual(
+    expect.arrayContaining([expect.stringContaining("#sms-1")]),
+  );
+  expect(JSON.stringify(alerts)).not.toContain("marker");
+  // Ordinary chat nobody asked to hear about still raises no alert.
+  h.emit([message(h.peer, "room", "marker chat", now)], "live");
+  await flush();
+  expect(h.show).toHaveBeenCalledTimes(rows.length);
+});
+
 it("lets local Solo completion feedback replace the agent reply's mention alert", async () => {
   const h = await setup();
   const run = h.activity.begin({

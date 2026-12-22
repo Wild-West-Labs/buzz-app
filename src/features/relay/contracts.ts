@@ -23,6 +23,9 @@ export type ChannelSummary = Readonly<{
   description?: string | undefined;
   /** Initial classification is unresolved until the metadata read completes. */
   metadataPending?: boolean | undefined;
+  /** No signed metadata is held, read or not, so type, visibility and labels
+   * are unknown. */
+  metadataMissing?: true;
   /** Explicit signed visibility; absent means unknown, not public. */
   visibility?: "public" | "private" | undefined;
   /** Default for future participants; never an existing participant's role. */

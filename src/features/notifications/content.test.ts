@@ -55,7 +55,7 @@ it("redacts spoilers in message and plugin notifications", () => {
     messageNotificationText(
       { ...message, previewContent: "The answer is ||Rosebud||" },
       "mention",
-      undefined,
+      { id: "room", name: "room" },
       undefined,
     ).body,
   ).toBe("The answer is [Spoiler]");

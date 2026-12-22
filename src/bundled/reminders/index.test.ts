@@ -76,7 +76,10 @@ const live = {
 const channels = {
   list: () => ({
     status: "ready",
-    channels: [{ id: "c", name: "general", channelType: "stream" }],
+    channels: [
+      { id: "c", name: "general", channelType: "stream" },
+      { id: "sms", name: "sms-1", labels: ["member-sms"] },
+    ],
   }),
 };
 
@@ -408,6 +411,10 @@ it("names the channel and the reminder in banners through the real notification 
         wire("known", 110),
         note("unknown", { target: elsewhere, note: "follow up" }),
         note("bare", { target: elsewhere }),
+        note("hidden", {
+          target: { ...target, channelId: "sms", preview: "marker" },
+          note: "marker",
+        }),
         note("note", { note: "call **back**" }),
         note("definition", {
           target: { ...target, preview: "[ref]: https://example.com/private" },
@@ -421,9 +428,17 @@ it("names the channel and the reminder in banners through the real notification 
   await vi.advanceTimersByTimeAsync(10_000);
   expect(show.mock.calls.map(([item]) => item)).toEqual([
     expect.objectContaining({ title: "Reminder due · #general", body: "hi" }),
-    expect.objectContaining({ title: "Reminder due", body: "follow up" }),
+    // The channel is not listed, so whether it hides previews is unknown.
     expect.objectContaining({
       title: "Reminder due",
+      body: "A reminder is waiting",
+    }),
+    expect.objectContaining({
+      title: "Reminder due",
+      body: "A reminder is waiting",
+    }),
+    expect.objectContaining({
+      title: "Reminder due · #sms-1",
       body: "A reminder is waiting",
     }),
     expect.objectContaining({ title: "Reminder due", body: "call back" }),

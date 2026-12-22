@@ -1908,6 +1908,84 @@ it("previews a details message by its brief in activity and the Inbox", () => {
   expect(previews.join()).not.toContain("Appendix marker.");
 });
 
+it("keeps unread counts and mentions but no text of a channel labelled to hide previews", async () => {
+  const h = setup();
+  const label = (time: number, labels: string[]) =>
+    metadata(h.relay, "room", "sms-1", time, [
+      ["private"],
+      ...["stream", ...labels].map((value) => ["t", value]),
+    ]);
+  const mention = ["p", h.viewer.pubkey];
+  const root = message(h.viewer, "room", "Own marker", 20);
+  const rows = [
+    // A command and ordinary chat in the viewer's thread, a mention, and a
+    // details message.
+    message(h.alice, "room", "!text marker", 21, [["e", root.id, "", "reply"]]),
+    message(h.alice, "room", "@me marker", 22, [mention]),
+    message(h.alice, "room", "marker chat", 23, [
+      ["e", root.id, "", "reply"],
+      mention,
+    ]),
+    message(h.alice, "room", "marker brief\n\nmarker body", 24, [
+      mention,
+      ["audience", "details"],
+    ]),
+  ];
+  const seen = () => ({
+    inbox: h.session.unread.inbox().items,
+    activity: h.session.unread.activity("room"),
+  });
+  const counts = () => ({
+    unread: h.snapshot().attentionCount,
+    inbox: seen().inbox.map((item) => [
+      item.id,
+      item.messageIds,
+      item.mentioned,
+    ]),
+    threads: seen().activity.items?.map((item) => item.unreadCount),
+    mentions: seen().activity.mentions?.map((item) => item.messageId),
+  });
+
+  // The roster can arrive first: membership is known, labels are not.
+  h.emit([roster(h.relay, "room", [h.viewer.pubkey], 10), root, ...rows]);
+  expect(seen().activity.items).toHaveLength(1);
+  expect(JSON.stringify(seen())).not.toContain("marker");
+
+  h.emit([label(10, ["member-sms"])]);
+  const hidden = counts();
+  expect(hidden.inbox).toHaveLength(3);
+  expect(hidden).toMatchObject({ threads: [2], mentions: expect.any(Array) });
+  expect(hidden.mentions).toHaveLength(2);
+  expect(JSON.stringify(seen())).not.toContain("marker");
+  // An ordinary channel shows its text, with the same counts.
+  h.emit([label(11, [])]);
+  expect(JSON.stringify(seen().inbox)).toContain("marker");
+  expect(JSON.stringify(seen().activity)).toContain("marker");
+  expect(counts()).toEqual(hidden);
+  // Gaining the label later hides text already shown.
+  h.emit([label(12, ["member-sms"])]);
+  expect(JSON.stringify(seen())).not.toContain("marker");
+  // The open channel still shows the message.
+  h.query.mockImplementation(async (filters) =>
+    filters.some((filter) => filter.kinds?.includes(9))
+      ? [
+          ...rows,
+          root,
+          bounds(h.relay, "room", "head", {
+            has_more: false,
+            next_cursor: null,
+          }),
+        ]
+      : [],
+  );
+  h.session.channels.ensure("room");
+  await vi.waitFor(() =>
+    expect(
+      h.session.channels.window("room").rows.map((row) => row.content),
+    ).toContain("@me marker"),
+  );
+});
+
 it("lists a top-level mention that cites or quotes a message, and keeps the snapshot through an unrelated publish", () => {
   const h = setup();
   h.grant("room");

@@ -200,6 +200,38 @@ it.each([
   },
 );
 
+it("shows a reaction in a channel that hides previews without the message's text", async () => {
+  const target = message(viewer, "sms", "Private marker", 1);
+  const folded = foldMessages("sms", viewer.pubkey, [target])[0];
+  if (!folded) throw new Error("Missing fixture message");
+  const view = render(
+    <ReactionRowButton
+      item={{
+        id: `reaction:${target.id}`,
+        channelId: "sms",
+        message: folded,
+        createdAt: 2,
+        events: [
+          signed(alice, {
+            kind: 7,
+            content: "❤️",
+            created_at: 2,
+            tags: [["e", target.id]],
+          }),
+        ],
+      }}
+      session={session}
+      profiles={profiles}
+      name={name}
+      channel={{ id: "sms", name: "sms-1", labels: ["member-sms"] }}
+    />,
+  );
+  await view.findByRole("button", {
+    name: /^Alice reacted with heart to your message:/,
+  });
+  expect(view.container).not.toHaveTextContent("Private marker");
+});
+
 it("shows a row's other unread senders on its avatar, naming the same ones, until they are read", async () => {
   const carol = keypair(),
     dan = keypair(),

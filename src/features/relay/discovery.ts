@@ -610,7 +610,7 @@ export class DiscoveryState {
             joinRole: channelJoinRole(event),
             description: tag(event, "about") ?? "",
           }
-        : {}),
+        : { metadataMissing: true as const }),
       members: parsed?.members ?? noMembers,
       ...(parsed ? { owners: parsed.owners } : {}),
       ...(this.hidden(id) ? { hidden: true } : {}),

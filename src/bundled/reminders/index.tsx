@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { PluginModule } from "../../plugins/api";
 import type { RelaySession } from "../../features/relay/session";
 import type { Reminder, Reminders } from "../../features/relay/reminders";
+import { hidesPreviews } from "../../features/relay/hidden-previews";
 import type { OpenTarget } from "../../features/navigation/targets";
 import { plainText } from "../../features/markdown/plain-text";
 import { CountBadge } from "../../shared/design-system/ui/CountBadge";
@@ -175,12 +176,14 @@ export const apply: PluginModule["apply"] = (ctx) => {
                   ? `Reminder due · #${channel.name}`
                   : "Reminder due",
               body:
-                [
-                  plainText(reminder.target?.preview ?? "", {
-                    storedPreview: true,
-                  }),
-                  plainText(reminder.note ?? ""),
-                ].find(Boolean) || "A reminder is waiting",
+                (message && hidesPreviews(channel)
+                  ? undefined
+                  : [
+                      plainText(reminder.target?.preview ?? "", {
+                        storedPreview: true,
+                      }),
+                      plainText(reminder.note ?? ""),
+                    ].find(Boolean)) || "A reminder is waiting",
             });
           // Access refuses the message when the viewer isn't in its channel, so
           // that reminder opens Reminders instead of never alerting. The retry

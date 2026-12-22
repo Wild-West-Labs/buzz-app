@@ -1031,6 +1031,7 @@ describe("discovery", () => {
       {
         id: "zeta",
         name: "zeta".slice(0, 8),
+        metadataMissing: true,
         members: [alice.pubkey],
         owners: [],
         viewerMembership: { pubkey: alice.pubkey, joined: true },
