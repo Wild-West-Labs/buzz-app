@@ -1,5 +1,10 @@
 import type { BundledPlugin } from "../../src/plugins/manager";
-import { type ReactNode, useState, useSyncExternalStore } from "react";
+import {
+  type ReactNode,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { StarFilledIcon } from "../../src/shared/design-system/icons";
 import { Avatar } from "../../src/shared/design-system/ui/Avatar";
 import { IconButton } from "../../src/shared/design-system/ui/IconButton";
@@ -260,7 +265,17 @@ export const soloRegionFixture: BundledPlugin = {
         const [loggingCall, setLoggingCall] = useState(false);
         const [createdDocs, setCreatedDocs] = useState(0);
         const summary = useHeaderSummary("Alpha");
-        if (!ui.ChannelGroup) return null;
+        // A plugin whose view is ready only after the rows are on screen.
+        const [claiming, setClaiming] = useState(
+          () => !new URL(location.href).searchParams.has("team-row-late-claim"),
+        );
+        useEffect(() => {
+          const claim = () => setClaiming(true);
+          window.addEventListener("fixture:claim-team-rows", claim);
+          return () =>
+            window.removeEventListener("fixture:claim-team-rows", claim);
+        }, []);
+        if (!ui.ChannelGroup || !claiming) return null;
         if (nonExpandable && ui.channelGroupExpandable !== true)
           throw new Error("ChannelGroup expandable capability unavailable");
         const controls = nonExpandable

@@ -89,7 +89,8 @@ test.describe("menu placement lifetime", () => {
         const animation = animate.apply(this, args);
         if (
           this.hasAttribute("inert") &&
-          this.firstElementChild?.matches("[data-channel-sidebar-row]")
+          this.matches("[data-card-row]") &&
+          this.querySelector("[data-channel-sidebar-row]")
         ) {
           held.push(animation);
           queueMicrotask(() => {

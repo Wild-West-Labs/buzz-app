@@ -294,21 +294,23 @@ export function TeamRowChannelGroup({
         : undefined,
     [shapes, controlSlot],
   );
-  if (!group?.owner) return children;
   // A tile has no room for the group: without a slot, it stays unmounted.
-  if (tiled)
-    return (
-      <TeamRowTileAttentionContext value={group.attention}>
-        {children}
-      </TeamRowTileAttentionContext>
-    );
+  const framed = !!group?.owner && !tiled;
+  // The same elements before and after a claim, so the row and its focus stay.
   return (
-    <div className={styles.teamRow} data-team-row-channel-group={channelId}>
-      <TeamRowControlsContext value={controls}>
-        {children}
-      </TeamRowControlsContext>
+    <div
+      className={framed ? styles.teamRow : styles.unclaimedRow}
+      data-team-row-channel-group={framed ? channelId : undefined}
+    >
+      <TeamRowTileAttentionContext value={tiled ? group?.attention : undefined}>
+        <TeamRowControlsContext value={framed ? controls : undefined}>
+          {children}
+        </TeamRowControlsContext>
+      </TeamRowTileAttentionContext>
       {/* Only a plugin's view draws into the slot. */}
-      <div ref={slot} className={styles.teamRowSlot} data-plugin-list="" />
+      {framed && (
+        <div ref={slot} className={styles.teamRowSlot} data-plugin-list="" />
+      )}
     </div>
   );
 }
