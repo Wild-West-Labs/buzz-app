@@ -59,7 +59,8 @@ type HomeRead = {
   answer?: RepositoryHome | { status: "error"; error: unknown };
 };
 
-// Folding swaps the toolbar's copy of the tool for the menu's in one commit.
+// Folding swaps the toolbar's copy for the menu's in one commit.
+// StrictMode can also replay the same picker, including after a fold.
 // The copy that leaves puts its read here and the one that arrives takes it,
 // so a move never asks the relay again. A read nobody takes in that commit is
 // dropped, so a later visit asks afresh, even after a failure.
@@ -102,8 +103,16 @@ function startRead(
   return read;
 }
 
-function takeRead(session: ComposerToolProps["session"], place: string) {
-  const read = moving.get(session)?.get(place)?.shift();
+function takeRead(
+  session: ComposerToolProps["session"],
+  place: string,
+  replay?: HomeRead,
+) {
+  const reads = moving.get(session)?.get(place);
+  if (!reads) return;
+  const index = replay ? reads.indexOf(replay) : 0;
+  if (index < 0) return;
+  const [read] = reads.splice(index, 1);
   if (!read || read.reauthorized === session.recovery?.snapshot().reauthorized)
     return read;
   read.controller.abort();
@@ -166,14 +175,23 @@ export function ResourcePicker({
   const itemsRefused = useReauthorizedRetry(session.recovery, () =>
     setOpening((n) => n + 1),
   );
+  const previous = useRef<HomeRead>(undefined);
   const folded = !!menu;
   const place = `${channelId} ${threadRootId ?? ""}`;
   useLayoutEffect(() => {
     let live = true;
     const failed = homeRefused.begin();
+    // Only this picker can reclaim its own read on the same side.
+    const replay =
+      attempt === 0 && previous.current
+        ? takeRead(session, `${place} ${folded}`, previous.current)
+        : undefined;
     const moved =
-      attempt === 0 ? takeRead(session, `${place} ${!folded}`) : undefined;
-    const read = moved ?? startRead(session, channelId);
+      attempt === 0 && !replay
+        ? takeRead(session, `${place} ${!folded}`)
+        : undefined;
+    const read = replay ?? moved ?? startRead(session, channelId);
+    previous.current = read;
     const fail = (error: unknown) => {
       setHome({ status: "error" });
       failed(error);

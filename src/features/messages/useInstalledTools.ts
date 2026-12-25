@@ -80,7 +80,14 @@ function contentName(node: Node, slot: Element): string {
 function buttonName(button: Element, slot: Element) {
   const labels = (button.getAttribute("aria-labelledby") ?? "")
     .split(/\s+/)
-    .map((id) => (id && document.getElementById(id)?.textContent) || "");
+    .map((id) => {
+      const label = id && button.ownerDocument.getElementById(id);
+      if (!label) return "";
+      // A directly referenced hidden label still names the button.
+      return drawn(label, slot) && label.getAttribute("aria-hidden") !== "true"
+        ? contentName(label, slot)
+        : label.textContent;
+    });
   return (
     words(labels.join(" ")) ||
     words(contentName(button, slot)) ||
@@ -125,6 +132,7 @@ export type InstalledButton = Readonly<{
   disabled: boolean;
 }>;
 type Press = Readonly<{
+  slot: Element;
   id: string;
   action: InstalledButton;
   button: HTMLElement;
@@ -181,7 +189,6 @@ export function useInstalledTools(
   const awaited = useRef<
     | {
         pick: Press;
-        slot: Element;
         /** Only a press from More tools needs to lend focus. */
         before?: HTMLElement[];
       }
@@ -196,7 +203,7 @@ export function useInstalledTools(
    * hands focus back to its button only once it has faded out. `undefined`
    * once it has gone, until the frame after, when that has happened. */
   const popups = useRef(new Map<string, string | undefined>());
-  const fading = useRef<MutationObserver | undefined>(undefined);
+  const stopWatchingFade = useRef<(() => void) | undefined>(undefined);
   const soon = useRef(() => {});
   const pointer = useRef(false);
   // Resolve the opener at close. More tools stands in for a button
@@ -214,7 +221,7 @@ export function useInstalledTools(
         const slot = button?.closest(slotSelector);
         if (
           button &&
-          slot &&
+          slot === pick.slot &&
           row.current?.contains(slot) &&
           shown(slot) &&
           enabled(button) &&
@@ -258,7 +265,8 @@ export function useInstalledTools(
     const pending = awaited.current;
     awaited.current = undefined;
     if (!pending?.before) return;
-    const { pick, slot, before } = pending;
+    const { pick, before } = pending;
+    const { slot } = pick;
     let button = pick.button;
     // A toggle may replace its button (Record → Stop). Follow that action,
     // never a neighbouring button that merely moved into its place.
@@ -342,23 +350,35 @@ export function useInstalledTools(
           })),
         );
       }
-      const pending = awaited.current;
-      if (pending && slots.get(pending.pick.id) !== pending.slot)
+      const pending = awaited.current?.pick;
+      if (pending && slots.get(pending.id) !== pending.slot)
         awaited.current = undefined;
+      const returnedPress = returning.current;
+      if (returnedPress && slots.get(returnedPress.id) !== returnedPress.slot)
+        returning.current = undefined;
       for (const id of popups.current.keys())
         if (!slots.has(id)) popups.current.delete(id);
       // A popup goes from wherever it was drawn, so watch everywhere, briefly.
       if (!fades) {
-        fading.current?.disconnect();
-        fading.current = undefined;
-      } else if (!fading.current) {
-        fading.current = new MutationObserver(() => check());
-        fading.current.observe(document.body, {
+        stopWatchingFade.current?.();
+        stopWatchingFade.current = undefined;
+      } else if (!stopWatchingFade.current) {
+        const look = () => check();
+        const observer = new MutationObserver(look);
+        observer.observe(document.body, {
           subtree: true,
           childList: true,
           attributes: true,
           attributeFilter: ["hidden", "style", "class"],
         });
+        // A mounted popup may become hidden only at the end of a transition.
+        document.addEventListener("transitionend", look, true);
+        document.addEventListener("transitioncancel", look, true);
+        stopWatchingFade.current = () => {
+          observer.disconnect();
+          document.removeEventListener("transitionend", look, true);
+          document.removeEventListener("transitioncancel", look, true);
+        };
       }
       if (same(out, before.out) && sameRows(rows, before.rows)) {
         if (opened) lend();
@@ -437,7 +457,7 @@ export function useInstalledTools(
       if (!slot || !id) return;
       const index = live.current.get(id)?.indexOf(button) ?? -1;
       const action = latest.current.rows.get(id)?.[index];
-      if (action) awaited.current = { pick: { id, action, button }, slot };
+      if (action) awaited.current = { pick: { id, action, button, slot } };
     };
     const look = () => check();
     // Only plugin descendants can change a tool's visibility. The host's
@@ -504,8 +524,8 @@ export function useInstalledTools(
     queueMicrotask(look);
     return () => {
       cancelAnimationFrame(frame);
-      fading.current?.disconnect();
-      fading.current = undefined;
+      stopWatchingFade.current?.();
+      stopWatchingFade.current = undefined;
       popups.current.clear();
       soon.current = () => {};
       pointer.current = false;
@@ -566,7 +586,7 @@ export function useInstalledTools(
           buttonName(button, slot) !== action.name
         )
           return;
-        awaited.current = { pick: { id, action, button }, slot, before };
+        awaited.current = { pick: { id, action, button, slot }, before };
         button.click();
       } finally {
         // React renders what the press opened in a microtask before this one.

@@ -155,11 +155,14 @@ export function useComposerModels({
   // Off, the control reads no profiles.
   const profileKey = enabled ? pubkeys.join(":") : "";
   const selection = useMemo(
-    () => selectProfiles(profiles, profileKey.split(":")),
+    () =>
+      selectProfiles(profiles, profileKey ? profileKey.split(":") : NO_PUBKEYS),
     [profiles, profileKey],
   );
   // A mentioned agent need not be a member yet, so its profile may not be loaded.
-  const profileGeneration = useProfileGeneration(profiles);
+  const profileGeneration = useProfileGeneration(
+    profileKey ? profiles : undefined,
+  );
   useEffect(() => {
     void profileGeneration;
     if (profileKey)

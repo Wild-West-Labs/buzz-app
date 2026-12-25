@@ -82,7 +82,15 @@ function Late({ children }: { children: ReactNode }) {
 /** A row that never folds (100), three 30-wide controls and a 20-wide menu
  * button; the menu lists what's hidden, and the `empty` control's menu row
  * draws nothing. Focus that leaves with a control goes to the menu button. */
-function Toolbar({ empty, tool }: { empty?: string; tool?: ReactNode }) {
+function Toolbar({
+  empty,
+  tool,
+  instance,
+}: {
+  empty?: string;
+  tool?: ReactNode;
+  instance?: string;
+}) {
   const draft = useRef<HTMLInputElement>(null);
   const row = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<HTMLElement | null>(null);
@@ -139,6 +147,7 @@ function Toolbar({ empty, tool }: { empty?: string; tool?: ReactNode }) {
         )}
         {tool && (
           <span
+            key={instance}
             data-installed-tool=""
             data-fold-slot="preview"
             hidden={hidden.has("preview")}
@@ -255,10 +264,29 @@ it("recovers focus across two passes without taking over a modal dialog", async 
 
 // Keep the installed tool mounted when folded, as the composer does.
 // The plugin can finish loading, change its button or move focus itself.
-async function preview({ late = false, move = false, direct = false } = {}) {
+async function preview({
+  late = false,
+  move = false,
+  direct = false,
+  alert = false,
+} = {}) {
   let loaded = () => {};
+  const Confirm = pluginUi.AlertDialog;
+  if (alert && !Confirm) throw new Error("Missing AlertDialog");
+
   function Preview({ change }: { change?: string }) {
     const [open, setOpen] = useState(false);
+    const doneButton = (
+      <button
+        type="button"
+        onClick={() => {
+          setOpen(false);
+          if (move) draft.focus();
+        }}
+      >
+        Done
+      </button>
+    );
     return (
       <>
         <button
@@ -273,21 +301,23 @@ async function preview({ late = false, move = false, direct = false } = {}) {
         >
           {change === "rename" || change === "replace" ? "Edit" : "Preview"}
         </button>
-        <pluginUi.Dialog
-          title="Preview draft"
-          open={open}
-          onOpenChange={setOpen}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              setOpen(false);
-              if (move) draft.focus();
-            }}
+        {alert && Confirm ? (
+          <Confirm
+            title="Confirm"
+            description="Publish draft?"
+            open={open}
+            onOpenChange={setOpen}
+            actions={doneButton}
+          />
+        ) : (
+          <pluginUi.Dialog
+            title="Preview draft"
+            open={open}
+            onOpenChange={setOpen}
           >
-            Done
-          </button>
-        </pluginUi.Dialog>
+            {doneButton}
+          </pluginUi.Dialog>
+        )}
       </>
     );
   }
@@ -313,10 +343,35 @@ async function preview({ late = false, move = false, direct = false } = {}) {
     draft,
     more,
     done,
+    reinstall: () => rerender(<Toolbar tool={<Preview />} instance="new" />),
     change: (change: string) =>
       rerender(<Toolbar tool={<Preview change={change} />} />),
   };
 }
+
+it.each([false, true])(
+  "returns a confirmation to its opener after widening unless focus moved (moved: %s)",
+  async (move) => {
+    const { done, draft } = await preview({ alert: true, move });
+    resizeTo(240);
+    fireEvent.click(done);
+    await act(async () => {});
+    const button = screen.getByRole("button", { name: "Preview" });
+    await waitFor(() =>
+      expect(document.activeElement).toBe(move ? draft : button),
+    );
+  },
+);
+
+it("does not focus a reinstalled tool when More disappears", async () => {
+  const { done, more, reinstall, draft } = await preview();
+  fireEvent.click(done);
+  await waitFor(() => expect(document.activeElement).toBe(more));
+  reinstall();
+  await act(async () => {});
+  resizeTo(240);
+  await waitFor(() => expect(document.activeElement).toBe(draft));
+});
 
 it.each([true, false])(
   "returns to the same button after a rename (direct: %s)",
@@ -341,24 +396,27 @@ it.each(["disable", "replace"])(
   },
 );
 
-it("follows the opener only when the dialog itself returned to More", async () => {
-  for (const move of [false, true]) {
-    const { draft, more, done } = await preview({ move });
-    fireEvent.click(done);
-    if (move) {
-      // The plugin already focused the draft. Tabbing back to More is a new visit.
-      await waitFor(() => expect(document.activeElement).toBe(draft));
-      await userEvent.tab();
+it.each([false, true])(
+  "follows the opener only when the dialog itself returned to More (alert: %s)",
+  async (alert) => {
+    for (const move of [false, true]) {
+      const { draft, more, done } = await preview({ alert, move });
+      fireEvent.click(done);
+      if (move) {
+        // The plugin already focused the draft. Tabbing back to More is a new visit.
+        await waitFor(() => expect(document.activeElement).toBe(draft));
+        await userEvent.tab();
+      }
+      await waitFor(() => expect(document.activeElement).toBe(more));
+      resizeTo(240);
+      const target = move
+        ? draft
+        : screen.getByRole("button", { name: "Preview" });
+      await waitFor(() => expect(document.activeElement).toBe(target));
+      cleanup();
     }
-    await waitFor(() => expect(document.activeElement).toBe(more));
-    resizeTo(240);
-    const target = move
-      ? draft
-      : screen.getByRole("button", { name: "Preview" });
-    await waitFor(() => expect(document.activeElement).toBe(target));
-    cleanup();
-  }
-});
+  },
+);
 
 it("forgets the press if focus moved on before the dialog opened", async () => {
   const { draft, done } = await preview({ late: true });

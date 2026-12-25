@@ -148,6 +148,7 @@ import {
   UserStatusDisplay,
   plugin as userStatus,
 } from "../user-status/StatusDisplay";
+import { useFinalFocusUnlessMoved } from "../../shared/design-system/ui/finalFocus";
 import { usePluginDialogFocus } from "./dialog-focus";
 import type {
   PluginAccordionProps,
@@ -331,7 +332,11 @@ const menuProps = checked<PluginMenuProps, Trigger>()(menu);
 const popoverProps = checked<PluginPopoverProps, Trigger>()(popover);
 // The host dialog is always open; the plugin's `open` mounts it.
 const openAlertDialog = adapt<PluginAlertDialogProps, "open">()(
-  AlertDialog,
+  function OpenAlertDialog(props: Parameters<typeof AlertDialog>[0]) {
+    const finalFocus = usePluginDialogFocus(true);
+    const focus = useFinalFocusUnlessMoved(finalFocus, undefined);
+    return <AlertDialog {...props} {...focus} />;
+  },
   alertDialog,
 );
 const radioGroupProps = checked<PluginRadioGroupProps>()(radioGroup);

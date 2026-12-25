@@ -163,9 +163,23 @@ it("follows and looks up nothing while a composer addresses nobody", async () =>
     models: [model("one"), model("two")],
   }));
   const { agents, update } = agentsWith(list);
+  const listeners = new Set<() => void>();
+  const profile = {
+    name: "Agent A",
+    picture: "https://example.org/avatar.png",
+  };
   const input = {
     pubkeys: [] as readonly string[],
-    profiles,
+    profiles: {
+      ...profiles,
+      snapshot: () => new Map([[pubkey, profile]]),
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    },
     media,
     value: {},
     onChange: () => {},
@@ -191,6 +205,7 @@ it("follows and looks up nothing while a composer addresses nobody", async () =>
   await act(async () => {});
   await act(async () => update());
   expect(draws).toHaveBeenCalledOnce();
+  expect(listeners.size).toBe(0);
   expect(list).not.toHaveBeenCalled();
 
   // Addressing an agent looks its models up, and follows it again.
@@ -200,4 +215,7 @@ it("follows and looks up nothing while a composer addresses nobody", async () =>
   );
   await act(async () => update());
   expect(list).toHaveBeenCalledTimes(2);
+  expect(result.current.portraits.get(pubkey)?.picture).toBe(profile.picture);
+  rerender({ ...input, enabled: false });
+  expect(listeners.size).toBe(0);
 });

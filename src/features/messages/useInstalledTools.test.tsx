@@ -89,7 +89,7 @@ it("brings a tool back while it is on, then until focus leaves it", async () => 
   expect(slot().hidden).toBe(true);
 });
 
-it.each(["parent", "visibility"])(
+it.each(["parent", "visibility", "transitionend", "transitioncancel"])(
   "releases a tool once its popup finishes closing via %s",
   async (via) => {
     render(
@@ -110,9 +110,16 @@ it.each(["parent", "visibility"])(
     await settle();
     // Keep the tool in place until the popup finishes its exit.
     expect(slot().hidden).toBe(false);
+    const style = document.createElement("style");
     if (via === "parent") popup.parentElement?.setAttribute("hidden", "");
-    else popup.style.visibility = "hidden";
+    else if (via.startsWith("transition")) {
+      // A CSS transition can finish without a DOM mutation in the popup.
+      document.head.append(style);
+      style.textContent = "#options { visibility: hidden }";
+      fireEvent(popup, new Event(via, { bubbles: true }));
+    } else popup.style.visibility = "hidden";
     await settle();
+    style.remove();
     expect(slot().hidden).toBe(true);
   },
 );
@@ -202,16 +209,20 @@ it("gives each button a tool draws its own row, and follows them", async () => {
       <button type="button" style={{ display: "none" }}>
         Not drawn
       </button>
-      <button type="button" disabled>
+      <button type="button" disabled aria-labelledby="status" />
+      <span id="status">
         <span hidden={first !== "Start"}>Start</span>
         <span hidden={first !== "Stop"}>Stop</span>
-      </button>
+      </span>
       {last && (
         <button
           type="button"
-          aria-label="More options"
+          aria-labelledby="options-label"
           onClick={() => pressed.push("more")}
         >
+          <span id="options-label" hidden>
+            More options
+          </span>
           <span aria-hidden="true">v</span>
         </button>
       )}

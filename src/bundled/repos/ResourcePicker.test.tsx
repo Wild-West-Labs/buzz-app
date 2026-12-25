@@ -210,16 +210,20 @@ it("keeps a pending read across a fold, then asks again after sign-in and on a n
       menu={folded ? menu : undefined}
     />
   );
-  const view = render(tool(false));
+  const view = render(tool(false), { reactStrictMode: true });
   view.rerender(tool(true));
   const row = () =>
     screen.queryByRole("menuitem", { name: "Add issue or pull request" });
   expect(row()).toBeDisabled();
   expect(home).toHaveBeenCalledTimes(1);
   await waitFor(() => expect(row()).toBeEnabled());
+  expect(home.mock.calls[0]?.[1].aborted).toBe(false);
   await act(async () => recovery.retryAll());
   expect(home).toHaveBeenCalledTimes(2);
   expect(row()).toBeEnabled();
+  // The next fold transfers a read that already has an answer.
+  view.rerender(tool(false));
+  expect(home).toHaveBeenCalledTimes(2);
   view.unmount();
   await act(async () => {});
   render(tool(false));
