@@ -700,6 +700,68 @@ it.each([
   },
 );
 
+it.each([
+  { change: "the viewer is no longer an admin", fails: false },
+  { change: "the roster can't be read again", fails: true },
+])(
+  "holds the invites while the role is read again, then drops them when $change",
+  async ({ fails }) => {
+    const h = harness({ role: "admin" });
+    render(
+      <CommunityPicker
+        communities={h.communities}
+        onOpenTarget={h.onOpenTarget}
+        settingsCards={settingsCards}
+      />,
+    );
+    const name = "Invite people to Primary";
+    openSwitcher();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name })).toBeEnabled(),
+    );
+    const [roster] = await h.read();
+    if (!roster) throw new Error("The harness serves a roster");
+    let finish = () => {};
+    h.read.mockReturnValue(
+      new Promise((resolve, reject) => {
+        finish = () =>
+          fails
+            ? reject(new Error("offline"))
+            : resolve([
+                { ...roster, tags: [["-"], ["member", viewer, "member"]] },
+              ]);
+      }),
+    );
+
+    const menu = await openMenu("Primary");
+    expect(
+      within(menu).getByRole("menuitem", { name: "Invite to community" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    const row = screen.getByRole("button", { name, hidden: true });
+    expect(row).toHaveAttribute("aria-disabled", "true");
+
+    finish();
+    await waitFor(() => expect(row).not.toBeInTheDocument());
+    expect(
+      within(menu).queryByRole("menuitem", { name: "Invite to community" }),
+    ).toBeNull();
+
+    // The next open reads again, and a confirmed role brings both back.
+    h.read.mockResolvedValue([roster]);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    const reopened = await openMenu("Primary");
+    await waitFor(() =>
+      expect(
+        within(reopened).getByRole("menuitem", { name: "Invite to community" }),
+      ).not.toHaveAttribute("aria-disabled"),
+    );
+    expect(
+      screen.getByRole("button", { name, hidden: true }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+  },
+);
+
 /** Opens the community's menu, picks Leave and waits for the confirmation. */
 async function askToLeave(
   user: ReturnType<typeof userEvent.setup>,

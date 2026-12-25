@@ -184,7 +184,8 @@ export function CommunityPicker({
   const invites = !!onOpenTarget && membershipAvailable;
   const role = useCommunityRole(invites ? session : undefined, client.viewer);
   // Invite people trusts the role, so each later open re-reads the roster, as
-  // the row's right-click menu does; the role reads it once on mount.
+  // the row's right-click menu does; the role reads it once on mount. Until the
+  // read answers, both invites keep their place but can't be chosen.
   const refreshRole = role.refresh;
   const wasOpen = useRef(switcherOpen);
   useEffect(() => {
@@ -432,6 +433,7 @@ export function CommunityPicker({
                     }
                     unread={selected ? undefined : unread.get(membership.id)}
                     manager={selected && invites && role.manager}
+                    confirmingRole={role.refreshing}
                     leaving={
                       leaving?.membership.id === membership.id &&
                       leaving.pending
@@ -511,6 +513,9 @@ export function CommunityPicker({
                 <NavigationItem
                   label={`Invite people to ${label(active)}`}
                   icon={<UserPlusIcon size={20} />}
+                  disabled={role.refreshing}
+                  // Focus returns here from the row's menu mid-read.
+                  focusableWhenDisabled
                   onClick={() => {
                     navigated.current = true;
                     setSwitcherOpen(false);

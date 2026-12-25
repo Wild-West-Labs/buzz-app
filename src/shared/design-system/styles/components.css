@@ -2953,6 +2953,10 @@
     transition: var(--navigation-item-transition);
   }
 
+  .navigation-item:is([data-disabled], :disabled) {
+    cursor: default;
+  }
+
   .navigation-item[data-spring-loaded] {
     --navigation-item-transition: color 0s, background-color 0s;
   }
@@ -3619,6 +3623,12 @@
   }
   .buzz-popover-popup[data-padding="list"] .navigation-item {
     border-radius: var(--floating-inner-radius);
+  }
+  /* A list popover's rows are actions, so an unavailable one reads like an
+     unavailable menu item. */
+  .buzz-popover-popup[data-padding="list"]
+  .navigation-item[data-variant="row"]:is([data-disabled], :disabled) {
+    --navigation-item-text: var(--text-unavailable);
   }
   /* A fit list sizes from its rows, so its rows can't size from it: a
      percentage width there is circular, and WebKit keeps a wider earlier
