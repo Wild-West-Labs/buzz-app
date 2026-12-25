@@ -168,6 +168,7 @@ import {
   LockIcon,
   ChatCircleIcon,
   GearIcon,
+  XIcon,
 } from "../../shared/design-system/icons/index";
 import { channelIcon, channelText } from "../../features/channels/channel-icon";
 import { communityRefusalTitle } from "../../features/federated-identity/CommunitySignIn";
@@ -1926,10 +1927,10 @@ function ChannelWorkspace({
     onVisitPanel: visitPanel,
     onCloseTabs: (tabs, entries, keep) => {
       const remaining = tabState.entries.filter(
-        (entry) => panelTabId(entry) === keep,
+        (entry) => !entries.includes(entry),
       );
       const keptTab = tabState.tabs.find((tab) => tab.id === keep);
-      const keptEntry = remaining[0];
+      const keptEntry = remaining.find((entry) => panelTabId(entry) === keep);
       // A launcher's side panel outlives the tabs, as when its last tab
       // closes. The return keeps the pane as it was, shown or hidden, even
       // when the channel visit it lands on had saved an open pane.
@@ -1940,7 +1941,12 @@ function ChannelWorkspace({
           : tabState.sidePanel
             ? "side"
             : "main";
-      const fallback = closeTarget(pane, remaining, tabs);
+      // With no tab kept, the main pane's selection is the address left.
+      const fallback = closeTarget(
+        keep === undefined ? "main" : pane,
+        remaining,
+        tabs,
+      );
       if (!navigator || !fallback) return;
       const visits = threadDismissal(
         tabs,
@@ -2267,6 +2273,8 @@ function ChannelWorkspace({
         (kept.pane === "main"
           ? tabState.getMainSelected()
           : tabState.getSelected()) === kept.id;
+      // A side return leaves the main pane on what it shows now.
+      const main = tabState.getMainSelected();
       // A panel opened before the close's return landed supersedes that
       // close, unless it has since closed or the return went elsewhere.
       const returned = pendingReturn.current;
@@ -2405,6 +2413,7 @@ function ChannelWorkspace({
           else {
             tabState.select(kept.id);
             tabState.setPaneOpen(kept.paneOpen);
+            tabState.selectMain(main);
           }
           focusKept.current = kept.id;
         }
@@ -4252,15 +4261,9 @@ function ChannelWorkspace({
                                   data-tab-pane-toggle=""
                                   size="toolbar"
                                   aria-label="Toggle tab pane"
-                                  title={
-                                    showingChannelPanel
-                                      ? "Close tab pane"
-                                      : "Open tab pane"
-                                  }
-                                  aria-expanded={!!showingChannelPanel}
-                                  onClick={() =>
-                                    tabState.setPaneOpen(!showingChannelPanel)
-                                  }
+                                  title="Open tab pane"
+                                  aria-expanded={false}
+                                  onClick={() => tabState.setPaneOpen(true)}
                                   icon={
                                     <SidebarRightIcon
                                       size="1rem"
@@ -4348,17 +4351,12 @@ function ChannelWorkspace({
                       actions={
                         <IconButton
                           hint="familiar"
-                          data-tab-pane-toggle=""
-                          data-highlight-expanded="false"
                           variant="subtle"
                           size="toolbar"
-                          aria-label="Toggle tab pane"
-                          title="Close tab pane"
-                          aria-expanded={true}
-                          onClick={secondary.closePane}
-                          icon={
-                            <SidebarRightIcon size="1rem" aria-hidden="true" />
-                          }
+                          aria-label="Close all tabs in side pane"
+                          title="Close all tabs in side pane"
+                          onClick={secondary.closeSidePane}
+                          icon={<XIcon size="1rem" aria-hidden="true" />}
                         />
                       }
                       tabMenu={tabMenu}

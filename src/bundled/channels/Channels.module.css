@@ -98,11 +98,7 @@
 .workspaceAside[hidden] {
   display: none;
 }
-.conversation
-  :is(
-    [data-tab-pane-toggle],
-    [data-channel-panel-toggle]
-  )[aria-expanded="true"] {
+.conversation [data-channel-panel-toggle][aria-expanded="true"] {
   /* An open pane shares the selected tab fill, rather than a held press. */
   --interaction-pressed: var(--affordance-subtle);
 }

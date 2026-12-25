@@ -55,6 +55,7 @@ import {
   PREVIEW_SOURCE_LIMIT,
 } from "../../features/markdown/plain-text";
 import { dmLabel } from "../inbox/dm-label";
+import { paneFocusTarget } from "../../app/focus-navigation";
 import { ConversationTab } from "./ConversationTab";
 import { TabSlot, useTabNodes } from "./TabHosts";
 import { createPortal, flushSync } from "react-dom";
@@ -320,6 +321,9 @@ export function useConversationTabs({
   );
   const splitTrigger = useRef<HTMLButtonElement>(null);
   const focusSplit = useRef(false);
+  // Closing the pane's tabs leaves no control to return to, so the main
+  // pane's message box takes focus, or its selected tab without one.
+  const focusMain = useRef(false);
   // An opener under a floating pane is inert until the close commits, so its
   // target resolves then. A pane that still covers it keeps focus instead.
   const focusUncovered =
@@ -332,9 +336,12 @@ export function useConversationTabs({
     const uncovered = resolve?.();
     if (resolve && !uncovered?.isConnected) focusSplit.current = true;
     const target = focusSplit.current
-      ? (splitTrigger.current ?? fallbackFocus?.current)
+      ? ((focusMain.current ? paneFocusTarget("main") : undefined) ??
+        splitTrigger.current ??
+        fallbackFocus?.current)
       : uncovered;
     focusSplit.current = false;
+    focusMain.current = false;
     const cover = target?.closest("[inert]");
     if (cover) focusDock(cover.parentElement);
     else target?.focus({ preventScroll: true });
@@ -1262,21 +1269,56 @@ export function useConversationTabs({
       )
     )
       return false;
+    entryList.current = entryList.current.filter(
+      (entry) => panelTabId(entry) === keep,
+    );
+    opening.current = entryList.current[0];
+    tabState.closeTabs(keep);
+    closedTabs(closing, closingEntries, keep);
+    return true;
+  };
+  const closePane = () => {
+    if (!currentVisit() || navigationSignal?.aborted) return;
+    focusSplit.current = true;
+    tabState.setPaneOpen(false);
+  };
+  // Closes the side pane's tabs, including hidden ones, and leaves tabs
+  // moved to the main pane open.
+  const closeSideTabs = () => {
+    const closing = tabState.tabs.filter((tab) => tabPane(tab) === "side");
+    const closingEntries = tabState.entries.filter((entry) => !inMain(entry));
+    if (
+      !currentVisit() ||
+      navigationSignal?.aborted ||
+      !(
+        closing.length ||
+        closingEntries.length ||
+        tabState.settings ||
+        tabState.thread
+      )
+    )
+      return false;
+    entryList.current = entryList.current.filter(inMain);
+    opening.current = undefined;
+    focusSplit.current = true;
+    focusMain.current = true;
+    tabState.closeSideTabs();
+    closedTabs(closing, closingEntries);
+    return true;
+  };
+  const closedTabs = (
+    closing: readonly Tab[],
+    closingEntries: readonly PanelOpening[],
+    keep?: string,
+  ) => {
+    if (onCloseTabs) return onCloseTabs(closing, closingEntries, keep);
     const addressed = closing.find(
       (tab) =>
         tab.kind === "thread" &&
         routed?.channelId === tab.channelId &&
         routed.messageId === tab.messageId,
     );
-    entryList.current = entryList.current.filter(
-      (entry) => panelTabId(entry) === keep,
-    );
-    opening.current = entryList.current[0];
-    tabState.closeTabs(keep);
-    if (onCloseTabs) onCloseTabs(closing, closingEntries, keep);
-    else if (addressed?.kind === "thread")
-      onCloseThread?.(addressed, false, true);
-    return true;
+    if (addressed?.kind === "thread") onCloseThread?.(addressed, false, true);
   };
 
   /** Whether a tab already shows `entry`'s target. */
@@ -1323,11 +1365,9 @@ export function useConversationTabs({
     selectOpening,
     selectPanelTab,
     afterClose,
-    closePane: () => {
-      if (!currentVisit()) return;
-      focusSplit.current = true;
-      tabState.setPaneOpen(false);
-    },
+    closePane,
+    /** The pane's close button: closes its tabs, or hides a pane without any. */
+    closeSidePane: () => closeSideTabs() || closePane(),
     closeTab,
     closeAllTabs: () => closeTabsExcept(),
     closeOtherTabs: (id: string) => closeTabsExcept(id),

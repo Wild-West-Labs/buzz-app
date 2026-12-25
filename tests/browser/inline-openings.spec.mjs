@@ -635,7 +635,7 @@ test.describe("Inline", () => {
     // Closing that tab is the side pane's business too.
     await tab(third).hover();
     await side(page)
-      .getByRole("button", { name: /^Close .*tab/ })
+      .getByRole("button", { name: /^Close .+ tab$/ })
       .last()
       .click();
     await expect(tab(third)).toHaveCount(0);
