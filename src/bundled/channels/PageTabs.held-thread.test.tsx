@@ -245,16 +245,17 @@ it("refreshes the confirmed thread and shows its resumed rows on a held reopenin
   expect(screen.getByText("Saved reply")).toBeVisible();
   page.rerender(workspace(oldRoot, false));
 
-  await waitFor(() => expect(pending).toHaveLength(1));
-  expect(pending[0]?.filters[0]?.ids).toEqual([oldRoot.id]);
-  await act(async () => pending[0]?.answer([oldRoot]));
   await waitFor(() => expect(pending).toHaveLength(2));
-  const read = pending[1];
-  const filter = read?.filters[0];
+  const rootRead = pending.find((item) => item.filters[0]?.ids);
+  const windowRead = pending.find((item) => item.filters[0]?.thread_window);
+  expect(rootRead?.filters[0]?.ids).toEqual([oldRoot.id]);
+  const filter = windowRead?.filters[0];
   expect(filter?.["#e"]).toEqual([oldRoot.id]);
-  if (!read || !filter) throw new Error("The thread window was not requested");
+  if (!rootRead || !windowRead || !filter)
+    throw new Error("The thread root and window were not requested");
+  await act(async () => rootRead.answer([oldRoot]));
   await act(async () =>
-    read.answer(await answerWindow(filter, [oldRoot, relayReply])),
+    windowRead.answer(await answerWindow(filter, [oldRoot, relayReply])),
   );
   expect(await screen.findByText("Reply from relay")).toBeVisible();
   expect(screen.queryByText("Saved reply")).not.toBeInTheDocument();
@@ -284,14 +285,17 @@ it.each(["same target", "moved target"])(
     page.rerender(workspace(confirmed, false));
     if (confirmed === newRoot)
       expect(screen.queryByText("Saved reply")).not.toBeInTheDocument();
-    await waitFor(() => expect(pending).toHaveLength(1));
-    const [read] = pending;
-    expect(read?.filters[0]?.ids).toEqual([confirmed.id]);
+    await waitFor(() => expect(pending).toHaveLength(2));
+    const rootRead = pending.find((item) => item.filters[0]?.ids);
+    const windowRead = pending.find((item) => item.filters[0]?.thread_window);
+    expect(rootRead?.filters[0]?.ids).toEqual([confirmed.id]);
+    expect(windowRead?.filters[0]?.["#e"]).toEqual([confirmed.id]);
 
     page.rerender(<p>Closed</p>);
-    expect(read?.signal?.aborted).toBe(true);
-    await act(async () => read?.answer([confirmed]));
-    expect(pending).toHaveLength(1);
+    expect(rootRead?.signal?.aborted).toBe(true);
+    expect(windowRead?.signal?.aborted).toBe(true);
+    await act(async () => rootRead?.answer([confirmed]));
+    expect(pending).toHaveLength(2);
     expect(screen.queryByText(confirmed.content)).not.toBeInTheDocument();
   },
 );
@@ -366,13 +370,15 @@ it("opens inline panels after a thread workspace removes a plugin composer", asy
       />
     );
     const view = render(page(false));
-    await waitFor(() => expect(pending).toHaveLength(1));
-    await act(async () => pending[0]?.answer([oldRoot]));
     await waitFor(() => expect(pending).toHaveLength(2));
-    const read = pending[1];
-    const filter = read?.filters[0];
-    if (!read || !filter) throw new Error("Missing window");
-    await act(async () => read.answer(await answerWindow(filter, [oldRoot])));
+    const rootRead = pending.find((item) => item.filters[0]?.ids);
+    const windowRead = pending.find((item) => item.filters[0]?.thread_window);
+    const filter = windowRead?.filters[0];
+    if (!rootRead || !windowRead || !filter) throw new Error("Missing window");
+    await act(async () => rootRead.answer([oldRoot]));
+    await act(async () =>
+      windowRead.answer(await answerWindow(filter, [oldRoot])),
+    );
     expect(screen.getByRole("textbox")).toBeVisible();
     // The plugin loads after the thread reply box has attached its dock.
     view.rerender(page(true));
