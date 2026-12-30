@@ -3303,6 +3303,7 @@ it("offers Add to Favorites / Remove from Favorites in the right-pane tab contex
   render(<Harness />);
   act(() => {
     state.openThreadTab("alpha", rootId, rootId, undefined, "side");
+    state.resolveThreadRoot(`thread:alpha:${rootId}`, rootId);
     state.setTabs((tabs) => [
       ...tabs,
       { id: "conversation:beta", kind: "conversation", channelId: "beta" },
@@ -3311,6 +3312,7 @@ it("offers Add to Favorites / Remove from Favorites in the right-pane tab contex
         kind: "thread",
         channelId: "old",
         messageId: "b".repeat(64),
+        rootId: "b".repeat(64),
       },
     ]);
     workspace.open(

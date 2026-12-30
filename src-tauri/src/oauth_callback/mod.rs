@@ -155,7 +155,11 @@ impl OAuthCallbackHost {
                 callback_path: format!("/handoff/{}", uuid::Uuid::new_v4()),
                 use_state: false,
             },
-            "return_to",
+            CallbackMode {
+                parameter: "return_to",
+                builderlab_page: false,
+                retain_result: true,
+            },
             |_| Ok(()),
             None,
         )

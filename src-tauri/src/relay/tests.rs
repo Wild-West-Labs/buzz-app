@@ -4157,7 +4157,7 @@ async fn upload_stage_emits_only_when_network_upload_begins_and_before_byte_prog
         None,
         Url::parse("http://127.0.0.1:1/upload").unwrap(),
         spool,
-        (None, Some("video:avi")),
+        (None, Some("video:avi"), None),
         UploadChannels {
             progress: None,
             stage: Some(failed_channel),
@@ -4208,7 +4208,7 @@ async fn upload_stage_emits_only_when_network_upload_begins_and_before_byte_prog
         None,
         base.join("/upload").unwrap(),
         spool,
-        (Some("video/mp4"), None),
+        (Some("video/mp4"), None, None),
         UploadChannels {
             progress: Some(progress),
             stage: Some(stage),

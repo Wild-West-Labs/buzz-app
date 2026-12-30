@@ -78,6 +78,7 @@ impl Scope<'_> {
             headers: Default::default(),
             body: input.body,
             timeout_ms: input.timeout_ms,
+            secret_slot: None,
         };
         let (url, method, mut headers) = validate_request(&request)?;
         if matches!(method, reqwest::Method::GET | reqwest::Method::HEAD) && request.body.is_some()

@@ -465,16 +465,8 @@ function syncMemoryNames(
     const prior = previous.tabs.find(
       (item): item is ThreadTab => item.kind === "thread" && item.id === tab.id,
     );
-    if (!rootKnown(tab) && tab.name) {
-      restored = true;
-      return { ...tab, name: undefined };
-    }
     const key = nameKey(tab);
-    if (
-      prior &&
-      nameKey(prior) === key &&
-      rootKnown(prior) === rootKnown(tab)
-    ) {
+    if (prior && nameKey(prior) === key) {
       if (prior.name !== tab.name)
         setSessionThreadTabName(session, key, tab.name ?? "");
       return tab;
