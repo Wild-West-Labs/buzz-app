@@ -182,3 +182,82 @@ jobs:
           done
 
           gh workflow run doodle-macos-release.yml --ref doodle
+
+  notify:
+    needs: sync
+    if: >-
+      failure() && needs.sync.result == 'failure'
+      && github.repository == 'Wild-West-Labs/buzz-app'
+      && github.ref == 'refs/heads/doodle'
+    permissions: {}
+    environment: linear-buzz-upstream
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: File one Linear issue per failed run
+        env:
+          LINEAR_WORKFLOW_API_KEY: ${{ secrets.LINEAR_WORKFLOW_API_KEY }}
+          LINEAR_WORKFLOW_TARGET: ${{ vars.LINEAR_WORKFLOW_TARGET }}
+        run: |
+          node --input-type=module <<'NODE'
+          // This GitHub-hosted job shares only the sync job's status and GitHub's run metadata.
+          const { GITHUB_REPOSITORY: repository, GITHUB_REPOSITORY_ID: repoId, GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: attempt } = process.env;
+          const { LINEAR_WORKFLOW_API_KEY: key, LINEAR_WORKFLOW_TARGET: target } = process.env;
+          if (!key || key.includes(":") || !target) throw new Error("Configure the scoped Linear key and target");
+          const { actorId, teamId, stateId, assigneeId } = JSON.parse(target);
+          const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+          if (![actorId, teamId, stateId, assigneeId].every((id) => typeof id === "string" && uuid.test(id))) {
+            throw new Error("Set the Linear target's actorId, teamId, stateId and assigneeId to their UUIDs");
+          }
+
+          // Match the receiver's per-run UUID. The attempt is evidence and does not change the ID.
+          const workflowKey = `${repoId}:441208592`; // GitHub ID of this stable sync workflow.
+          const name = `github-workflow-issue:${workflowKey}:${runId}`;
+          const hex = [0x811c9dc5, 0x01234567, 0x89abcdef, 0xdeadbeef].map((seed) => {
+            let hash = seed;
+            for (const char of name) hash = Math.imul(hash ^ char.charCodeAt(0), 0x01000193) >>> 0;
+            return hash.toString(16).padStart(8, "0");
+          }).join("");
+          const variant = "89ab"[Number.parseInt(hex[16], 16) % 4];
+          const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20)}`;
+
+          async function linear(query, variables) {
+            const response = await fetch("https://api.linear.app/graphql", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: key },
+              body: JSON.stringify({ query, variables }),
+              redirect: "error",
+              signal: AbortSignal.timeout(10_000),
+            });
+            const result = await response.json().catch(() => null);
+            if (!response.ok || !result?.data || result.errors?.length) throw new Error(`Linear request failed (HTTP ${response.status})`);
+            return result.data;
+          }
+
+          const { viewer, issues } = await linear(`query WorkflowIncident($runIssue: ID!, $team: ID!) {
+            viewer { id }
+            issues(first: 1, includeArchived: true, filter: { id: { eq: $runIssue }, team: { id: { eq: $team } } }) {
+              nodes { id }
+            }
+          }`, { runIssue: id, team: teamId });
+          if (viewer?.id !== actorId) throw new Error("The key must belong to the configured Linear actor");
+          if (issues.nodes.length) {
+            console.log(`Linear issue already exists for run ${runId}`);
+            process.exit(0);
+          }
+
+          const url = `https://github.com/${repository}/actions/runs/${runId}/attempts/${attempt}`;
+          const description = [
+            "## Goal", "Diagnose the stable upstream sync failure.",
+            "## Context & links", `[GitHub Actions run ${runId}, attempt ${attempt}](${url})`,
+            "## Done when", "Record the cause and link any separately authorized draft fix.",
+            "## Runner & engine", "Use the configured triage runner.",
+            `doodle-event: github.workflow.failure | workflow: ${workflowKey} | run: ${runId} | attempt: ${attempt}`,
+          ].join("\n\n");
+          const { issueCreate } = await linear(
+            `mutation FileWorkflowIncident($input: IssueCreateInput!) { issueCreate(input: $input) { success } }`,
+            { input: { id, teamId, stateId, assigneeId, title: "[GitHub Actions] Stable buzz-app upstream sync failed", description } },
+          );
+          if (!issueCreate?.success) throw new Error("Linear did not record the workflow failure");
+          console.log(`Filed a Linear issue for run ${runId}, attempt ${attempt}`);
+          NODE
