@@ -1,0 +1,168 @@
+name: Doodle macOS signing test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doodle-macos-signing-test
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: >-
+      github.repository == 'Wild-West-Labs/buzz-app' &&
+      github.ref == 'refs/heads/doo-1007-signing' && github.ref_protected
+    runs-on:
+      group: doodle-mini-signing
+      labels: doo-1007-signing
+    timeout-minutes: 35
+    steps:
+      - name: Check out the source used for the existing build
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 36808322c81fcc23bf70cb3535701c5445eed9fb
+          persist-credentials: false
+
+      - name: Verify and stage the input
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          input=/private/tmp/doo-1007-input.zip
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = 36808322c81fcc23bf70cb3535701c5445eed9fb
+          printf '%s  %s\n' 2a565d2902091e88f7b16567efe160dce25621ef2c3f6ed1812d0489312dee30 "$input" | shasum -a 256 -c -
+          stage="$RUNNER_TEMP/doo-1007"
+          mkdir "$stage"
+          ditto -x -k "$input" "$stage"
+          test "$(lipo -archs "$stage/Buzz.app/Contents/MacOS/Buzz")" = arm64
+          python3 -m venv "$RUNNER_TEMP/dmg-venv"
+          "$RUNNER_TEMP/dmg-venv/bin/pip" install --quiet dmgbuild
+          ./bin/node --version
+
+      - name: Sign and notarize the existing app
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_KEY_ID: ${{ secrets.APPLE_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${APPLE_CERTIFICATE:?Missing Apple certificate}"
+          : "${APPLE_SIGNING_IDENTITY:?Missing Apple signing identity}"
+          app="$RUNNER_TEMP/doo-1007/Buzz.app"
+          dmg="$RUNNER_TEMP/doo-1007/Buzz-signing-test-arm64.dmg"
+
+          build_styled_dmg() {
+            local src_app="$1"
+            local out_dmg="$2"
+            local venv="$RUNNER_TEMP/dmg-venv"
+            local bg_tiff="$RUNNER_TEMP/dmg-background.tiff"
+            tiffutil -cathidpicheck \
+              .github/doodle-dmg/background.png \
+              .github/doodle-dmg/background@2x.png \
+              -out "$bg_tiff"
+            "$venv/bin/dmgbuild" \
+              -s .github/doodle-dmg/settings.py \
+              -D "app=$src_app" \
+              -D "background=$bg_tiff" \
+              -D "icon=src-tauri/icons/icon.icns" \
+              "Buzz" "$out_dmg"
+          }
+
+          test -n "$APPLE_CERTIFICATE_PASSWORD" || { echo "::error::Missing APPLE_CERTIFICATE_PASSWORD"; exit 1; }
+          test -n "$APPLE_API_KEY_P8" || { echo "::error::Missing APPLE_API_KEY_P8"; exit 1; }
+          test -n "$APPLE_KEY_ID" || { echo "::error::Missing APPLE_KEY_ID"; exit 1; }
+          test -n "$APPLE_API_ISSUER" || { echo "::error::Missing APPLE_API_ISSUER"; exit 1; }
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/apple-signing.keychain-db"
+          KEYCHAIN_PASS=$(openssl rand -hex 24)
+          CERT_PATH="$RUNNER_TEMP/apple-cert.p12"
+          NOTARY_KEY="$RUNNER_TEMP/apple-notary.p8"
+          trap 'security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true; rm -f "$CERT_PATH" "$NOTARY_KEY"' EXIT
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$NOTARY_KEY"
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH" >/dev/null
+          # Add temporary keychain to user search list without dropping system keychains.
+          existing_keychains=()
+          while IFS= read -r kc; do
+            kc="${kc#"${kc%%[![:space:]]*}"}"
+            kc="${kc%\"}"
+            kc="${kc#\"}"
+            [[ -n "$kc" ]] && existing_keychains+=("$kc")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
+
+          # Sign nested Mach-O binaries & libraries inside-out with hardened runtime + timestamp.
+          while IFS= read -r -d '' bin; do
+            if file -b "$bin" | grep -q "Mach-O"; then
+              codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+            fi
+          done < <(find "$app/Contents" -type f -not -path "$app/Contents/MacOS/Buzz" -print0)
+
+          while IFS= read -r -d '' bundle; do
+            codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$bundle"
+          done < <(find "$app/Contents" -depth \( -name "*.framework" -o -name "*.app" -o -name "*.xpc" \) -print0)
+
+          # Sign the main Buzz.app bundle with entitlements, hardened runtime, and secure timestamp.
+          codesign --force --options runtime --timestamp \
+            --entitlements src-tauri/entitlements.plist \
+            --keychain "$KEYCHAIN_PATH" \
+            --sign "$APPLE_SIGNING_IDENTITY" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          # Verify hardened runtime on bundled buzz CLI if present.
+          if [[ -x "$app/Contents/Resources/bin/buzz" ]]; then
+            codesign --display --verbose=2 "$app/Contents/Resources/bin/buzz" 2>&1 | grep -q 'flags=.*runtime' \
+              || { echo "::error::Bundled buzz CLI lacks hardened runtime"; exit 1; }
+          fi
+
+          # Build and sign the styled DMG, then notarize it with Apple.
+          build_styled_dmg "$app" "$dmg"
+          codesign --force --timestamp --keychain "$KEYCHAIN_PATH" --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
+
+          notary_out="$RUNNER_TEMP/notary-result.json"
+          if ! xcrun notarytool submit "$dmg" \
+            --key "$NOTARY_KEY" \
+            --key-id "$APPLE_KEY_ID" \
+            --issuer "$APPLE_API_ISSUER" \
+            --wait \
+            --output-format json | tee "$notary_out"; then
+            sub_id=$(./bin/node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).id||"")}catch{}' "$notary_out")
+            if [[ -n "$sub_id" ]]; then
+              xcrun notarytool log "$sub_id" --key "$NOTARY_KEY" --key-id "$APPLE_KEY_ID" --issuer "$APPLE_API_ISSUER" || true
+            fi
+            exit 1
+          fi
+          notary_status=$(./bin/node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status||"")' "$notary_out")
+          if [[ "$notary_status" != "Accepted" ]]; then
+            sub_id=$(./bin/node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).id||"")}catch{}' "$notary_out")
+            if [[ -n "$sub_id" ]]; then
+              xcrun notarytool log "$sub_id" --key "$NOTARY_KEY" --key-id "$APPLE_KEY_ID" --issuer "$APPLE_API_ISSUER" || true
+            fi
+            echo "::error::Notarization did not succeed (status=$notary_status)"
+            exit 1
+          fi
+
+          # Staple notarization ticket to both DMG and Buzz.app, then verify Gatekeeper acceptance.
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute --verbose=4 "$app"
+          hdiutil verify "$dmg"
+          shasum -a 256 "$dmg"
