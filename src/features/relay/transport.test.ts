@@ -5,19 +5,32 @@ import {
   connectSignedTransport,
   acceptPublish,
   acceptReadStatePublish,
+  mediaUrl,
+  parseEvents,
 } from "./transport";
 import {
   ReadStateTimestampRejected,
   READ_STATE_TIMESTAMP_REFUSAL,
 } from "./read-state-host";
-import { PublishNotSent, PublishRejected } from "./outbox";
+import {
+  authRefusal,
+  isRelayRefusal,
+  PublishNotSent,
+  PublishRejected,
+  relayRefusal,
+} from "./outbox";
 import {
   hostSigner,
   keypair,
   nativeSignatureChecks,
   signed,
+  unsigned,
   verifyTestSignatures,
 } from "./testing";
+import { createRelayReader, RELAY_READ_TIMEOUT_MS } from "./reader";
+import { createEventVerifier } from "./events";
+import * as yielding from "./yield";
+import { formatItemTimestamp } from "../../shared/datetime";
 const key = keypair();
 afterEach(() => vi.unstubAllGlobals());
 it.each([
@@ -100,16 +113,20 @@ it("publishes the unchanged signed event bytes through the host's /events reques
     controller.signal,
   );
 });
-it("sends a message while task artifacts wait for native HTTP capacity", async () => {
-  const started: string[] = [];
+it("starts every read and still sends a message while task writes fill the lane", async () => {
+  let sent = 0;
   let release!: () => void;
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
   const transport = await connectSignedTransport(
-    hostSigner(key, async (_url, body) => {
+    hostSigner(key, async (url, body) => {
+      sent++;
+      if (url.endsWith("/query")) {
+        await held;
+        return Response.json([]);
+      }
       const event = JSON.parse(body) as { id: string; kind: number };
-      started.push(event.id);
       if (event.kind === ARTIFACT_KIND) await held;
       return Response.json({ accepted: true, event_id: event.id });
     }),
@@ -119,27 +136,33 @@ it("sends a message while task artifacts wait for native HTTP capacity", async (
   assert.exists(transport.writer);
   const writer = transport.writer;
   const signal = new AbortController().signal;
-  const artifacts = Array.from({ length: 5 }, (_, index) =>
-    signed(key, { kind: ARTIFACT_KIND, content: String(index), tags: [] }),
+  const reads = Array.from({ length: 150 }, (_, limit) =>
+    transport.query([{ kinds: [0], limit: limit + 1 }], signal),
   );
-  const results = artifacts.map((event) => writer.publish(event, signal));
+  const artifacts = Array.from({ length: 121 }, (_, index) =>
+    writer.publish(
+      signed(key, { kind: ARTIFACT_KIND, content: String(index), tags: [] }),
+      signal,
+    ),
+  );
+  const outstanding = [...reads, ...artifacts];
   try {
+    await vi.waitFor(() => expect(sent).toBe(270));
     const chat = signed(key, {
       kind: 9,
       content: "priority message",
       tags: [["h", "c"]],
     });
     await writer.publish(chat, signal);
-    expect(started).toEqual([
-      ...artifacts.slice(0, 4).map((event) => event.id),
-      chat.id,
-    ]);
     release();
-    await Promise.all(results);
-    expect(started.at(-1)).toBe(artifacts[4]?.id);
+    const settled = await Promise.allSettled(outstanding);
+    // Only the task write past its share is refused, unsent.
+    expect(
+      settled.flatMap((r, i) => (r.status === "rejected" ? [i] : [])),
+    ).toEqual([270]);
   } finally {
     release();
-    await Promise.allSettled(results);
+    await Promise.allSettled(outstanding);
   }
 });
 
@@ -243,6 +266,10 @@ it.each([
   ],
   ["blocked:   you are banned", "You are banned"],
   ["restricted: not a channel member", "Not a channel member"],
+  [
+    "forbidden: workflow is disabled or inactive",
+    "Workflow is disabled or inactive",
+  ],
   ["error: internal failure", "Internal failure"],
   ["pow: difficulty too low", "Difficulty too low"],
   ["duplicate: already accepted", "Already accepted"],
@@ -334,6 +361,77 @@ it("carries the relay's refusal text through both publish transports", async () 
     message: shown,
     reason: error,
   });
+});
+it("keeps a forbidden: refusal as relay text through acceptPublish and the signed writer", async () => {
+  const error =
+    "forbidden: workflows with call_webhook actions require the owner or admin role";
+  const event = signed(key, { kind: 9, content: "hello", tags: [["h", "c"]] });
+  const transport = await connectSignedTransport(
+    hostSigner(key),
+    "https://relay.test",
+    "relay",
+  );
+  assert.exists(transport.writer);
+  vi.stubGlobal("fetch", async () => Response.json({ error }, { status: 400 }));
+  for (const result of [
+    await refusal(400, { error }),
+    await transport.writer
+      .publish(event, new AbortController().signal)
+      .catch((reason: unknown) => reason),
+  ]) {
+    expect(result).toBeInstanceOf(PublishRejected);
+    expect(result).toMatchObject({
+      message:
+        "Workflows with call_webhook actions require the owner or admin role",
+      reason: error,
+    });
+    expect(isRelayRefusal(result)).toBe(true);
+  }
+});
+it.each([
+  ["forbidden: not a member of this DM", true],
+  // Empty text leaves the status summary.
+  ["invalid:  ", false],
+  // Text writers match on stays machine text, not display words.
+  ["auth-required: sign in", false],
+  // Without a NIP-01 prefix the text is not the relay's.
+  ["Forbidden by proxy", false],
+])(
+  "counts only the relay's own words as its refusal: %j",
+  async (error, words) => {
+    expect(isRelayRefusal(await refusal(403, { error }))).toBe(words);
+  },
+);
+it("shows a 403 timeout refusal's unix-seconds expiry as a local date and time", async () => {
+  const until = 1794000000;
+  const error = `restricted: you are timed out until ${until}`;
+  const result = await refusal(403, { error });
+  expect(result).toMatchObject({
+    message: `You are timed out until ${until}`,
+    reason: error,
+  });
+  expect(relayRefusal(result)).toBe(
+    `You are timed out until ${formatItemTimestamp(until, { withTime: true })}`,
+  );
+});
+it("keeps a long refusal's whole reason but clips its display words", async () => {
+  // Admission keeps up to 4 KB of `{error}` text, so the bound is the display's.
+  const error = `invalid: ${"x".repeat(1000)}`;
+  const result = await refusal(400, { error });
+  expect(result).toMatchObject({ reason: error });
+  expect(relayRefusal(result)).toBe(`X${"x".repeat(255)}`);
+});
+it("reads a 401 sign-in refusal as the relay's words, clipped, never as a refusal of the write", async () => {
+  // NIP-FI's missing-evidence denial on an HTTP publish.
+  const error = "auth-required: authentication required";
+  const result = await refusal(401, { error });
+  expect(result).toMatchObject({ message: error, reason: error });
+  expect(relayRefusal(result)).toBeUndefined();
+  expect(authRefusal(result)).toBe("Authentication required");
+  const long = await refusal(401, {
+    error: `auth-required: ${"x".repeat(1000)}`,
+  });
+  expect(authRefusal(long)).toBe(`X${"x".repeat(255)}`);
 });
 it("keeps the conflict refusal and the raw reason for classifying writers", async () => {
   const conflict = await refusal(409, { error: "invalid: whatever" });
@@ -564,9 +662,26 @@ it("requests relay thumbnails only for small media", async () => {
   expect(transport.media(original, "small")).toBe(
     `/api/relay/media?url=${encodeURIComponent(thumbnail)}`,
   );
+  for (const size of ["emoji", "medium", "large"] as const)
+    expect(transport.media(original, size)).toBe(
+      `/api/relay/media?url=${encodeURIComponent(`https://relay.test/media/${hash}.${size}.webp`)}`,
+    );
   expect(transport.media("https://images.example/avatar.png", "small")).toBe(
     "https://images.example/avatar.png",
   );
+});
+
+it("names the original beside a variant for the host's saved copies", () => {
+  const proxy = vi.fn((url: string) => url);
+  const original = `https://relay.test/media/${"1".repeat(64)}.gif`;
+  mediaUrl(original, proxy, "https://relay.test", "emoji", "c");
+  mediaUrl(original, proxy, "https://relay.test", "small", "c");
+  mediaUrl(original, proxy, "https://relay.test", undefined, "c");
+  expect(proxy.mock.calls).toEqual([
+    [original.replace(".gif", ".emoji.webp"), "c", original],
+    [original.replace(".gif", ".thumb.webp"), "c", undefined],
+    [original, "c", undefined],
+  ]);
 });
 
 it("loads the still image of a desktop animated avatar", async () => {
@@ -1052,3 +1167,176 @@ it("broker transport chunks /verify-signatures requests, exposes verifyStored, a
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   expect(verifySignal?.aborted).toBe(true);
 });
+
+it("verifies and cancels broker snapshots with the session signature check", async () => {
+  const relay = keypair();
+  const communityId = "11111111-1111-4111-8111-111111111111";
+  const events = Array.from({ length: 13 }, (_, index) =>
+    signed(key, {
+      kind: 30078,
+      content: `fixture-${index}`,
+      tags: [["d", `fixture-${String(index).padStart(3, "0")}`]],
+    }),
+  );
+  const envelope = (snapshotEvents: readonly unknown[]) => ({
+    read_state_snapshot: 1,
+    complete: true,
+    pubkey: key.pubkey,
+    community_id: communityId,
+    snapshot_id: "b".repeat(64),
+    events: snapshotEvents,
+  });
+  let queryReply: unknown = envelope(events);
+  const verifyCalls: { claims: unknown[] }[] = [];
+  let holdVerify = false;
+  let heldSignal: AbortSignal | null | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/session"))
+        return Response.json({
+          viewer: key.pubkey,
+          relayAuthor: relay.pubkey,
+          readStateCommunity: communityId,
+        });
+      if (url.endsWith("/query")) return Response.json(queryReply);
+      if (url.endsWith("/verify-signatures")) {
+        const claims = (JSON.parse(String(init?.body)) as { claims: unknown[] })
+          .claims;
+        verifyCalls.push({ claims });
+        if (holdVerify) {
+          heldSignal = init?.signal;
+          return new Promise<Response>((_resolve, reject) => {
+            heldSignal?.addEventListener("abort", () =>
+              reject(heldSignal?.reason),
+            );
+          });
+        }
+        return Response.json(nativeSignatureChecks({ claims }));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }),
+  );
+  const transport = await connectBrokerTransport();
+  assert.exists(transport.readStateSnapshot);
+  const signal = new AbortController().signal;
+  const accepted = await transport.readStateSnapshot(
+    signal,
+    "synthetic",
+    "foreground",
+  );
+  expect(accepted.map((event) => event.id)).toEqual(
+    events.map((event) => event.id),
+  );
+  expect(verifyCalls).toHaveLength(1);
+  expect(verifyCalls[0]?.claims).toHaveLength(events.length);
+
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-warm", "foreground"),
+  ).resolves.toHaveLength(events.length);
+  expect(verifyCalls).toHaveLength(1);
+
+  const first = events[0];
+  assert.exists(first);
+  queryReply = envelope([{ ...first, sig: "0".repeat(128) }]);
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-invalid", "foreground"),
+  ).rejects.toThrow("Relay supplied a malformed or invalidly signed event");
+
+  const foreign = signed(relay, {
+    kind: 30078,
+    content: "fictional foreign principal",
+    tags: [["d", "fixture-foreign"]],
+  });
+  queryReply = envelope([foreign]);
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-scope", "foreground"),
+  ).rejects.toThrow("Snapshot contains another principal or kind");
+
+  holdVerify = true;
+  queryReply = envelope([
+    signed(key, { kind: 30078, content: "held", tags: [["d", "held"]] }),
+  ]);
+  const cancel = new AbortController();
+  const pending = transport.readStateSnapshot(
+    cancel.signal,
+    "synthetic-cancel",
+    "foreground",
+  );
+  await vi.waitFor(() => expect(heldSignal).toBeDefined());
+  cancel.abort(new DOMException("Read cancelled", "AbortError"));
+  expect(heldSignal?.aborted).toBe(true);
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+});
+it("accepts a large answer within the read deadline on a busy page", async () => {
+  const events = Array.from({ length: 1400 }, (_, index) =>
+    unsigned(key, { kind: 7, content: `${index}`, tags: [] }),
+  );
+  const transport = await connectSignedTransport(
+    hostSigner(
+      key,
+      async () => Response.json(events),
+      async (claims) => claims.map(() => true),
+    ),
+    "https://busy-page.test",
+    "relay",
+  );
+  const { reader, dispose } = createRelayReader(transport);
+  vi.useFakeTimers();
+  // Every turn the page gives back costs 100 ms of its other work.
+  const turn = vi
+    .spyOn(yielding, "yieldToHost")
+    .mockImplementation(
+      () => new Promise<void>((resolve) => setTimeout(resolve, 100)),
+    );
+  try {
+    const [found] = await Promise.all([
+      reader.read([{ kinds: [7], limit: 500 }]),
+      vi.advanceTimersByTimeAsync(RELAY_READ_TIMEOUT_MS),
+    ]);
+    expect(found).toHaveLength(events.length);
+  } finally {
+    turn.mockRestore();
+    vi.useRealTimers();
+    dispose();
+  }
+});
+
+it.each([0.5, 0.75])(
+  "gives the page a turn about every 8 ms of checking, at %s ms an event",
+  async (cost) => {
+    let clock = 0;
+    let sliceStarted = 0;
+    let longest = 0;
+    const endSlice = () => {
+      longest = Math.max(longest, clock - sliceStarted);
+      sliceStarted = clock;
+    };
+    const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const turn = vi
+      .spyOn(yielding, "yieldToHost")
+      .mockImplementation(async () => endSlice());
+    const events = Array.from({ length: 600 }, (_, index) =>
+      unsigned(key, { kind: 7, content: `${index}`, tags: [] }),
+    );
+    const verify = createEventVerifier(async (claims) =>
+      claims.map(() => true),
+    );
+    try {
+      await parseEvents(events, {
+        ...verify,
+        prepare: (raw) => {
+          clock += cost;
+          return verify.prepare(raw);
+        },
+      });
+      endSlice();
+      // Often enough for typing, but not so often that a busy page stalls the read.
+      expect(longest).toBeLessThanOrEqual(12);
+      expect(turn.mock.calls.length).toBeLessThanOrEqual(clock / 8);
+    } finally {
+      turn.mockRestore();
+      now.mockRestore();
+    }
+  },
+);

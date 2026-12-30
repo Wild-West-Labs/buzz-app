@@ -1,20 +1,23 @@
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
-import react from "@vitejs/plugin-react";
-import { fileURLToPath } from "node:url";
+import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 import { scrollDownTo, settle, walkRows } from "./timeline.mjs";
 
 // Opens the fixture's thread again at the height that leaves its newest
-// replies overflowing their reader by `overflow` px, in a window that holds it.
+// replies and root overflowing their reader by `overflow` px, in a window that
+// holds it. A root held until the oldest reply loads counts at full height.
 async function reopen(page, overflow) {
   const { top, height } = await page
     .getByRole("region", { name: "Thread messages" })
     .evaluate((el) => {
       const thread = el.closest("aside").getBoundingClientRect();
+      const held = el.querySelector("[data-held-root]");
       return {
         top: thread.top + window.scrollY,
-        height: thread.height - el.clientHeight + el.scrollHeight,
+        height:
+          thread.height -
+          el.clientHeight +
+          el.scrollHeight +
+          (held ? held.scrollHeight - held.clientHeight : 0),
       };
     });
   await page.setViewportSize({
@@ -46,19 +49,8 @@ async function opened(page, history) {
 test("reconnect repair failure keeps retry reachable at the newest replies", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const history = page.getByRole("region", { name: "Thread messages" });
     await opened(page, history);
     await expect
@@ -129,26 +121,14 @@ test("reconnect repair failure keeps retry reachable at the newest replies", asy
     await page
       .evaluate(() => window.messagesFixture.releaseReconnectRepair())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("stream-drop cancellation shows only a reconnecting indicator and recovers on reconnect without user action", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const history = page.getByRole("region", { name: "Thread messages" });
     const replies = history.locator("ol [data-message-id]");
     await expect(replies).toHaveCount(10);
@@ -181,26 +161,14 @@ test("stream-drop cancellation shows only a reconnecting indicator and recovers 
     await page
       .evaluate(() => window.messagesFixture.releaseReconnectRepair())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("older-page retry repeats the failed continuation at the scrollback cue", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const history = page.getByRole("region", { name: "Thread messages" });
     await opened(page, history);
     await history.hover();
@@ -266,7 +234,6 @@ test("older-page retry repeats the failed continuation at the scrollback cue", a
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
@@ -275,17 +242,8 @@ test("older-page retry repeats the failed continuation at the scrollback cue", a
 test("older-page loading adds no row or layout shift while the request is held, and a page that leaves its reader at the latest reply keeps them following", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
-    const url = `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`;
+    const url = `/tests/fixtures/messages.html?threadWindow=1`;
     const viewport = page.viewportSize();
     await page.goto(url);
     const history = page.getByRole("region", { name: "Thread messages" });
@@ -316,6 +274,16 @@ test("older-page loading adds no row or layout shift while the request is held, 
     await page.evaluate(() => document.fonts.ready);
     const oldest = reply(history, 243);
     await expect(oldest).toBeInViewport();
+    // The fixture's root is taller than the reader, but held it takes one
+    // loading row above the oldest reply.
+    expect(
+      await oldest.evaluate(
+        (el, port) =>
+          el.closest("[data-message-id]").getBoundingClientRect().top -
+          port.getBoundingClientRect().top,
+        await history.elementHandle(),
+      ),
+    ).toBeLessThan(48);
     const layout = async () => ({
       height: await history.evaluate((el) => el.scrollHeight),
       top: await oldest.evaluate((el) => el.getBoundingClientRect().top),
@@ -400,27 +368,15 @@ test("older-page loading adds no row or layout shift while the request is held, 
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("newest window positions immediately; scrollback holds the visible reply in place and live following", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   const errors = watchPageErrors(page);
   try {
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
-    );
+    await page.goto(`/tests/fixtures/messages.html?threadWindow=1`);
     const panel = page.getByRole("complementary", {
       name: "Thread",
       exact: true,
@@ -543,25 +499,15 @@ test("newest window positions immediately; scrollback holds the visible reply in
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
 test("older-page retry reparents a visible reply under its late parent", async ({
   page,
 }) => {
-  const server = await createServer({
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    configFile: false,
-    envFile: false,
-    plugins: [react()],
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
   try {
     await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&failOlderPages=2`,
+      `/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&failOlderPages=2`,
     );
     const history = page.getByRole("region", { name: "Thread messages" });
     const child = history.getByText("Nested window child", { exact: true });
@@ -607,7 +553,6 @@ test("older-page retry reparents a visible reply under its late parent", async (
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
       .catch(() => {});
-    await server.close();
   }
 });
 
@@ -615,25 +560,36 @@ for (const reading of [false, true, "exact"])
   test(`a thread shows its first page while it reads the page that holds a loaded reply's parent, then nests the reply ${reading === "exact" ? "where a link to it opened it" : reading ? "where it is read" : "behind the newest reply"}`, async ({
     page,
   }) => {
-    const server = await createServer({
-      root: fileURLToPath(new URL("../../", import.meta.url)),
-      configFile: false,
-      envFile: false,
-      plugins: [react()],
-      logLevel: "error",
-      server: { host: "127.0.0.1", port: 0, strictPort: false },
-    });
-    await server.listen();
     try {
       // Short enough that the opened reply is not also the latest reading.
       if (reading === "exact")
         await page.setViewportSize({ width: 1280, height: 560 });
-      await page.goto(
-        `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&holdOlderPage=1${reading === "exact" ? "&exactChild=1" : ""}`,
-      );
+      const url = `/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&holdOlderPage=1${reading === "exact" ? "&exactChild=1" : ""}`;
+      await page.goto(url);
       const history = page.getByRole("region", { name: "Thread messages" });
       const child = history.getByText("Nested window child", { exact: true });
       const newest = history.getByText("First root reply 302", { exact: true });
+      if (reading === true) {
+        // Open again just short enough that the child is the first row shown
+        // at the newest reply, with room to scroll up to it.
+        await expect(history).not.toHaveAttribute("data-positioning");
+        const height = await child.evaluate((el) => {
+          const row = el.closest("[data-message-id]");
+          const scroller = row.closest('[aria-label="Thread messages"]');
+          const range =
+            row.getBoundingClientRect().bottom -
+            scroller.getBoundingClientRect().top +
+            scroller.scrollTop -
+            8;
+          return (
+            scroller.closest("aside").getBoundingClientRect().height -
+            scroller.clientHeight +
+            scroller.scrollHeight -
+            range
+          );
+        });
+        await page.goto(`${url}&threadHeight=${Math.round(height)}`);
+      }
       // Whoever reads the child keeps it where it is; otherwise the newest
       // reply stays put.
       const held = reading ? child : newest;
@@ -647,7 +603,9 @@ for (const reading of [false, true, "exact"])
         )
         .toBe(2);
       await expect(history).not.toHaveAttribute("data-positioning");
-      await expect(held).toBeInViewport({ ratio: 1 });
+      await expect(reading === "exact" ? child : newest).toBeInViewport({
+        ratio: 1,
+      });
       await expect(child).toBeVisible();
       await expect(
         history.getByText("Earlier reply unavailable in loaded history."),
@@ -655,7 +613,7 @@ for (const reading of [false, true, "exact"])
       if (reading === true) {
         // The reader leaves the newest reply for the child.
         await history.evaluate((el) => {
-          el.scrollTop -= 120;
+          el.scrollTop = 0;
         });
       }
       if (reading) {
@@ -684,6 +642,221 @@ for (const reading of [false, true, "exact"])
       await page
         .evaluate(() => window.messagesFixture.releaseOlderPage())
         .catch(() => {});
-      await server.close();
     }
   });
+
+const mac = process.platform === "darwin";
+const jumpKeys = mac ? ["Home", "Meta+ArrowUp"] : ["Home"];
+for (const gesture of ["fling", "scrollbar", ...jumpKeys])
+  test(
+    gesture === "fling"
+      ? "a fling reaching the old top during a prepend keeps the page seam in view"
+      : `${gesture} during a prepend reaches the new top`,
+    async ({ page, browserName }) => {
+      await page.goto("/tests/fixtures/messages.html?threadWindow=1");
+      const history = page.getByRole("region", { name: "Thread messages" });
+      await opened(page, history);
+      await reopen(page, 40);
+      const nativeDrag =
+        gesture === "scrollbar" && browserName === "webkit" && mac;
+      // Give Mac WebKit a real, hittable thumb even with overlay scrollbars.
+      if (nativeDrag)
+        await page.addStyleTag({
+          content: `
+            [aria-label="Thread messages"] { scrollbar-width: auto !important; scrollbar-color: auto !important; }
+            [aria-label="Thread messages"]::-webkit-scrollbar { width: 16px; }
+          `,
+        });
+      await expect.poll(() => asked(page)).toBe(2);
+      await expect(reply(history, 302)).toBeInViewport();
+      await history.evaluate((pane) => {
+        window.messagesFixture.holdOlderPage();
+        pane.scrollTop = 0;
+        pane.dispatchEvent(
+          new WheelEvent("wheel", { bubbles: true, deltaY: -1 }),
+        );
+      });
+      await expect.poll(() => asked(page)).toBe(3);
+      await expect(reply(history, 243)).toBeInViewport();
+
+      await page.evaluate(() => document.fonts.ready);
+      await history.focus();
+      await settle(page, history);
+      // Start just below the page seam. Model the compositor step separately
+      // from wheel dispatch so both engines deliver the same clamped distance.
+      const grip = await history.evaluate(async (pane) => {
+        const frame = () => new Promise(requestAnimationFrame);
+        const byId = (id) => pane.querySelector(`[data-message-id="${id}"]`);
+        const fixture = window.messagesFixture;
+        const ids = fixture.replyIds(fixture.report.rootId);
+        const anchor = byId(ids.at(-53));
+        const y = () => anchor.getBoundingClientRect().top;
+        pane.scrollTop = y() - pane.getBoundingClientRect().top;
+        await frame();
+        await frame();
+        const rect = pane.getBoundingClientRect();
+        const width = pane.offsetWidth - pane.clientWidth;
+        const thumb = (top) =>
+          rect.top +
+          ((top + pane.clientHeight / 2) * pane.clientHeight) /
+            pane.scrollHeight;
+        return {
+          width,
+          x: rect.right - width / 2,
+          y: thumb(pane.scrollTop),
+          // Close enough to the top that the deferred page is applied.
+          edge: thumb(50),
+          top: rect.top,
+        };
+      });
+      if (nativeDrag) {
+        expect(grip.width).toBeGreaterThan(0);
+        await page.mouse.move(grip.x, grip.y);
+        await page.mouse.down();
+      }
+      const action = nativeDrag ? "native drag" : gesture;
+      const drift = await history.evaluate(async (pane, gesture) => {
+        const frame = () => new Promise(requestAnimationFrame);
+        const fixture = window.messagesFixture;
+        const ids = fixture.replyIds(fixture.report.rootId);
+        const byId = (id) => pane.querySelector(`[data-message-id="${id}"]`);
+        const anchor = byId(ids.at(-53));
+        const y = () => anchor.getBoundingClientRect().top;
+        const step = pane.scrollTop;
+        const expected = y();
+        const samples = [];
+        const wheel = () => {
+          const event = new WheelEvent("wheel", {
+            bubbles: true,
+            cancelable: true,
+            deltaY: -step,
+          });
+          // WebKit can start its own scroll for a synthetic wheel. Apply the
+          // whole step below, independently of the speed of the relay.
+          event.preventDefault();
+          pane.dispatchEvent(event);
+        };
+        const pointer = (type) =>
+          pane.dispatchEvent(
+            new PointerEvent(type, {
+              pointerId: 1,
+              pointerType: "mouse",
+              isPrimary: true,
+              button: 0,
+              buttons: type === "pointerdown" ? 1 : 0,
+              bubbles: true,
+            }),
+          );
+        if (gesture === "scrollbar") {
+          pointer("pointerdown");
+          // An arrow key must not end the drag.
+          pane.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+        } else if (gesture !== "native drag") wheel();
+        fixture.releaseOlderPage();
+        do {
+          await frame();
+          samples.push(y() - expected);
+        } while (!byId(ids.at(-61)) && samples.length < 60);
+        if (!byId(ids.at(-61))) throw new Error("Older page did not arrive");
+        fixture.holdOlderPage();
+        if (gesture === "scrollbar") {
+          // Release before the browser delivers the scroll event.
+          pane.scrollTop = 0;
+          pointer("pointerup");
+        } else if (gesture === "fling") {
+          // Rows that measure after the step would apply the page for it.
+          for (let i = 0; i < 12; i++) {
+            wheel();
+            await frame();
+          }
+          pane.scrollTop -= step;
+        } else return samples;
+        for (let i = 0; i < 3; i++) {
+          await frame();
+          samples.push(
+            gesture === "fling" ? y() - expected - step : pane.scrollTop,
+          );
+        }
+        return samples;
+      }, action);
+      // Setting scrollTop directly misses an interrupted native drag or key.
+      if (nativeDrag) {
+        const top = () => history.evaluate((pane) => pane.scrollTop);
+        try {
+          // The page is applied under the held thumb, which must keep its grip.
+          const before = await top();
+          await page.mouse.move(grip.x, grip.edge, { steps: 4 });
+          await expect.poll(top).toBeGreaterThan(before);
+          await page.mouse.move(grip.x, grip.top + 1, { steps: 12 });
+        } finally {
+          // A fast release can precede the last native scroll event.
+          await page.mouse.up();
+        }
+      } else if (jumpKeys.includes(gesture)) {
+        await page.keyboard.press(gesture);
+      }
+      if (nativeDrag || jumpKeys.includes(gesture)) {
+        await expect
+          .poll(() => history.evaluate((p) => p.scrollTop))
+          .toBeLessThan(2);
+      }
+      expect(
+        Math.max(...drift.map(Math.abs)),
+        JSON.stringify(drift),
+      ).toBeLessThan(2);
+      if (gesture === "fling") {
+        await expect(reply(history, 242)).toBeInViewport();
+        await expect(reply(history, 243)).toBeInViewport();
+      }
+      if (gesture !== "Home") return;
+      // The next page lands before the jump settles, while a selection keeps
+      // the old top reply mounted. The reader stays at the new top, or at the
+      // place a smaller step then took them to.
+      const top = () => history.evaluate((pane) => pane.scrollTop);
+      const height = () => history.evaluate((pane) => pane.scrollHeight);
+      const pointer = (type) =>
+        history.dispatchEvent(type, {
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+          button: 0,
+        });
+      let pages = 4;
+      for (const step of [undefined, "ArrowDown"]) {
+        await settle(page, history);
+        // The first reply can lose its author line. The second keeps its size.
+        const second = await history.evaluate((pane, step) => {
+          const rows = pane.querySelectorAll("ol [data-message-id]");
+          if (step) getSelection().removeAllRanges();
+          else getSelection().selectAllChildren(rows[0].querySelector("p"));
+          return rows[1].dataset.messageId;
+        }, step);
+        const row = history.locator(`[data-message-id="${second}"]`);
+        const before = await height();
+        await pointer("pointerdown");
+        await page.keyboard.press("Home");
+        if (step) {
+          // WebKit may not scroll at all for a key released at once.
+          await history.dispatchEvent("keydown", { key: step });
+          await history.evaluate((pane) => {
+            pane.scrollTop = 40;
+          });
+          await settle(page, history);
+        }
+        await expect.poll(() => asked(page)).toBe(pages++);
+        const place = (await row.boundingBox()).y;
+        await page.evaluate(() => window.messagesFixture.releaseOlderPage());
+        await expect.poll(height).toBeGreaterThan(before + 1000);
+        await page.evaluate(() => window.messagesFixture.holdOlderPage());
+        await pointer("pointerup");
+        // Outlasts the 150ms of quiet that ends the jump.
+        await settle(page, history);
+        if (step) {
+          await expect(row).toBeInViewport();
+          expect(Math.abs((await row.boundingBox()).y - place)).toBeLessThan(2);
+        } else expect(await top()).toBeLessThan(2);
+      }
+    },
+  );

@@ -1,3 +1,4 @@
+import { heldAnimations, trackAnimations } from "./animations.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import {
@@ -5,6 +6,8 @@ import {
   moreActionsButton,
   openPage,
   openSortMenu,
+  routeSidebarSign,
+  waitForSidebarSave,
 } from "./navigation.mjs";
 
 /** A card's Sort choices, in its ••• menu's open Sort submenu. */
@@ -29,7 +32,7 @@ test.describe("section sort persistence", () => {
   test("section sort applies immediately, rolls back on failure, and persists retry independently", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     await page.addInitScript(() =>
       localStorage.setItem("buzz-appearance.v1", "dark"),
     );
@@ -69,10 +72,6 @@ test.describe("section sort persistence", () => {
       await sortChoices(page, "Team");
       await expect(channels.locator("details")).toHaveAttribute("open", "");
     }
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-sort-alpha.png"),
-      clip: { x: 0, y: 0, width: 540, height: 460 },
-    });
     await openSort();
     const menu = popup;
     await expect(
@@ -85,17 +84,21 @@ test.describe("section sort persistence", () => {
     const requestStarted = new Promise((resolve) => {
       started = resolve;
     });
-    await page.route("**/sidebar-sort", async (route) => {
-      started();
-      await held;
-      app.report.sidebarSortFailures ??= [];
-      app.report.sidebarSortFailures.push(route.request().url());
-      await route.fulfill({
-        status: 502,
-        contentType: "application/json",
-        body: JSON.stringify({ error: "sort save failed" }),
-      });
-    });
+    const stopSortFailure = await routeSidebarSign(
+      page,
+      "channel-workspace-sort",
+      async (route) => {
+        started();
+        await held;
+        app.report.sidebarSortFailures ??= [];
+        app.report.sidebarSortFailures.push(route.request().url());
+        await route.fulfill({
+          status: 502,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "sort save failed" }),
+        });
+      },
+    );
     try {
       await menu.getByRole("menuitemradio", { name: "Recent" }).click();
       await requestStarted;
@@ -122,7 +125,7 @@ test.describe("section sort persistence", () => {
       .filter({ hasText: "Couldn’t save the sort order for Team" });
     await expect(error).toContainText("Relay request failed (502)");
     await expect.poll(order).toEqual(alphaOrder);
-    await page.unroute("**/sidebar-sort");
+    await stopSortFailure();
     // Error ownership is session-scoped, not coupled to the dismissed menu/page.
     await page
       .getByRole("navigation", { name: "Pages", exact: true })
@@ -135,7 +138,7 @@ test.describe("section sort persistence", () => {
     await expect(sidebar).toBeVisible();
     await expect(error).toBeVisible();
     async function confirmedSort(action) {
-      const response = page.waitForResponse("**/sidebar-sort");
+      const response = waitForSidebarSave(page, "channel-workspace-sort");
       await action();
       expect((await response).ok()).toBe(true);
       await (await response).finished();
@@ -156,7 +159,7 @@ test.describe("section sort persistence", () => {
     const cedar = channels.locator('[data-channel-id="cedar"]');
     await cedar.click({ button: "right" });
     const rowMenu = page.getByRole("menu", { name: "Actions for Cedar" });
-    const muted = page.waitForResponse("**/sidebar-mute");
+    const muted = waitForSidebarSave(page, "channel-mutes");
     await rowMenu.getByRole("menuitem", { name: "Mute", exact: true }).click();
     expect((await muted).ok()).toBe(true);
     await (await muted).finished();
@@ -168,10 +171,6 @@ test.describe("section sort persistence", () => {
       menu.getByRole("menuitemradio", { name: "Recent" }),
     ).toHaveAttribute("aria-checked", "true");
     await expect(popup).toHaveCSS("opacity", "1");
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-sort-menu.png"),
-      clip: { x: 0, y: 0, width: 540, height: 460 },
-    });
     const box = await popup.boundingBox(),
       viewport = page.viewportSize();
     expect(box.x).toBeGreaterThanOrEqual(0);
@@ -275,7 +274,7 @@ test.describe("activity read failures", () => {
     }
     async function setSort(mode) {
       await openSort();
-      const saved = page.waitForResponse("**/sidebar-sort");
+      const saved = waitForSidebarSave(page, "channel-workspace-sort");
       await menu.getByRole("menuitemradio", { name: mode }).click();
       const response = await saved;
       expect(response.ok()).toBe(true);
@@ -354,7 +353,7 @@ test.describe("cold sidebar presentation", () => {
   test("reveals saved placement and Recent together without blocking the conversation", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     let releasePreferences, releaseActivity;
     const preferences = new Promise((resolve) => {
       releasePreferences = resolve;
@@ -378,7 +377,7 @@ test.describe("cold sidebar presentation", () => {
     await page.addInitScript(() =>
       localStorage.setItem("buzz-appearance.v1", "dark"),
     );
-    await page.route("**/sidebar-preferences", async (route) => {
+    await page.route("**/sidebar-decode", async (route) => {
       const response = await route.fetch();
       preferencesStarted();
       await preferences;
@@ -406,10 +405,6 @@ test.describe("cold sidebar presentation", () => {
       await expect(
         page.getByRole("textbox", { name: "Message #Alpha", exact: true }),
       ).toBeVisible();
-      await page.screenshot({
-        path: testInfo.outputPath("sidebar-cold-loading.png"),
-        clip: { x: 0, y: 0, width: 540, height: 460 },
-      });
       releasePreferences();
       await ordering;
       await expect(sidebar.locator("[data-channel-id]")).toHaveCount(0);
@@ -429,15 +424,11 @@ test.describe("cold sidebar presentation", () => {
         ),
       ).toBeVisible();
       await expect(sidebar.getByRole("status")).toHaveCount(0);
-      await page.screenshot({
-        path: testInfo.outputPath("sidebar-cold-revealed.png"),
-        clip: { x: 0, y: 0, width: 540, height: 460 },
-      });
     } finally {
       releasePreferences();
       releaseActivity();
       // Remove the gates before resumed timers can start a fresh intercepted read.
-      await page.unroute("**/sidebar-preferences");
+      await page.unroute("**/sidebar-decode");
       await page.unroute("**/channel-activity");
       await page.clock.resume();
     }
@@ -455,6 +446,9 @@ test.describe("sorting with lifecycle visibility", () => {
     page,
     app,
   }) => {
+    await trackAnimations(page);
+    // With motion on, so the motion the check below counts runs.
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.goto(app.origin);
     const sidebar = page.getByRole("navigation", {
       name: "Subscribed channels",
@@ -507,6 +501,9 @@ test.describe("sorting with lifecycle visibility", () => {
     await expect(hide).toHaveCount(0);
     await expect(dm).toHaveCount(0);
     await expect.poll(ids).toEqual(["willow", "maple", "cedar"]);
+    // A removed row's motion must not keep the row in memory.
+    await expect.poll(() => heldAnimations(page)).toBe(0);
+    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.reload();
     await expect.poll(ids).toEqual(["willow", "maple", "cedar"]);
     await expect(page).toHaveURL(conversationUrl);

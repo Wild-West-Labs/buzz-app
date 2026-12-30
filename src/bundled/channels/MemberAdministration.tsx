@@ -39,13 +39,17 @@ import {
 import { DotsThreeIcon } from "../../shared/design-system/icons";
 import styles from "./ChannelMembersDialog.module.css";
 
-export function memberAccessLabel(role: MemberChange["expectedRole"]) {
+export function memberAccessLabel(
+  role: MemberChange["expectedRole"] | "co-owner",
+) {
   return {
     owner: "Owner",
+    "co-owner": "Owner",
     admin: "Admin",
     member: "Participating",
     bot: "Participating",
     guest: "Viewing only",
+    writer: "Posting only",
     unknown: "Unconfirmed access",
     none: "No access",
     absent: "No access",
@@ -269,6 +273,7 @@ export function MemberRow({
   onSendMessage,
   messagePending,
   place,
+  canGrantWriter = false,
   invitationAction,
   highlight,
   children,
@@ -289,6 +294,8 @@ export function MemberRow({
   messagePending?: boolean | undefined;
   /** Names the conversation in actions: Remove from chat or channel. */
   place: "chat" | "channel" | "DM";
+  /** Writer is for integrations: offered only to agents, and never by hosts that manage their own roles. */
+  canGrantWriter?: boolean | undefined;
   invitationAction?: ReactNode;
   /** The search highlight, for rows a picker can choose with Enter. */
   highlight?:
@@ -321,6 +328,7 @@ export function MemberRow({
     ? editableMemberRoles.filter(
         (next) =>
           next !== currentAccess &&
+          (next !== "writer" || canGrantWriter) &&
           canSetMemberRole(
             state.authority,
             session.viewer ?? "",

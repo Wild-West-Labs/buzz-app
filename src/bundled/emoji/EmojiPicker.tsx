@@ -8,6 +8,7 @@ import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
   type RefObject,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -38,7 +39,7 @@ import { GifPicker } from "./GifPicker";
 import type { EmojiSearchSelection } from "./emoji-mart";
 import { PREVIEW_ACTION_SLOT, type AddEmoji } from "./add-emoji";
 import { SKIN_TONE_SLOT, defaultSkinTone, toneHand } from "./skin-tone";
-import { rootFontSize, spaciousGrid } from "./picker-layout";
+import { composerAnchor, rootFontSize, spaciousGrid } from "./picker-layout";
 const NO_ADD_EMOJI = {
   snapshot: () => undefined,
   subscribe: () => () => {},
@@ -81,6 +82,21 @@ function tokenPx(
 }
 const NO_ENTRIES: readonly CustomEmoji[] = [];
 
+let pickerModule: Promise<typeof import("./emoji-mart")> | undefined;
+function loadPicker() {
+  pickerModule ??= import("./emoji-mart").catch((error: unknown) => {
+    pickerModule = undefined;
+    throw error;
+  });
+  return pickerModule;
+}
+
+/** Fetch the lazy module on the trigger, not when opening a conversation.
+ * A click still owns retries and reporting a failure. */
+export function preloadEmojiPicker() {
+  void loadPicker().catch(() => {});
+}
+
 /** Reusable composer picker; data/signing remain owned by the community session. */
 export function EmojiPicker({
   session,
@@ -90,6 +106,7 @@ export function EmojiPicker({
   reaction = false,
   gifRequests = relayGifRequests,
   externalTrigger,
+  startOn = "emoji",
   gifShortcut,
   addEmoji = NO_ADD_EMOJI,
 }: {
@@ -102,27 +119,32 @@ export function EmojiPicker({
   insert(value: string): unknown;
   reaction?: boolean;
   gifRequests?: GifRequests | undefined;
+  /** The tab it opens on, as the GIF shortcut opens it on GIFs. */
+  startOn?: "emoji" | "gifs";
   externalTrigger?: {
-    ref: RefObject<HTMLButtonElement | null>;
+    ref: RefObject<HTMLElement | null>;
     /** Form pickers can anchor to the complete field without changing toolbar defaults. */
     anchor?: RefObject<HTMLDivElement | null>;
     side?: "top" | "bottom";
     remove?: (() => void) | undefined;
     id: string;
     close(): void;
-    finalFocus(): HTMLButtonElement | false;
+    finalFocus(): HTMLElement | false;
   };
 }) {
   const active = useConversationPresentation();
   const [colorMode, setColorMode] = useState<"light" | "dark">();
   const [open, setOpen] = useState(!!externalTrigger);
-  const [tab, setTab] = useState<"emoji" | "gifs">("emoji");
+  const [tab, setTab] = useState<"emoji" | "gifs">(startOn);
   const [gifAvailability, setGifAvailability] = useState<{
     community: string;
     supported: boolean | undefined;
     error?: string;
   }>();
-  const [gifDiscoveryRequested, setGifDiscoveryRequested] = useState(false);
+  // Opened from elsewhere, no button of its own is hovered or pressed to ask.
+  const [gifDiscoveryRequested, setGifDiscoveryRequested] = useState(
+    !!externalTrigger && !reaction,
+  );
   const [{ perLine, availableWidth, scale, emojiSize, slot }, setLayout] =
     useState({
       perLine: 0,
@@ -145,6 +167,13 @@ export function EmojiPicker({
   const [attempt, retry] = useState(0);
   const trigger = useRef<HTMLButtonElement>(null);
   const controls = useRef<HTMLFieldSetElement>(null);
+  // The composer the picker serves. Opened from a menu, the picker renders in
+  // that menu's layer, so the form is found from the control it opened from.
+  const origin = externalTrigger?.ref ?? controls;
+  const composerForm = useCallback(
+    () => origin.current?.closest("form"),
+    [origin],
+  );
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   // Mart's element; its light-DOM children render through the preview slot.
   const [mart, setMart] = useState<HTMLElement | null>(null);
@@ -194,7 +223,7 @@ export function EmojiPicker({
     // may be narrower and are not its available width.
     const container = reaction
       ? document.documentElement
-      : (controls.current?.closest("form") ?? controls.current?.offsetParent);
+      : (composerForm() ?? controls.current?.offsetParent);
     if (!open || disabled || !(container instanceof HTMLElement)) return;
     const root = document.documentElement;
     const resize = () => {
@@ -231,9 +260,9 @@ export function EmojiPicker({
       observer.disconnect();
       appearance.disconnect();
     };
-  }, [open, disabled, reaction]);
+  }, [open, disabled, reaction, composerForm]);
   useEffect(() => {
-    const form = controls.current?.closest("form");
+    const form = composerForm();
     if (!form || reaction || disabled || !community || !active) return;
     const open = () => {
       accepted.current = false;
@@ -270,7 +299,7 @@ export function EmojiPicker({
       form.removeEventListener("keydown", openGifs, true);
       bindings.dispose();
     };
-  }, [community, disabled, reaction, active, gifShortcut]);
+  }, [community, disabled, reaction, active, gifShortcut, composerForm]);
   useEffect(() => {
     if (
       !community ||
@@ -307,7 +336,7 @@ export function EmojiPicker({
     let dispose: (() => void) | undefined;
     setError(undefined);
     // Keep the Unicode dataset and search work out of startup/channel opening.
-    void import("./emoji-mart")
+    void loadPicker()
       .then(({ mountEmojiMart }) => {
         if (cancelled) return;
         dispose = mountEmojiMart({
@@ -363,7 +392,7 @@ export function EmojiPicker({
   }, [
     open,
     disabled,
-    session,
+    session.media,
     scope,
     entries,
     attempt,
@@ -520,6 +549,10 @@ export function EmojiPicker({
       )}
     </div>
   );
+  const preparePicker = () => {
+    preloadEmojiPicker();
+    setGifDiscoveryRequested(true);
+  };
   const button = (
     <IconButton
       hint="familiar"
@@ -531,8 +564,8 @@ export function EmojiPicker({
       title={reaction ? "Add reaction" : "Emoji and GIFS"}
       aria-busy={(gifDiscoveryRequested && gifs === undefined) || undefined}
       disabled={disabled}
-      onPointerEnter={() => setGifDiscoveryRequested(true)}
-      onFocus={() => setGifDiscoveryRequested(true)}
+      onPointerEnter={preparePicker}
+      onFocus={preparePicker}
       icon={
         reaction ? (
           <SmileyPlusIcon size={18} aria-hidden="true" />
@@ -581,12 +614,18 @@ export function EmojiPicker({
         anchor={
           reaction
             ? (externalTrigger?.anchor ?? externalTrigger?.ref)
-            : () => controls.current?.closest("form") ?? trigger.current
+            : () => {
+                const form = composerForm();
+                const from = externalTrigger?.ref.current ?? trigger.current;
+                return form && from
+                  ? composerAnchor(form, from)
+                  : (form ?? from);
+              }
         }
         sideOffset={reaction ? 6 : 4}
         collisionPadding={16}
         collisionAvoidance={
-          externalTrigger?.anchor
+          externalTrigger?.anchor || (!reaction && externalTrigger)
             ? { side: "flip", align: "shift", fallbackAxisSide: "none" }
             : undefined
         }

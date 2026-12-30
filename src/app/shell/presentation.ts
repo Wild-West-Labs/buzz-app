@@ -10,6 +10,7 @@ import {
   RobotIcon,
   SendIcon,
   StorefrontIcon,
+  UsersIcon,
   WebhooksLogoIcon,
 } from "../../shared/design-system/icons/index";
 import type { RegisteredPage } from "../../features/pages/service";
@@ -31,6 +32,10 @@ const bundledOrder = [
   "buzz.reminders/reminders",
   "buzz.bestie/bestie",
 ];
+export function orderSearchablePages(pages: readonly RegisteredPage[]) {
+  return orderPages(pages.filter((page) => page.searchable !== false));
+}
+
 export function orderPages(pages: readonly RegisteredPage[]) {
   const rank = (page: RegisteredPage) => {
     const slot = bundledOrder.indexOf(page.key);
@@ -54,6 +59,7 @@ const bundledIcons = new Map<string, typeof BrowserIcon>([
   ["buzz.reminders/reminders", BookmarkIcon],
   ["buzz.agents/agents", RobotIcon],
   ["buzz.workflows/workflows", LightningIcon],
+  ["buzz.groups/groups", UsersIcon],
   ["buzz.relay-notes/notes", NoteIcon],
   ["buzz.docs/docs", NoteIcon],
   ["buzz.community-marketplace/marketplace", StorefrontIcon],

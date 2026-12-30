@@ -73,14 +73,15 @@ async function setup(
     | "public"
     | "solo"
     | "view-only-solo"
-    | "dm" = "private",
+    | "dm"
+    | "huddle" = "private",
   targetPicture?: string,
   targetProfiled = true,
   libraryAgent = false,
 ) {
   const solo = visibility === "solo" || visibility === "view-only-solo";
   const visibilityFlag =
-    visibility === "solo" || visibility === "dm"
+    visibility === "solo" || visibility === "dm" || visibility === "huddle"
       ? "private"
       : visibility === "view-only-solo"
         ? "public"
@@ -140,7 +141,12 @@ async function setup(
         [visibilityFlag],
         ...(solo ? [["t", "buzz.solo"]] : []),
         ...(visibility === "view-only-solo" ? [["join_role", "guest"]] : []),
-        ["name", "Design"],
+        ...(visibility === "huddle"
+          ? [
+              ["name", `huddle-${id.slice(0, 8)}`],
+              ["ttl", "3600"],
+            ]
+          : [["name", "Design"]]),
       ],
     }),
     signed(relay, {
@@ -393,6 +399,8 @@ it.each([
   ["admin", "guest", false],
   ["admin", "member", false],
   ["admin", "admin", false],
+  ["owner", "writer", true],
+  ["admin", "writer", true],
 ] as const)(
   "lets an %s add someone directly as %s from the split menu (Agent: %s)",
   async (actor, role, agent) => {
@@ -408,7 +416,9 @@ it.each([
             ? "View only Read messages and threads."
             : role === "member"
               ? "Participate Send messages, reply, and react."
-              : "Admin Manage this channel and its members.",
+              : role === "writer"
+                ? "Post only Send messages, reply, and react. Can't read the channel."
+                : "Admin Manage this channel and its members.",
       }),
     );
     const dialog = await screen.findByRole("dialog", { name: "Add member?" });
@@ -420,7 +430,9 @@ it.each([
           ? "Add with view-only access"
           : role === "member"
             ? "Add to participate"
-            : "Add as admin",
+            : role === "writer"
+              ? "Add with post-only access"
+              : "Add as admin",
     });
     await vi.waitFor(() => expect(add).toHaveFocus());
     await t.user.click(add);
@@ -450,9 +462,74 @@ it.each([
         ).not.toBeInTheDocument();
       else
         expect(row).toHaveTextContent(
-          role === "guest" ? "Viewing only" : "Admin",
+          role === "guest"
+            ? "Viewing only"
+            : role === "writer"
+              ? "Posting only"
+              : "Admin",
         );
     });
+  },
+);
+
+it("reports an addition from the split menu that the membership authority must decide as requested", async () => {
+  const t = await setup("owner", "absent", true);
+  await t.user.type(screen.getByRole("searchbox"), "Morgan");
+  await t.user.click(
+    await screen.findByRole("button", { name: /^Add Morgan .* as$/ }),
+  );
+  await t.user.click(
+    await screen.findByRole("menuitem", {
+      name: "Admin Manage this channel and its members.",
+    }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Add member?" });
+  let decide!: (receipt: string) => void;
+  t.publish.mockImplementationOnce(
+    (() =>
+      new Promise<string>((resolve) => {
+        decide = resolve;
+      })) as unknown as Parameters<typeof t.publish.mockImplementationOnce>[0],
+  );
+  await t.user.click(
+    within(dialog).getByRole("button", { name: "Add as admin" }),
+  );
+  await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
+  const regions = screen.getAllByRole("status");
+  decide("pending: waiting for the membership authority");
+  const text = await screen.findByText("Addition requested.");
+  expect(regions).toContain(text.closest('[role="status"]'));
+  expect(screen.queryByText("Role change requested.")).not.toBeInTheDocument();
+  expect(t.publish).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["an agent in an open channel", true, "public"],
+  ["a person in a private channel", false, "private"],
+] as const)(
+  "leaves post only out of the split menu for %s",
+  async (_, agent, visibility) => {
+    const t = await setup(
+      "owner",
+      "absent",
+      true,
+      undefined,
+      agent,
+      undefined,
+      false,
+      true,
+      undefined,
+      undefined,
+      visibility,
+    );
+    await t.user.type(screen.getByRole("searchbox"), "Morgan");
+    await t.user.click(
+      await screen.findByRole("button", { name: /^Add Morgan .* as$/ }),
+    );
+    await screen.findByRole("menuitem", { name: /^View only/ });
+    expect(
+      screen.queryByRole("menuitem", { name: /^Post only/ }),
+    ).not.toBeInTheDocument();
   },
 );
 
@@ -1137,6 +1214,50 @@ it.each(["agents", "filtered"] as const)(
     ).toHaveFocus();
   },
 );
+it("says a removal is requested when the membership authority must decide", async () => {
+  const t = await setup();
+  const dialog = await t.choose("Remove from channel");
+  await settledStep();
+  // NIP-MA: the relay stores the removal for the authority, not applies it.
+  let decide!: (receipt: string) => void;
+  t.publish.mockImplementationOnce(
+    (() =>
+      new Promise<string>((resolve) => {
+        decide = resolve;
+      })) as unknown as Parameters<typeof t.publish.mockImplementationOnce>[0],
+  );
+  await t.user.click(
+    within(dialog).getByRole("button", { name: "Remove member" }),
+  );
+  await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
+  // The live region that announces the result is in the page, empty, first.
+  const regions = screen.getAllByRole("status");
+  expect(screen.queryByText("Removal requested.")).not.toBeInTheDocument();
+  decide("pending: waiting for the membership authority");
+  const text = await screen.findByText("Removal requested.");
+  const receipt = required(text.closest('[role="status"]'));
+  expect(regions).toContain(receipt);
+  // The roster is unchanged, so the receipt must show wherever it is
+  // scrolled: above the scrolling list, never after its last row.
+  expect(memberData().contains(receipt)).toBe(false);
+  expect(
+    memberData().compareDocumentPosition(receipt) &
+      Node.DOCUMENT_POSITION_PRECEDING,
+  ).toBeTruthy();
+  expect(t.publish).toHaveBeenCalledOnce();
+  expect(actionsFor("Morgan")).toHaveFocus();
+  // The next change retires the receipt, so it never sits beside its failure.
+  t.publish.mockRejectedValueOnce(new PublishRejected("Permission changed"));
+  const again = await t.choose("Remove from channel");
+  await t.user.click(
+    within(again).getByRole("button", { name: "Remove member" }),
+  );
+  expect(await screen.findByText("Permission changed")).toHaveAttribute(
+    "role",
+    "alert",
+  );
+  expect(screen.queryByText("Removal requested.")).not.toBeInTheDocument();
+});
 it("keeps a focus move made while a removal is pending", async () => {
   const t = await setup();
   const dialog = await t.choose("Remove from channel");
@@ -1299,6 +1420,41 @@ it("confirms removal and removes only the confirmed roster entry", async () => {
   ).not.toBeInTheDocument();
   expect(t.session.channels.get?.(id)?.members).not.toContain(t.target.pubkey);
 });
+it.each([
+  ["an admin of a private channel", "admin", "private", true],
+  ["the owner of an open channel", "owner", "public", false],
+  ["a member of a private channel", "member", "private", false],
+  ["the owner of a Huddle room", "owner", "huddle", false],
+  ["an admin of a private channel, for a person", "admin", "private", false],
+] as const)(
+  "offers posting only to %s: %s",
+  async (name, actor, visibility, offered) => {
+    const t = await setup(
+      actor,
+      "member",
+      true,
+      undefined,
+      !name.endsWith("for a person"),
+      undefined,
+      false,
+      true,
+      undefined,
+      undefined,
+      visibility,
+    );
+    const row = required(screen.getByText("Morgan").closest("li"));
+    const actions = within(row).queryByRole("button", {
+      name: "Actions for Morgan",
+    });
+    if (actions) {
+      await t.user.click(actions);
+      await screen.findByRole("menu");
+    }
+    expect(
+      screen.queryByRole("menuitemradio", { name: "Posting only" }) !== null,
+    ).toBe(offered);
+  },
+);
 it.each(["member", "guest"])(
   "keeps the %s member directory usable without admin controls",
   async (actor) => {
@@ -1310,7 +1466,7 @@ it.each(["member", "guest"])(
     );
   },
 );
-it.each(["member", "bot", "admin", "guest"] as const)(
+it.each(["member", "bot", "admin", "guest", "writer"] as const)(
   "labels only exceptions in the %s row while retaining its checked role-menu choice",
   async (role) => {
     const t = await setup("owner", role, true, undefined, role === "bot");
@@ -1320,7 +1476,9 @@ it.each(["member", "bot", "admin", "guest"] as const)(
         ? "Participating"
         : role === "guest"
           ? "Viewing only"
-          : "Admin";
+          : role === "writer"
+            ? "Posting only"
+            : "Admin";
     const actions = within(row).getByRole("button", {
       name: "Actions for Morgan",
     });
@@ -1338,7 +1496,13 @@ it.each(["member", "bot", "admin", "guest"] as const)(
     await screen.findByRole("menuitem", { name: "Remove from channel" });
     expect(
       screen.getAllByRole("menuitemradio").map((item) => item.textContent),
-    ).toEqual(["Admin", "Participating", "Viewing only"]);
+    ).toEqual([
+      "Admin",
+      "Participating",
+      "Viewing only",
+      // Writer is offered only to agents (the bot row); a person who has it still sees it checked.
+      ...(role === "writer" || role === "bot" ? ["Posting only"] : []),
+    ]);
     expect(
       screen.getByRole("menuitemradio", { name: caption }),
     ).toHaveAttribute("aria-checked", "true");
@@ -2641,7 +2805,7 @@ it.each(["bot", "member"])(
       "own",
     );
     await screen.findByRole("button", {
-      name: "Open owner profile: Carl (you)",
+      name: "Your agent, open owner profile: Carl (you)",
     });
     await t.user.click(
       screen.getByRole("button", { name: /^Actions for Morgan$/ }),

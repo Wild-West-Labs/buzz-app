@@ -1,3 +1,12 @@
+import { useAvatarsStill } from "../../features/agents/PackedAgentAvatar";
+import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
+import { StillFrame } from "../../shared/design-system/ui/StillFrame";
+import { abbreviatedPublicKey } from "../../shared/identity/public-key";
+import { ProfileCopyField } from "./ProfilePublicMetadata";
+import { ProfileHeaderTime } from "../../features/profiles/ProfileHeaderTime";
+import { createPortal } from "react-dom";
+import { ProfileInfoBento } from "./ProfileInfoBento";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { historyPresentation } from "../../features/agents/history-presentation";
 import {
   profileHistoryActive,
@@ -6,14 +15,10 @@ import {
 } from "../../features/profiles/target";
 import { useProfileMessage } from "../../features/profiles/useProfileMessage";
 import {
-  otherVerifiedName,
-  verifiedLabel,
-} from "../../features/profiles/name-preference";
-import {
   AgentSaveState,
-  DiscardChanges,
   useAgentSaveReports,
 } from "../../features/agents/AgentSaveButton";
+import { DiscardChanges } from "../../shared/design-system/ui/DiscardChanges";
 import { AgentDetails } from "../agents/AgentDetails";
 import { AgentMessageButton } from "../agents/AgentMessageButton";
 import { useAgents } from "../../features/agents/react";
@@ -22,15 +27,11 @@ import {
   usePanelTabTitle,
 } from "../../features/panels/PanelWorkspace";
 import { useAgentOwnerEvidence } from "../../features/profiles/useAgentOwnerEvidence";
-import { StatusDisplay } from "../../features/user-status/StatusDisplay";
+import { ProfileStatusBubble } from "../../features/profiles/ProfileStatusBubble";
 import { StatusEditor } from "../../features/user-status/StatusEditor";
 import { useStatusEditor } from "../../features/user-status/useStatusEditor";
 import { useUserStatus } from "../../features/user-status/useUserStatus";
-import {
-  ProfileCopyField,
-  ProfilePublicMetadata,
-} from "./ProfilePublicMetadata";
-import { ProfileLocalTime } from "../../features/profiles/ProfileLocalTime";
+import { ProfilePublicMetadata } from "./ProfilePublicMetadata";
 import { relayOrigin } from "../../features/communities/destination";
 import type { Navigation } from "../../features/navigation/controller";
 import { ProfileChannels } from "./ProfileChannels";
@@ -39,18 +40,16 @@ import { usePresenceStatus } from "../../features/presence/react";
 import {
   useContext,
   useEffect,
-  useLayoutEffect,
+  useId,
   useMemo,
   useRef,
   useState,
+  useLayoutEffect,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { openFromPanel, PanelPane } from "../../features/panels/opening-pane";
-import {
-  CheckCircleIcon,
-  RobotIcon,
-} from "../../shared/design-system/icons/index";
+import { RobotIcon, XIcon } from "../../shared/design-system/icons/index";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { AgentAvatar } from "../../features/agents/AgentAvatar";
 import { TranscriptFocus } from "../../features/agents/ActivityTranscript";
@@ -72,19 +71,18 @@ import {
   type TranscriptInvocation,
 } from "../../features/profiles/target";
 import { formatPublicKey } from "../../shared/identity/public-key";
-import { selectProfiles } from "../../features/relay/profile-selection";
 import {
   useProfileGeneration,
+  useProfiles,
   useRelayConnection,
 } from "../../features/relay/react";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import { ProfileAgentIdentity } from "./ProfileAgentIdentity";
+import { ProfileArchiveNotice } from "./ProfileArchiveNotice";
 import styles from "./Profiles.module.css";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import hero from "../../features/profiles/ProfileHero.module.css";
-import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
-import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { AgentDelete } from "../../features/agents/AgentManage";
 import { useAgent, useChannelChoices } from "../../features/agents/react";
 import type {
@@ -99,8 +97,9 @@ import { useAgentSettingsHost } from "../agents/AgentSettingsHost";
 import { conversationOpener } from "../agents/routes";
 import { buzzLinkTarget } from "../../features/navigation/buzz-links";
 import type { NavigationScope } from "../../features/navigation/targets";
-import { avatarMedia } from "../../shared/avatar-source";
+import { avatarMedia, avatarSource } from "../../shared/avatar-source";
 
+const PhotoButton = motion.create(SurfaceButton);
 const noSubscribe = () => () => {};
 const emptyAgentTypes = Object.freeze([]);
 /** This session's community, which targets opened from the panel stay in. */
@@ -124,7 +123,8 @@ function openedFrom(
   context: PanelProps["context"],
   invocation?: TranscriptInvocation,
 ): AgentViewProps["conversation"] {
-  if (!context) return undefined;
+  // A profile opened outside any conversation, such as from a new message.
+  if (!context?.channelId) return undefined;
   if (invocation?.channelId === context.channelId)
     return { ...invocation, invocation: true };
   const kind = session.channels
@@ -226,6 +226,21 @@ export function ProfilePanel({
   const pubkey = profilePanelKey(target) ?? activityKey;
   const owned = useAgent(agents, pubkey ?? "");
   const pane = useContext(PanelPane);
+  const readyScope =
+    connection.status === "ready" ? connection.scope : undefined;
+  const readyViewer =
+    connection.status === "ready" ? connection.viewer : undefined;
+  const openConversation = useMemo(
+    () =>
+      readyScope && readyViewer
+        ? conversationOpener(
+            navigation,
+            panelCommunity(readyScope, readyViewer),
+            (navigator, opening) => openFromPanel(navigator, opening, pane),
+          )
+        : undefined,
+    [readyScope, readyViewer, navigation, pane],
+  );
   if (!pubkey) return <p>Unsupported profile.</p>;
   if (connection.status !== "ready")
     return <p>Connect to a community to view this profile.</p>;
@@ -236,13 +251,6 @@ export function ProfilePanel({
         ? held?.invocation
         : undefined;
   const conversation = openedFrom(connection.session, context, invocation);
-  // An agent's activity opens a turn's conversation in this community, as a
-  // link in this panel does: beside it when it sits in a pane.
-  const openConversation = conversationOpener(
-    navigation,
-    panelCommunity(connection.scope, connection.viewer),
-    (navigator, opening) => openFromPanel(navigator, opening, pane),
-  );
   const owner =
     agents &&
     owned &&
@@ -339,6 +347,9 @@ function OwnedAgentProfile({
     JSON.stringify(navigation?.snapshot().entry),
   );
   if (leaving && !unsaved.dirty) setLeaving(undefined);
+  // A host that opens the link as a new tab keeps this one, so discarded
+  // edits are reset here rather than by leaving.
+  const [discards, setDiscards] = useState(0);
   if (!owned) return null;
   const address = navigation?.snapshot().entry.target;
   const conversationTarget = (link: string) => {
@@ -363,6 +374,7 @@ function OwnedAgentProfile({
   return (
     <AgentSaveState value={reportUnsaved}>
       <AgentDetails
+        key={discards}
         historyPresentation={
           navigation &&
           address?.kind === "conversation" &&
@@ -397,6 +409,15 @@ function OwnedAgentProfile({
         openLink={context && openLink}
         canOpenLink={context && ((link) => context.canOpen(link))}
         conversation={conversation}
+        notice={(hidden) => (
+          <ProfileArchiveNotice
+            session={session}
+            pubkey={pubkey}
+            canOpen={context && ((link) => context.canOpen(link))}
+            open={openLink}
+            hidden={hidden}
+          />
+        )}
         messageAction={(variant) => (
           <AgentMessageButton
             variant={variant}
@@ -418,6 +439,7 @@ function OwnedAgentProfile({
           onKeep={() => setLeaving(undefined)}
           onDiscard={() => {
             setLeaving(undefined);
+            setDiscards((count) => count + 1);
             go(leaving);
           }}
         />
@@ -460,23 +482,8 @@ function ProfileDetails({
   openConversation: AgentViewProps["openConversation"];
   close(): void;
 }) {
-  const selection = useMemo(
-    () => selectProfiles(session.profiles, [pubkey]),
-    [session.profiles, pubkey],
-  );
-  const profiles = useSyncExternalStore(
-    selection.subscribe,
-    selection.snapshot,
-    selection.snapshot,
-  );
+  const profiles = useProfiles(session.profiles, [pubkey], { ensure: false });
   const profile = profiles.get(pubkey);
-  const verificationDate = profile?.verified
-    ? new Date(profile.verified.verifiedAt * 1000)
-    : undefined;
-  const verificationIso =
-    verificationDate && Number.isFinite(verificationDate.getTime())
-      ? verificationDate.toISOString()
-      : undefined;
   const [status, setStatus] = useState<"loading" | "ready" | "error">(
     "loading",
   );
@@ -578,6 +585,14 @@ function ProfileDetails({
   }, [session, pubkey, attempt, profileGeneration]);
   const agentPubkeys = useKnownAgentPubkeys(session, profiles);
   const presence = usePresenceStatus(session.presence, pubkey, true);
+  const presenceLabel =
+    presence === "unknown"
+      ? undefined
+      : presence === "online"
+        ? "Online"
+        : presence === "away"
+          ? "Away"
+          : "Offline";
   const knownAgent = agentPubkeys.has(pubkey);
   // Navigation can conservatively identify an agent; it grants no private control.
   const displayAgent = knownAgent || agentHint;
@@ -630,18 +645,27 @@ function ProfileDetails({
   const community = panelCommunity(scope, viewer);
   const communityOrigin = community?.communityOrigin;
   const npub = profileTarget(pubkey)?.slice(6) ?? pubkey;
-  const identityName = useChannelIdentityNames(session, context?.channelId);
-  const name = identityName(
-    pubkey,
-    profile?.name ??
-      (displayAgent ? "Unknown agent" : (formatPublicKey(pubkey) ?? pubkey)),
+  const keyRow = (
+    <ProfileCopyField
+      publicKey
+      label="Public key"
+      value={npub}
+      copyLabel="Copy npub"
+    >
+      <code className={`text-body-sm ${styles.keyValue}`} title={npub}>
+        {abbreviatedPublicKey(pubkey) ?? npub}
+      </code>
+    </ProfileCopyField>
   );
-  // The verification line carries the check, so it keeps the handle when the
-  // name already is it.
-  const otherName =
-    profile?.verified &&
-    (otherVerifiedName(verifiedLabel(profile.verified), profile.verified) ??
-      `@${profile.verified.username}`);
+  const identityName = useChannelIdentityNames(session, context?.channelId);
+  const name =
+    profile?.verified?.fullName ??
+    profile?.verified?.displayName ??
+    identityName(
+      pubkey,
+      profile?.name ??
+        (displayAgent ? "Unknown agent" : (formatPublicKey(pubkey) ?? pubkey)),
+    );
   // The portrait is 5rem (at most 240 device px), so the relay's 320 px
   // thumbnail already covers it and reuses the URL message rows have loaded.
   const picture = avatarMedia(profile?.picture, session.media) ?? null;
@@ -693,6 +717,162 @@ function ProfileDetails({
   const canSetStatus =
     !!scope && viewer === pubkey && session.statuses.writable;
 
+  const [photoRequested, setPhotoOpen] = useState(false);
+  const [photoHost, setPhotoHost] = useState<HTMLElement>();
+  const photoOpen = photoRequested && !!picture && !!photoHost;
+  const [photoBounds, setPhotoBounds] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    height: number;
+  }>();
+  useLayoutEffect(() => {
+    if (!photoRequested || !region.current) return;
+    if (!picture) {
+      setPhotoOpen(false);
+      setPhotoHost(undefined);
+      region.current.focus({ preventScroll: true });
+      return;
+    }
+    let viewport = region.current.parentElement;
+    while (
+      viewport &&
+      !/(auto|scroll)/.test(getComputedStyle(viewport).overflowY)
+    ) {
+      viewport = viewport.parentElement;
+    }
+    if (!viewport) {
+      setPhotoOpen(false);
+      setPhotoHost(undefined);
+      region.current.focus({ preventScroll: true });
+      return;
+    }
+    // In a flow dialog the panel grows with its rows. The dialog owns
+    // scrolling and must also contain the portal for modal focus.
+    const dialog = viewport.closest<HTMLElement>('[role="dialog"]');
+    const scroller =
+      dialog && /^(auto|scroll)$/.test(getComputedStyle(dialog).overflowY)
+        ? dialog
+        : viewport;
+    const host =
+      scroller === dialog ? scroller : (scroller.parentElement ?? scroller);
+    // The sheet owns both Move and Close outside the scrolling reader.
+    // Leave the header in layout but take it out of keyboard navigation.
+    const header = dialog?.querySelector<HTMLElement>(
+      dialog.hasAttribute("data-details-sheet-surface")
+        ? ":scope > div > header"
+        : ":scope > header",
+    );
+    const wasInert = header?.inert;
+    if (header) header.inert = true;
+    setPhotoHost(host);
+    const position = host.style.position;
+    if (getComputedStyle(host).position === "static")
+      host.style.position = "relative";
+    const overflow = scroller.style.overflowY;
+    const scrollTop = scroller.scrollTop;
+    const update = () => {
+      const rect = scroller.getBoundingClientRect();
+      const origin = host.getBoundingClientRect();
+      setPhotoBounds({
+        top:
+          host === scroller
+            ? host.scrollTop
+            : rect.top - origin.top - host.clientTop + host.scrollTop,
+        left:
+          host === scroller
+            ? host.scrollLeft
+            : rect.left - origin.left - host.clientLeft + host.scrollLeft,
+        width: scroller.clientWidth,
+        height: scroller.clientHeight,
+      });
+    };
+    update();
+    scroller.style.overflowY = "hidden";
+    const observer = new ResizeObserver(update);
+    observer.observe(scroller);
+    observer.observe(host);
+    window.addEventListener("resize", update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", update);
+      if (header) header.inert = !!wasInert;
+      host.style.position = position;
+      scroller.style.overflowY = overflow;
+      scroller.scrollTop = scrollTop;
+    };
+  }, [photoRequested, picture]);
+  const photoId = useId();
+  const photoButton = useRef<HTMLButtonElement>(null);
+  const photoClose = useRef<HTMLButtonElement>(null);
+  const expandedPhoto = useRef<HTMLDivElement>(null);
+  const avatarsStill = useAvatarsStill();
+  const fullPhotoSource = photoOpen
+    ? avatarSource(profile?.picture)
+    : undefined;
+  const fullPhoto = fullPhotoSource?.startsWith("data:")
+    ? fullPhotoSource
+    : fullPhotoSource
+      ? session.media(fullPhotoSource)
+      : undefined;
+  const [readyPhoto, setReadyPhoto] = useState<string>();
+  useEffect(() => {
+    if (!fullPhoto) return;
+    let active = true;
+    const image = new Image();
+    image.onload = () => {
+      if (!active) return;
+      void (image.decode?.() ?? Promise.resolve())
+        .then(() => {
+          if (active) setReadyPhoto(fullPhoto);
+        })
+        .catch(() => {
+          // Keep the visible thumbnail if the original cannot be decoded.
+        });
+    };
+    image.src = fullPhoto;
+    return () => {
+      active = false;
+      image.onload = null;
+    };
+  }, [fullPhoto]);
+  const photoSrc = fullPhoto && readyPhoto === fullPhoto ? fullPhoto : picture;
+  const reducedMotion = useReducedMotion();
+  const [keyboardPhoto, setKeyboardPhoto] = useState(false);
+  const photoTransition = {
+    duration: reducedMotion || keyboardPhoto ? 0 : 0.22,
+    ease: "easeOut" as const,
+  };
+  const closePhoto = () => {
+    setPhotoOpen(false);
+    requestAnimationFrame(() =>
+      photoButton.current?.focus({ preventScroll: true }),
+    );
+  };
+  useEffect(() => {
+    if (!photoOpen || !photoHost) return;
+    photoClose.current?.focus();
+    const outsidePhoto = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        !(target instanceof Node) ||
+        expandedPhoto.current?.contains(target) ||
+        photoClose.current?.contains(target)
+      )
+        return;
+      setPhotoOpen(false);
+      // Preserve focus on a control clicked outside the panel.
+      if (region.current?.contains(target)) {
+        requestAnimationFrame(() =>
+          photoButton.current?.focus({ preventScroll: true }),
+        );
+      }
+    };
+    document.addEventListener("pointerdown", outsidePhoto, true);
+    return () =>
+      document.removeEventListener("pointerdown", outsidePhoto, true);
+  }, [photoOpen, photoHost]);
+
   return (
     <section
       ref={region}
@@ -700,13 +880,44 @@ function ProfileDetails({
       aria-label="Profile details"
       tabIndex={-1}
       className={styles.root}
-      // Over a conversation, it draws to its sheet's edges, under the header.
+      data-profile-npub={npub}
       data-full-bleed=""
+      onKeyDownCapture={(event) => {
+        if (photoOpen && event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          closePhoto();
+        }
+      }}
     >
-      <div className={styles.profileContents}>
-        <div className={`${hero.hero} ${hero.panelHero} ${styles.hero}`}>
+      <div
+        className={styles.profileContents}
+        data-photo-open={photoOpen || undefined}
+        data-photo-instant={keyboardPhoto || undefined}
+        inert={photoOpen}
+      >
+        <div
+          data-profile-hero=""
+          className={`${hero.hero} ${hero.panelHero} ${styles.hero}`}
+        >
           <ProfileBackdrop src={picture} panelArtwork />
-          <div className={styles.portrait}>
+          <ProfileStatusBubble session={session} pubkey={pubkey} />
+          <PhotoButton
+            layoutId={photoId}
+            transition={photoTransition}
+            ref={photoButton}
+            type="button"
+            className={styles.portrait}
+            disabled={!picture}
+            aria-label="Enlarge profile photo"
+            aria-description={
+              presence === "unknown" ? name : `${name}, ${presence}`
+            }
+            onClick={(event) => {
+              setKeyboardPhoto(event.detail === 0);
+              setPhotoOpen(true);
+            }}
+          >
             <AgentAvatar
               session={session}
               agentPubkey={pubkey}
@@ -717,52 +928,33 @@ function ProfileDetails({
               size="fill"
               shape={displayAgent ? "squircle" : "circle"}
               statusBadge={presence === "unknown" ? undefined : presence}
+              {...(presenceLabel ? { statusTooltip: presenceLabel } : {})}
             />
-          </div>
+          </PhotoButton>
           <div className={styles.identity}>
-            <h2 className="text-body-lg">
+            <h2 className="text-heading">
               {displayAgent && <RobotIcon className={styles.agentIcon} />}
               {name}
             </h2>
-            {profile?.verified && (
-              <p
-                className={`${styles.verifiedName} text-body-sm text-secondary`}
-              >
-                <span>{otherName}</span>
-                {profile.verified.status === "checked" && (
-                  <CheckCircleIcon
-                    aria-hidden="true"
-                    className={styles.verificationIcon}
-                  />
-                )}
-              </p>
-            )}
-            {profile?.verified && (
-              <p className="text-body-sm text-secondary">
-                {profile.verified.status === "checked"
-                  ? `Name verified by ${profile.verified.issuerLabel}`
-                  : `Cached verification from ${profile.verified.issuerLabel}`}{" "}
-                {otherName !== `@${profile.verified.username}` &&
-                  `· @${profile.verified.username}`}
-              </p>
-            )}
-            {presence !== "unknown" && (
-              <p className="text-body-sm text-primary">
-                {
-                  { online: "Online", away: "Away", offline: "Offline" }[
-                    presence
-                  ]
-                }
-              </p>
-            )}
-            <ProfileLocalTime
-              timeZone={profile?.tz}
-              className="text-body-sm text-secondary"
+            <ProfileArchiveNotice
+              session={session}
+              pubkey={pubkey}
+              canOpen={context && ((link) => context.canOpen(link))}
+              open={context && (context.push ?? context.open)}
             />
-            <StatusDisplay session={session} status={userStatus} />
+            <ProfileHeaderTime session={session} pubkey={pubkey} />
           </div>
           {(canSetStatus || canMessage || canEdit) && (
-            <div className={`${hero.actions} ${styles.ownActions}`}>
+            <div className={hero.actions}>
+              {canEdit && (
+                <Button
+                  size="sm"
+                  variant={picture ? "glass" : "subtle"}
+                  onClick={editProfile}
+                >
+                  Edit profile
+                </Button>
+              )}
               {canSetStatus && (
                 <Button
                   ref={statusButton}
@@ -782,15 +974,6 @@ function ProfileDetails({
                   onClick={() => void openMessage()}
                 >
                   Message
-                </Button>
-              )}
-              {canEdit && (
-                <Button
-                  size="sm"
-                  variant={picture ? "glass" : "subtle"}
-                  onClick={editProfile}
-                >
-                  Edit profile
                 </Button>
               )}
             </div>
@@ -823,34 +1006,30 @@ function ProfileDetails({
               ) : selected === "info" ? (
                 (displayAgent ? plainInfo : renderPersonInfo)(
                   <>
-                    {profile?.verified && (
-                      <SettingsGroup>
-                        <PreferenceRow
-                          title={`Name verified by ${profile.verified.issuerLabel}`}
-                          subtitle={
-                            <>
-                              Last verified{" "}
-                              <time dateTime={verificationIso}>
-                                {verificationIso
-                                  ? verificationDate?.toLocaleString()
-                                  : `Unix time ${profile.verified.verifiedAt}`}
-                              </time>
-                              .{" "}
-                              {profile.verified.status === "cached"
-                                ? "Cached evidence; reconnect to check for updates. "
-                                : ""}
-                              This verifies the name and public key at that
-                              time, and does not confirm current account access
-                              or current issuer endorsement.
-                            </>
-                          }
-                        />
-                      </SettingsGroup>
-                    )}
-                    {profile?.about && (
-                      <SettingsGroup layout="form">
-                        <p className={styles.about}>{profile.about}</p>
-                      </SettingsGroup>
+                    <ProfileInfoBento
+                      ownerRow={
+                        knownAgent &&
+                        verifiedOwner && (
+                          <ProfileAgentIdentity
+                            key={verifiedOwner}
+                            session={session}
+                            owner={verifiedOwner}
+                            viewer={viewer}
+                            context={context}
+                          />
+                        )
+                      }
+                      publicKeyRow={keyRow}
+                      username={
+                        displayAgent ? undefined : profile?.verified?.username
+                      }
+                      about={profile?.about}
+                      timeZone={profile?.tz}
+                    />
+                    {!profile?.verified && !displayAgent && presenceLabel && (
+                      <p className="text-body-sm text-secondary">
+                        {presenceLabel}
+                      </p>
                     )}
                     {plugin && agents && plugin.agent.place !== "elsewhere" && (
                       <div>
@@ -860,21 +1039,6 @@ function ProfileDetails({
                           onRemoved={close}
                         />
                       </div>
-                    )}
-                    <ProfileCopyField
-                      label="Public key"
-                      value={npub}
-                      copyLabel="Copy npub"
-                    >
-                      <code className={styles.keyValue}>{npub}</code>
-                    </ProfileCopyField>
-                    {knownAgent && verifiedOwner && (
-                      <ProfileAgentIdentity
-                        session={session}
-                        owner={verifiedOwner}
-                        viewer={viewer}
-                        context={context}
-                      />
                     )}
                     <ProfilePublicMetadata nip05={profile?.nip05} />
                     {status === "loading"
@@ -919,6 +1083,69 @@ function ProfileDetails({
           )}
         />
       </div>
+      {photoHost &&
+        createPortal(
+          <AnimatePresence>
+            {photoOpen && photoSrc && (
+              <motion.div
+                className={styles.photoViewer}
+                style={photoBounds ?? {}}
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={photoTransition}
+                data-buzz-ui=""
+                onKeyDown={(event) => {
+                  if (event.key === "Escape") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    closePhoto();
+                  }
+                }}
+                aria-label="Expanded profile photo"
+              >
+                <motion.div
+                  ref={expandedPhoto}
+                  layoutId={photoId}
+                  transition={photoTransition}
+                  className={styles.expandedPhoto}
+                  initial={{
+                    filter:
+                      reducedMotion || keyboardPhoto
+                        ? "blur(0px)"
+                        : "blur(8px)",
+                  }}
+                  animate={{ filter: "blur(0px)" }}
+                  exit={{
+                    filter:
+                      reducedMotion || keyboardPhoto
+                        ? "blur(0px)"
+                        : "blur(8px)",
+                  }}
+                  role="img"
+                  aria-label={name}
+                >
+                  {avatarsStill ? (
+                    <StillFrame key={photoSrc} src={photoSrc} />
+                  ) : (
+                    <img src={photoSrc} alt="" />
+                  )}
+                </motion.div>
+                <div className={styles.photoClose}>
+                  <Button
+                    ref={photoClose}
+                    size="sm"
+                    variant="subtle"
+                    onClick={closePhoto}
+                  >
+                    <XIcon size={16} aria-hidden="true" /> Close photo
+                  </Button>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          photoHost,
+        )}
       {statusEditor.editor && scope && (
         <StatusEditor
           session={session}

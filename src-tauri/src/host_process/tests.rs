@@ -1,4 +1,7 @@
 use super::*;
+
+#[cfg(unix)]
+mod managed;
 #[cfg(unix)]
 use tauri::ipc::InvokeResponseBody;
 #[cfg(unix)]
@@ -17,6 +20,74 @@ fn channel() -> (
         Ok(())
     });
     (channel, receiver)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "run on Linux with `ulimit -Sn 256` to exercise the host limit"]
+async fn starting_96_programs_requires_the_startup_open_file_limit() {
+    fn start_96(processes: &HostProcesses) -> Result<(), String> {
+        for index in 0..96 {
+            let (channel, _events) = channel();
+            processes
+                .start(
+                    processes.page(),
+                    format!("plugin-{index}"),
+                    "sleep",
+                    command("/bin/sleep", &["60"]),
+                    None,
+                    channel,
+                )
+                .map_err(|error| format!("after {index} processes: {error}"))?;
+        }
+        Ok(())
+    }
+
+    async fn stop_all(processes: &HostProcesses) {
+        processes.shutdown();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !processes.registry().entries.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("host processes stopped");
+    }
+
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limits` is a valid writable rlimit structure.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) },
+        0
+    );
+    assert!(limits.rlim_cur <= 256, "soft limit was {}", limits.rlim_cur);
+
+    let without_raise = HostProcesses::default();
+    let error = start_96(&without_raise).expect_err("96 programs should exceed the low limit");
+    assert!(
+        error.contains("Too many open files"),
+        "unexpected baseline error: {error}"
+    );
+    stop_all(&without_raise).await;
+
+    crate::raise_nofile_soft_limit();
+    let mut raised_limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `raised_limits` is a valid writable rlimit structure.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut raised_limits) },
+        0
+    );
+    assert!(raised_limits.rlim_cur > 256);
+
+    let with_raise = HostProcesses::default();
+    start_96(&with_raise).expect("96 programs should start after raising the limit");
+    stop_all(&with_raise).await;
 }
 
 #[cfg(unix)]
@@ -467,7 +538,11 @@ fn directories_are_absolute_or_under_home() {
     let home = home().unwrap();
     assert_eq!(expand_home("~").unwrap(), home);
     assert_eq!(expand_home("~/.buzz").unwrap(), home.join(".buzz"));
-    assert!(expand_home("relative/dir").is_err());
+    let relative = expand_home("relative/dir").unwrap_err();
+    let empty = expand_home("").unwrap_err();
+    assert!(!relative.is_empty() && !empty.is_empty());
+    assert_ne!(relative, empty);
+    assert!(!relative.contains("relative/dir"));
     assert!(expand_home("~other/dir").is_err());
 }
 
@@ -508,14 +583,13 @@ fn a_bundled_program_runs_from_the_app_bin_never_path() {
             &process(true),
             || Some(PathBuf::from("/app/resources")),
             path,
-            None
         )
         .unwrap(),
         PathBuf::from("/app/resources/bin/goose-acp")
     );
-    assert!(program_path(&process(true), || None, path, None).is_err());
+    assert!(program_path(&process(true), || None, path).is_err());
     // Only a bundled program asks for the resources.
-    assert!(program_path(&process(false), || unreachable!(), path, None).is_ok());
+    assert!(program_path(&process(false), || unreachable!(), path).is_ok());
 }
 
 #[cfg(target_os = "linux")]
@@ -532,7 +606,7 @@ async fn on_linux_the_plugins_path_picks_a_path_program() {
     let declared: HostProcess =
         serde_json::from_value(serde_json::json!({ "id": "tool", "program": "tool" })).unwrap();
     let path = composed.path().as_os_str();
-    let mut command = Command::new(program_path(&declared, || unreachable!(), path, None).unwrap());
+    let mut command = Command::new(program_path(&declared, || unreachable!(), path).unwrap());
     set_environment(
         &mut command,
         &[],
@@ -585,7 +659,7 @@ async fn the_hook_guard_says_why_it_stopped_a_worker() {
             command("/bin/sh", &["-c", script]),
             None,
             sender,
-            None,
+            Leases::default(),
             true,
             None,
         )
@@ -640,7 +714,7 @@ async fn a_guarded_worker_s_last_frame_reaches_the_page_after_it_exits() {
             command("/bin/sh", &["-c", script, "sh", &path]),
             None,
             channel,
-            None,
+            Leases::default(),
             true,
             None,
         )
@@ -725,20 +799,20 @@ fn artifact_program_requires_exact_executable_and_sibling_bytes() {
     }))
     .unwrap();
     assert_eq!(
-        program_path(&process, || unreachable!(), OsStr::new(""), None),
+        program_path(&process, || unreachable!(), OsStr::new("")),
         Ok(executable.clone())
     );
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(program_path(&process, || unreachable!(), OsStr::new(""), None).is_err());
+    assert!(program_path(&process, || unreachable!(), OsStr::new("")).is_err());
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(&sibling, "changed").unwrap();
-    assert!(program_path(&process, || unreachable!(), OsStr::new(""), None).is_err());
+    assert!(program_path(&process, || unreachable!(), OsStr::new("")).is_err());
     std::fs::write(&sibling, "original").unwrap();
     std::fs::remove_file(&executable).unwrap();
     let target = root.join("actual");
     std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
     symlink(&target, &executable).unwrap();
-    assert!(program_path(&process, || unreachable!(), OsStr::new(""), None).is_err());
+    assert!(program_path(&process, || unreachable!(), OsStr::new("")).is_err());
 }
 
 #[test]
@@ -1146,7 +1220,7 @@ async fn a_protected_hosts_tool_credential_is_only_its_launched_agents() {
                 command("sh", &["-c", "read line"]),
                 None,
                 channel,
-                None,
+                Leases::default(),
                 false,
                 launch,
             )
@@ -1221,7 +1295,7 @@ async fn a_protection_change_revokes_a_protected_hosts_tool_credential() {
             command("sh", &["-c", "read line"]),
             None,
             channel,
-            None,
+            Leases::default(),
             false,
             Some(launch),
         )
@@ -1323,7 +1397,10 @@ async fn claude_child_key(
         .map(|key| set("ANTHROPIC_API_KEY", key))
         .into_iter()
         .collect();
-    lists.set(ADA, rows, || Ok(true)).await.unwrap();
+    lists
+        .set(ADA, rows, || Ok(Some("buzz.claude-code".into())))
+        .await
+        .unwrap();
     let store = Arc::new(FakeStore::default());
     *store.text.lock().unwrap() = shared.map(str::to_owned);
     let shared = crate::claude_key::ClaudeKey::with(Box::new(store));
@@ -1331,7 +1408,9 @@ async fn claude_child_key(
     if !own_setup {
         secrets.push(crate::claude_key::SECRET.to_owned());
     }
-    let agent_env = lists.for_process(Some(ADA), &[]).await;
+    let agent_env = lists
+        .for_process(Some((ADA, "buzz.claude-code")), &[])
+        .await;
     let removed = HashMap::from([("ANTHROPIC_API_KEY".to_owned(), None)]);
     let inherited = [("ANTHROPIC_API_KEY".into(), "sk-ant-inherited".into())];
     let mut command = Command::new("/usr/bin/printenv");
@@ -1706,12 +1785,7 @@ fn on_windows_a_chosen_name_is_found_only_on_the_childs_path() {
     let cwd = std::env::current_dir().unwrap().join("chosen-probe.exe");
     std::fs::write(&cwd, "").unwrap();
     let path = |program: &str, path: &std::path::Path| {
-        program_path(
-            &declared(program),
-            || unreachable!(),
-            path.as_os_str(),
-            None,
-        )
+        program_path(&declared(program), || unreachable!(), path.as_os_str())
     };
     let found = [
         path("chosen-probe", bin.path()),

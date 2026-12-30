@@ -10,6 +10,10 @@ import {
 } from "react";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { buzzLinkTarget } from "../navigation/buzz-links";
+import {
+  InlinePanelScope,
+  useInlinePanelTitle,
+} from "../panels/PanelWorkspace";
 import { PanelView } from "../panels/PanelView";
 import { panelOpening, type PanelOpening } from "../panels/service";
 import type { ThreadPanelProps } from "../messages/ThreadPanel";
@@ -46,6 +50,7 @@ type Overlay =
         | "initialTime"
         | "hasComments"
         | "initialAttachments"
+        | "branch"
       >;
       panel?: undefined;
     };
@@ -72,6 +77,9 @@ export function ConversationHost({
     host.panels.snapshot,
   );
   const [overlay, setOverlay] = useState<Overlay>();
+  const { label, namePanel } = useInlinePanelTitle(
+    overlay?.panel ? overlay.target : undefined,
+  );
   // A panel never outlives its contribution.
   if (overlay?.panel && !panels.includes(overlay.panel)) setOverlay(undefined);
   // Captured callbacks may run late: nothing acts after unmount, and a plugin
@@ -86,7 +94,11 @@ export function ConversationHost({
       mounted.current = false;
     };
   }, [overlay, presented]);
-  const active = () => {
+  // Rows are memoized on these callbacks, so they read the current state
+  // through refs and keep their identity while `host` does, as a plugin's
+  // embedded reader's context does. They depend on `host` itself because that
+  // context returns a new proxy for each service read.
+  const active = useCallback(() => {
     const connection = host.relay.snapshot();
     return (
       mounted.current &&
@@ -95,62 +107,77 @@ export function ConversationHost({
       connection.session === session &&
       connection.scope === scope
     );
-  };
+  }, [host, session, scope]);
   // Focus returns to what opened the first overlay, not to a replaced one.
-  const enter = () => {
+  const enter = useCallback(() => {
     if (!shown.current)
       trigger.current =
         document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
-  };
+  }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: host.panels.resolve reads the availability `panels` subscribes to.
   const canOpen = useCallback(
-    (target: string) => !!host.panels.resolve(target),
-    [host.panels, panels],
+    (target: string) => {
+      const panel = host.panels.resolve(target);
+      return !!panel && panel.inline !== false;
+    },
+    [host, panels],
   );
   /** Replacements stay in the opening message's thread, like Channels. */
-  const open = (url: string, rootId?: string) => {
-    if (!active()) return false;
-    const target = buzzLinkTarget(url, { viewer, communityOrigin: relayUrl });
-    if (target) {
-      setOverlay(undefined);
-      void host.navigation.open(target);
+  const open = useCallback(
+    (url: string, rootId?: string) => {
+      if (!active()) return false;
+      const target = buzzLinkTarget(url, { viewer, communityOrigin: relayUrl });
+      if (target) {
+        setOverlay(undefined);
+        void host.navigation.open(target);
+        return true;
+      }
+      const next = panelOpening(host.panels, channelId, url, rootId);
+      // This host only has a dialog. Leave tab-only links to the normal URL fallback.
+      if (!next || next.panel.inline === false) return false;
+      enter();
+      setOverlay(next);
       return true;
-    }
-    const next = panelOpening(host.panels, channelId, url, rootId);
-    if (!next) return false;
-    enter();
-    setOverlay(next);
-    return true;
-  };
-  return (
-    <>
-      {children(
-        {
-          onOpenLink: (url, origin) => open(url, origin?.rootId),
-          canOpenLink: canOpen,
-          onOpenMediaReview: (
+    },
+    [active, enter, host, channelId, viewer, relayUrl],
+  );
+  const onOpenLink = useCallback<ConversationInteractions["onOpenLink"]>(
+    (url, origin) => open(url, origin?.rootId),
+    [open],
+  );
+  const onOpenMediaReview = useCallback<
+    ConversationInteractions["onOpenMediaReview"]
+  >(
+    (
+      messageId,
+      attachment,
+      initialTime,
+      hasComments = false,
+      initialAttachments,
+      branch,
+    ) => {
+      if (active()) {
+        enter();
+        setOverlay({
+          media: {
             messageId,
             attachment,
             initialTime,
-            hasComments = false,
+            hasComments,
             initialAttachments,
-          ) => {
-            if (active()) {
-              enter();
-              setOverlay({
-                media: {
-                  messageId,
-                  attachment,
-                  initialTime,
-                  hasComments,
-                  initialAttachments,
-                },
-              });
-            }
+            branch,
           },
-        },
+        });
+      }
+    },
+    [active, enter],
+  );
+  return (
+    <>
+      {children(
+        { onOpenLink, canOpenLink: canOpen, onOpenMediaReview },
         presented && overlay?.media
           ? {
               ...overlay.media,
@@ -162,7 +189,7 @@ export function ConversationHost({
       {presented && overlay?.panel && (
         <Dialog
           open
-          title={overlay.panel.title}
+          title={label ?? overlay.panel.title}
           placement="right"
           height="stable"
           finalFocus={() =>
@@ -172,31 +199,33 @@ export function ConversationHost({
             if (!next) setOverlay(undefined);
           }}
         >
-          <PanelView
-            panel={overlay.panel}
-            opening={overlay}
-            target={overlay.target}
-            close={() => {
-              if (shown.current === overlay) setOverlay(undefined);
-            }}
-            channelContext={{
-              scope,
-              channelId,
-              channelName,
-              viewer,
-              relayUrl,
-              ...(threadId ? { threadId } : {}),
-            }}
-            context={{
-              channelId,
-              ...(overlay.rootId && { rootId: overlay.rootId }),
-              canOpen,
-              open: (target) =>
-                shown.current === overlay &&
-                host.panels.snapshot().includes(overlay.panel) &&
-                open(target, overlay.rootId),
-            }}
-          />
+          <InlinePanelScope title={namePanel}>
+            <PanelView
+              panel={overlay.panel}
+              opening={overlay}
+              target={overlay.target}
+              close={() => {
+                if (shown.current === overlay) setOverlay(undefined);
+              }}
+              channelContext={{
+                scope,
+                channelId,
+                channelName,
+                viewer,
+                relayUrl,
+                ...(threadId ? { threadId } : {}),
+              }}
+              context={{
+                channelId,
+                ...(overlay.rootId && { rootId: overlay.rootId }),
+                canOpen,
+                open: (target) =>
+                  shown.current === overlay &&
+                  host.panels.snapshot().includes(overlay.panel) &&
+                  open(target, overlay.rootId),
+              }}
+            />
+          </InlinePanelScope>
         </Dialog>
       )}
     </>

@@ -18,7 +18,7 @@ import {
   nowSeconds,
   savedForMessages,
 } from "./model";
-import { RemindMenu } from "./RemindMenu";
+import { RemindEditor, RemindMenu } from "./RemindMenu";
 import { RemindersPage } from "./RemindersPage";
 import { SaveToggle } from "./SaveToggle";
 import { suggestFor } from "./suggest";
@@ -27,6 +27,7 @@ import type { ChannelMessage } from "../../features/relay/contracts";
 import { canMarkMessageUnread } from "../../features/messages/MessageManagement";
 import styles from "./Reminders.module.css";
 import { noState, noSubscribe, scopeOf, useReminders } from "./react";
+import { savedItemAddTool } from "./tools";
 
 export const inject = [
   "pages",
@@ -76,6 +77,10 @@ export function suggestsIn(session: RelaySession, channelId: string) {
 
 export const apply: PluginModule["apply"] = (ctx) => {
   const relay = ctx.relay;
+  // Where agents run here, they can save to their owner's list.
+  ctx.inject(["agents"], ({ agents }) => {
+    agents.addTool(savedItemAddTool((key) => agents.relay(key)));
+  });
   // Checks, and a tick while the page is open, advance `now` for the badge and
   // page.
   let now = nowSeconds();
@@ -331,6 +336,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
       <RemindMenu {...props} onSaved={file(props.session, props.message)} />
     );
   }
+  function RemindPopover(props: Parameters<typeof RemindEditor>[0]) {
+    return (
+      <RemindEditor {...props} onSaved={file(props.session, props.message)} />
+    );
+  }
 
   /** A saved message's mark: an alarm while it has a due time. */
   function Marker({
@@ -428,5 +438,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
     placement: "menu",
     matches: (_message, session) => !!session.reminders,
     component: RemindAction,
+    popover: { title: "Add a note or custom time", component: RemindPopover },
   });
 };

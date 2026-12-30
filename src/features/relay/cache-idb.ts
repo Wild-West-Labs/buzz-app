@@ -8,40 +8,52 @@ export function createCacheDatabase(
   name: string,
   version: number,
   upgrade: (db: IDBDatabase) => void,
+  /** How long an open or a transaction may take, for a database too large to
+   * read as quickly as the others. */
+  limitMs?: number,
 ) {
   let closed = false;
   let opening: Promise<IDBDatabase> | undefined;
   function database() {
     if (closed || typeof indexedDB === "undefined")
       return Promise.reject(new Error("Cache unavailable"));
-    opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-      const request = indexedDB.open(name, version);
-      let expired = false;
-      const timeout = setTimeout(() => {
-        expired = true;
-        reject(new Error("Cache open timed out"));
-      }, 1500);
-      request.onupgradeneeded = () => upgrade(request.result);
-      request.onerror = () => {
-        clearTimeout(timeout);
-        reject(request.error);
-      };
-      request.onblocked = () => {
-        expired = true;
-        clearTimeout(timeout);
-        reject(new Error("Cache blocked"));
-      };
-      request.onsuccess = () => {
-        clearTimeout(timeout);
-        if (closed || expired) {
-          request.result.close();
-          reject(new Error("Cache closed"));
-          return;
-        }
-        request.result.onversionchange = () => request.result.close();
-        resolve(request.result);
-      };
-    });
+    if (!opening) {
+      const pending = new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(name, version);
+        let expired = false;
+        const timeout = setTimeout(() => {
+          expired = true;
+          reject(new Error("Cache open timed out"));
+        }, limitMs ?? 1500);
+        request.onupgradeneeded = () => upgrade(request.result);
+        request.onerror = () => {
+          clearTimeout(timeout);
+          reject(request.error ?? new Error("Cache open failed"));
+        };
+        request.onblocked = () => {
+          expired = true;
+          clearTimeout(timeout);
+          reject(new Error("Cache blocked"));
+        };
+        request.onsuccess = () => {
+          clearTimeout(timeout);
+          if (closed || expired) {
+            request.result.close();
+            reject(new Error("Cache closed"));
+            return;
+          }
+          request.result.onversionchange = () => {
+            request.result.close();
+            if (opening === pending) opening = undefined;
+          };
+          resolve(request.result);
+        };
+      });
+      opening = pending;
+      void pending.catch(() => {
+        if (opening === pending) opening = undefined;
+      });
+    }
     return opening;
   }
   async function transact<T>(
@@ -74,7 +86,7 @@ export function createCacheDatabase(
           )
             reject(error);
         }
-      }, 2000);
+      }, limitMs ?? 2000);
       tx.oncomplete = () => {
         clearTimeout(timeout);
         resolve(result);

@@ -38,20 +38,13 @@ tall(
       ),
     ).toHaveCount(0);
     await history(page).hover();
-    // Distance from the bottom: rows above that measure taller raise
-    // scrollTop by their growth while the reader's row stays put.
-    const fromBottom = () =>
-      history(page).evaluate((e) => e.scrollHeight - e.scrollTop);
+    // Let each wheel gesture complete and settle Virtua's deferred row-resize
+    // jump before sending the next one: reading scrollHeight - scrollTop while
+    // a resize hold is pending can inflate the baseline above the post-wheel
+    // offset, and flushing that hold mid-wheel interrupts Linux WebKit's scroll.
     for (let i = 0; i < 100 && !app.pending.length; i++) {
-      const before = await fromBottom();
-      await page.mouse.wheel(0, -450);
-      // Each wheel step must land (scroll moves or the older page is
-      // requested) before the next one.
-      await expect
-        .poll(
-          async () => app.pending.length > 0 || (await fromBottom()) > before,
-        )
-        .toBe(true);
+      if ((await history(page).evaluate((e) => e.scrollTop)) < 4) break;
+      await wheel(page, -450);
       if (
         await history(page)
           .getByRole("button", { name: "Loading older…", exact: true })
@@ -394,19 +387,38 @@ test.describe("pages inside one second", () => {
   // More rows share a second than a page holds. Relay pages break ties by id,
   // rows by send time, so the next page lands among the loaded rows of that second.
   test.use({ historyRowsPerSecond: 30 });
-  // Hold the read ahead on open while reading `depth` px above the newest rows.
-  async function reading(page, app, depth, { headroom = 0 } = {}) {
+  // Hold the read ahead on open while reading `depth` px above the newest rows
+  // (or at the top edge when `depth` is "top").
+  async function reading(page, app, depth) {
     await open(page, app, { cold: true, hold: true });
     await history(page).hover();
-    let target = depth;
-    if (headroom) {
-      const top = await history(page).evaluate((e) => e.scrollTop);
-      target = Math.min(depth, Math.max(0, top - headroom));
-    }
-    await wheel(page, -target);
-    if (headroom) {
-      const top = await history(page).evaluate((e) => e.scrollTop);
-      if (top < headroom) await wheel(page, headroom - top);
+    if (depth === "top") await edge(page, -1);
+    else {
+      // A single wheel gesture can end short on Linux WebKit when newly
+      // rendered rows above measure differently from their estimate; keep
+      // wheeling until the reader reaches `depth` above the bottom or the top.
+      const position = () =>
+        history(page).evaluate((element) => ({
+          top: element.scrollTop,
+          fromBottom:
+            element.scrollHeight - element.scrollTop - element.clientHeight,
+        }));
+      for (let gesture = 0; gesture < 8; gesture++) {
+        const before = await position();
+        if (before.top < 4 || before.fromBottom >= depth - 4) break;
+        const step = Math.min(before.top, depth - before.fromBottom);
+        await wheel(page, -step);
+        const after = await position();
+        expect(
+          after.fromBottom,
+          "reading gesture moves away from bottom",
+        ).toBeGreaterThan(before.fromBottom);
+      }
+      const final = await position();
+      expect(
+        final.top < 4 || final.fromBottom >= depth - 4,
+        `reading position reaches ${depth}px above bottom or the top`,
+      ).toBe(true);
     }
     expect(app.pending).toHaveLength(1);
     const pending = app.pending.shift();
@@ -454,7 +466,7 @@ test.describe("pages inside one second", () => {
       page,
       app,
     }) => {
-      const pending = await reading(page, app, 3000);
+      const pending = await reading(page, app, "top");
       const before = await anchor(page);
       const first = history(page).locator("[data-message-id]").first();
       await expect(first).toHaveAttribute("data-message-id", before.id);
@@ -1100,3 +1112,61 @@ test("cancelled navigation keeps relay reads usable in the same document", async
     sessions,
   );
 });
+
+// A second author, whose face a gutter mark makes room for.
+const peers = test.extend({ markdownMessages: true });
+peers(
+  "a reader resting above a growing last message is not scrolled when a row above a gutter mark leaves the mounted rows",
+  async ({ page, app }) => {
+    const events = [];
+    const post = (content, title, sign = app.signPeer) =>
+      events.push(
+        sign({
+          kind: 9,
+          created_at: 1700000100 + events.length,
+          tags: [["h", "alpha"], ...(title ? [["thread-title", "1"]] : [])],
+          content,
+        }),
+      );
+    for (let n = 0; n < 60; n++) {
+      // A mark between two messages of one author sits right below the first
+      // one's face, and makes room for it.
+      const sign = n % 2 ? app.sign : app.signPeer;
+      post(`Message ${n}`, false, sign);
+      post(`First topic ${n}`, true, sign);
+      post(`Second topic ${n}`, true, sign);
+      post(`Reply ${n}`, false, sign);
+    }
+    post("An answer that grows.", false, app.sign);
+    const last = events.at(-1);
+    app.histories.set("primary/alpha", events);
+    await open(page, app);
+    await history(page).hover();
+    await wheel(page, -600);
+    const moves = await history(page).evaluateHandle((element) => {
+      const moves = { count: 0 };
+      element.addEventListener("scroll", () => moves.count++);
+      return moves;
+    });
+    // Move the mounted rows' top edge a few pixels at a time, past a row
+    // above a mark: the mark's room once depended on whether that row was
+    // mounted.
+    const answer = (step) =>
+      `An answer that grows.${" Another sentence arrives.".repeat(step * 4)}`;
+    for (let step = 1; step <= 30; step++) {
+      await wheel(page, -5);
+      const before = await moves.evaluate((moves) => moves.count);
+      app.edit(
+        "primary",
+        "alpha",
+        { ...last, created_at: last.created_at + step },
+        answer(step),
+      );
+      await frames(page, 8);
+      expect(await moves.evaluate((moves) => moves.count)).toBe(before);
+    }
+    // The edits did arrive: the answer shows its last text.
+    await page.getByRole("button", { name: "Jump to latest" }).click();
+    await expect(history(page).getByText(answer(30))).toBeVisible();
+  },
+);

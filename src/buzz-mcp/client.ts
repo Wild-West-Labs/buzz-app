@@ -1,4 +1,5 @@
 import type { ArtifactSummaryReader } from "../features/relay/artifact-summaries";
+import type { IdentityArchives } from "../features/relay/identity-archives";
 import type { VerifiedProfileAuthority } from "../features/relay/verified-profile";
 import type { ProtectionAction } from "../features/agent-protection/service";
 // What the Buzz tools need from whoever holds the agent's key: the app's native
@@ -24,6 +25,10 @@ import type {
 import type { DefaultAgentControl } from "../features/solo/default-agent";
 import type { AgentPlugins } from "../plugins/requests";
 import type { SettingState } from "../shared/device-settings";
+import type {
+  AgentMessageReceipt,
+  QueueAgentMessage,
+} from "../features/agents/message-delivery";
 
 export type BuzzEvent = Readonly<{
   id: string;
@@ -63,12 +68,14 @@ export type Upload = Readonly<{
   duration?: number;
 }>;
 /** A community media blob saved to a local file; `data` (base64) is the
- * image itself when the agent can be shown it. */
+ * image itself when the agent can be shown it, and `preview` a resized copy
+ * when it is too large. */
 export type Media = Readonly<{
   path: string;
   type: string;
   size: number;
   data?: string;
+  preview?: string;
 }>;
 /** One of the owner's channel templates, as a channel made from it starts:
  * its Canvas and the owner's agents it adds. */
@@ -99,8 +106,14 @@ export type ThreadTabs = Readonly<{
   /** False when the thread already has a tab there. */
   open(channel: string, root: string): boolean;
   close(channel: string, root: string): "closed" | "missing" | "shown";
-  /** An empty name restores the automatic title; false when it has no tab. */
-  rename(channel: string, root: string, name: string): boolean;
+  /** An empty name restores the automatic title. "loading" when its only
+   * tab is a link's whose thread hasn't loaded, so it takes no name yet;
+   * "unsaved" when the name can't be saved, so the tab keeps its old one. */
+  rename(
+    channel: string,
+    root: string,
+    name: string,
+  ): "renamed" | "missing" | "loading" | "unsaved";
 }>;
 export type Memory = Readonly<{
   slug: string;
@@ -112,6 +125,9 @@ export interface BuzzClient {
   /** Cancellation for this call, or its owning turn or connection when the
    * host only supplies a lifetime signal. Keep it across waits. */
   readonly signal?: AbortSignal;
+  /** When present, normal completion aborts `signal` with a plain Error whose
+   * message is this value. Other reasons cancel. Ended clients remain unusable. */
+  readonly normalCompletionReason?: string;
   protect?(action: ProtectionAction): Promise<void>;
   /** Waits while the agent's community reloads in place; a call built from a
    * client builder is built again after it. */
@@ -158,10 +174,24 @@ export interface BuzzClient {
    * cannot tell yet. Unless it says yes, a conversation with no thread is the
    * whole channel. */
   threadsApart?(channel: string): boolean | undefined;
-  /** An exact, saved task anchor for this agent. */
-  isTaskThread?(channel: string, root: string): boolean;
+  /** An exact, saved routed-subthread anchor for this agent. */
+  isRoutedSubthread?(channel: string, root: string): boolean;
+  /** Whether a mention of the agent's owner in this conversation (`root`
+   * names its thread as the message's own tags do, or the message itself; a
+   * top-level post has none; the host resolves it further through the
+   * ancestry it holds) would stay quiet for the owner, because a plugin made
+   * agents quiet there, keeps their mentions quiet and classes this agent as
+   * an agent: then the plugin's hint, if it gave one. Undefined when the
+   * mention would count, or the host can't tell. */
+  quietOwnerMentions?(
+    channel: string,
+    root?: string,
+  ): Readonly<{ hint?: string }> | undefined;
   /** The agent's owner, as its host records it. */
   readonly owner?: string | undefined;
+  /** The community's normalized HTTPS origin, when known, for parsing
+   * same-community HTTPS `/open/` links. */
+  readonly communityOrigin?: string | undefined;
   /** Trusted connection authorities, never inferred from query results. */
   readonly relayAuthor?: string | undefined;
   /** Without `relayAuthor`: learns the relay's key when a people search first
@@ -179,6 +209,10 @@ export interface BuzzClient {
   /** The relay's NIP-11 self key as the app host knows it: `null` when the
    * relay advertises none; absent when the host can't tell. */
   readonly signingAuthority?: string | null;
+  /** The community's shared NIP-IA archive store, when the host keeps one:
+   * refreshed conditionally instead of re-reading the full list on each tool
+   * call. Absent when the host leaves archive reads to the tool itself. */
+  readonly archives?: Pick<IdentityArchives, "read" | "supported">;
   /** Whether the relay advertises `buzz-search-from` (supporting `search_from`
    * on search queries): `false` when known not supported, `true` when
    * supported, `undefined` when unknown. */
@@ -205,6 +239,9 @@ export interface BuzzClient {
     query: string,
     limit: number,
   ): Promise<readonly BuzzEvent[] | undefined>;
+  /** Added tools on supporting desktop hosts can save a message as the
+   * authenticated caller. The receipt commits locally before relay delivery. */
+  queueMessage?(input: QueueAgentMessage): Promise<AgentMessageReceipt>;
   /** Signs `event` as the agent and posts it. */
   publish(event: Template, options?: PublishOptions): Promise<BuzzEvent>;
   /** Adds a synchronous, repeatable veto before handing the event to the
@@ -292,4 +329,8 @@ export type Context = Readonly<{
   sourceRoot?: string;
   topLevel?: boolean;
   wholeChannel?: boolean;
+  /** Set only for a hosted agent's call, from what its provider reports:
+   * `call` names the call across retries and restarts, and `turn` the turn
+   * that made it. `channel` and `root` are then that turn's conversation. */
+  hosted?: Readonly<{ call: string; turn: string }>;
 }>;

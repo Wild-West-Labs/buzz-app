@@ -18,6 +18,40 @@ import { selectGatewayDescriptor } from "./src/features/agents/gateway/descripto
 import { parseInstallOnlyRecommendations } from "./src/plugins/managed-config.ts";
 import { parseRecommended } from "./src/features/agents/recommended.ts";
 
+/** Writes native's response policy for the credential form into that page
+ * alone, less `frame-ancestors`, which only a response header can carry. */
+function secretEntryPolicy(): PluginOption {
+  const policy = readFileSync(
+    fileURLToPath(new URL("src-tauri/secret-entry.csp", import.meta.url)),
+    "utf8",
+  )
+    .split(";")
+    .map((directive) => directive.trim())
+    .filter(
+      (directive) => directive && !directive.startsWith("frame-ancestors"),
+    )
+    .join("; ");
+  return {
+    name: "buzz-secret-entry-policy",
+    transformIndexHtml: {
+      order: "pre",
+      handler: (_, { path }) =>
+        path === "/secret-entry.html"
+          ? [
+              {
+                tag: "meta",
+                attrs: {
+                  "http-equiv": "Content-Security-Policy",
+                  content: policy,
+                },
+                injectTo: "head-prepend",
+              },
+            ]
+          : undefined,
+    },
+  };
+}
+
 /** A value native builds also read: process first, then repository-root
  * .env.local, never Vite mode files; undefined when unset. */
 function sharedBuildValue(key: string) {
@@ -94,6 +128,14 @@ function federatedBuilderlabUrl(legacy: string | undefined, live: boolean) {
   return `${new URL(identityOrigin).origin}${apiBasePath.slice(0, -"/api/goose/".length)}`;
 }
 
+function relayOrigins(value: string | undefined, separator: RegExp) {
+  return (value ?? "")
+    .split(separator)
+    .filter(Boolean)
+    .map(relayOrigin)
+    .join(" ");
+}
+
 export default defineConfig(async ({ command, mode }) => {
   const env = loadEnv(mode, ".", "BUZZ_");
   const frontendIdentity = captureBuildIdentity(
@@ -121,11 +163,11 @@ export default defineConfig(async ({ command, mode }) => {
   parseInstallOnlyRecommendations(installOnlyRecommendations);
   const aliases = env.BUZZ_COMMUNITY_ALIASES ?? "";
   parseCommunityAliases(aliases);
-  const externalMcpCommunities = (env.BUZZ_EXTERNAL_MCP_COMMUNITIES ?? "")
-    .split(/\s+/)
-    .filter(Boolean)
-    .map(relayOrigin)
-    .join(" ");
+  const externalMcpCommunities = relayOrigins(
+    env.BUZZ_EXTERNAL_MCP_COMMUNITIES,
+    /\s+/,
+  );
+  const buildkiteRelays = relayOrigins(env.BUZZ_BUILDKITE_RELAYS, /[\s,]+/);
   // Public routing configuration only; the viewer pin and credentials stay in Node.
   const defaultRelay = env.BUZZ_RELAY_URL?.trim();
   const defaultOrigin = defaultRelay ? relayOrigin(defaultRelay) : "";
@@ -192,7 +234,7 @@ export default defineConfig(async ({ command, mode }) => {
     ),
     process.env.BUZZ_DEFAULT_COMMUNITY_URL ?? "",
   );
-  const plugins: PluginOption[] = [react()];
+  const plugins: PluginOption[] = [react(), secretEntryPolicy()];
   if (command === "serve")
     plugins.push(
       (await import("./scripts/developer-settings.ts")).developerSettingsPlugin(
@@ -234,6 +276,15 @@ export default defineConfig(async ({ command, mode }) => {
     // The diff highlighting worker splits its grammars into chunks.
     worker: { format: "es" as const },
     define: {
+      "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_ENABLED": JSON.stringify(
+        sharedBuildValue("BUZZ_BUILD_PLUGIN_CATALOG_URL")?.trim() ? "1" : "0",
+      ),
+      "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_NAME": JSON.stringify(
+        sharedBuildValue("BUZZ_BUILD_PLUGIN_CATALOG_NAME") ?? "",
+      ),
+      "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_LEGACY_ID": JSON.stringify(
+        sharedBuildValue("BUZZ_BUILD_PLUGIN_CATALOG_LEGACY_ID")?.trim() ?? "",
+      ),
       "import.meta.env.VITE_BUZZ_INSTALL_ONLY_RECOMMENDATIONS": JSON.stringify(
         installOnlyRecommendations,
       ),
@@ -258,6 +309,8 @@ export default defineConfig(async ({ command, mode }) => {
       "import.meta.env.VITE_BUZZ_EXTERNAL_MCP_COMMUNITIES": JSON.stringify(
         externalMcpCommunities,
       ),
+      "import.meta.env.VITE_BUZZ_BUILDKITE_RELAYS":
+        JSON.stringify(buildkiteRelays),
       "import.meta.env.VITE_BUZZ_BUILDERLAB_URL": JSON.stringify(builderlabUrl),
       "import.meta.env.VITE_BUZZ_FEDERATED_IDENTITY": JSON.stringify(
         federatedUrl === undefined ? "0" : "1",
@@ -284,6 +337,9 @@ export default defineConfig(async ({ command, mode }) => {
           huddle: fileURLToPath(new URL("huddle.html", import.meta.url)),
           compute: fileURLToPath(
             new URL("compute-widget.html", import.meta.url),
+          ),
+          secretEntry: fileURLToPath(
+            new URL("secret-entry.html", import.meta.url),
           ),
         },
       },

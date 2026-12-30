@@ -6,7 +6,6 @@ import { profileKey } from "../profiles/target";
 import type { ChannelMessage, Profile } from "./contracts";
 import type { CustomEmoji } from "./emoji";
 import { workflowLabel } from "./workflow-attribution";
-import type { EventData } from "./events";
 
 export const FORWARD_TAG = "buzz:forward";
 /** Display attribution supplied by the forwarder, not proof of authorship. */
@@ -34,6 +33,9 @@ export function snapshotMessage(
     const { edited: _edited, ...unedited } = row;
     return {
       ...snapshot,
+      // Pin legacy ownership so media from the new note stays the sender's.
+      attachmentUrls:
+        snapshot.attachmentUrls ?? row.attachments.map(({ url }) => url),
       mentionLabels: displayedMentionLabels(
         {
           ...unedited,
@@ -108,16 +110,16 @@ export function forwardQuote(snapshot: ForwardSnapshot): string {
     .join("\n")}`;
 }
 export function forwardBody(snapshot: ForwardSnapshot, note: string): string {
-  return [literal(note.trim()), forwardQuote(snapshot)]
-    .filter(Boolean)
-    .join("\n\n");
+  return [note.trim(), forwardQuote(snapshot)].filter(Boolean).join("\n\n");
 }
 export function forwardTag(snapshot: ForwardSnapshot): string[] {
   return [FORWARD_TAG, "1", JSON.stringify(snapshot)];
 }
-export function readForward(
-  event: Pick<EventData, "kind" | "tags" | "content">,
-): Readonly<{ snapshot: ForwardSnapshot; note: string }> | undefined {
+export function readForward(event: {
+  kind: number;
+  content: string;
+  tags: readonly (readonly string[])[];
+}): Readonly<{ snapshot: ForwardSnapshot; note: string }> | undefined {
   if (event.kind !== 9) return;
   const tags = event.tags.filter(([name]) => name === FORWARD_TAG);
   if (tags.length !== 1) return;

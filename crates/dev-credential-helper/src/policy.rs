@@ -4,7 +4,7 @@
 /// Bumped when the request format or the set of served items changes.
 /// `just desktop me` installs one helper per protocol, so checkouts on
 /// different protocols each keep a helper that understands them.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 7;
 
 /// Largest value read or written, in either direction.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -139,14 +139,19 @@ pub fn allowed(operation: Operation, service: &str, account: &str) -> bool {
         "xyz.block.buzz.desktop.federated-session.debug" => hex64(account),
         // `me`'s own sign-ins, apart from plain debug builds'.
         "xyz.block.buzz.desktop.federated-session.debug-me" => hex64(account),
+        // The key saved before keys were per community, the record that it
+        // was given to the communities, and each community's own key.
         "xyz.block.buzz.desktop.jev-key.debug" | "dev.local.buzz.foundation.jev-key.debug" => {
-            account == "typesafe"
+            account == "typesafe" || account == "typesafe-adopted" || plain(account, "typesafe:")
         }
         "xyz.block.buzz.desktop.claude-api-key.debug" => account == "anthropic",
         // The device-wide environment variables for every local agent.
         "xyz.block.buzz.desktop.agent-env.debug" => account == "default",
-        // Each local agent's own environment variables, by its pubkey.
-        "xyz.block.buzz.desktop.agent-env.agent.debug" => hex64(account),
+        // Each local agent's own environment variables, by its pubkey, and its
+        // owning plugin tag, by `owner:<pubkey>`.
+        "xyz.block.buzz.desktop.agent-env.agent.debug" => {
+            hex64(account) || account.strip_prefix("owner:").is_some_and(hex64)
+        }
         // Each local agent's MCP slot index, by its pubkey, and each slot's
         // values, by `<pubkey>:<slot>`.
         "xyz.block.buzz.desktop.agent-env.mcp.debug" => match account.split_once(':') {
@@ -213,6 +218,7 @@ mod tests {
     fn serves_only_the_listed_items() {
         use Operation::*;
         let hex = "0123456789abcdef".repeat(4);
+        let owner = format!("owner:{hex}");
         let mcp_slot = format!("{hex}:0123456789ABCDEF");
         for (operation, service, account) in [
             (Read, "xyz.block.buzz.desktop.identity", "human"),
@@ -252,6 +258,21 @@ mod tests {
             (Read, "dev.local.buzz.foundation.jev-key.debug", "typesafe"),
             (
                 Replace,
+                "xyz.block.buzz.desktop.jev-key.debug",
+                "typesafe-adopted",
+            ),
+            (
+                Replace,
+                "xyz.block.buzz.desktop.jev-key.debug",
+                "typesafe:relay.example.com",
+            ),
+            (
+                Delete,
+                "dev.local.buzz.foundation.jev-key.debug",
+                "typesafe:relay.example.com:8443",
+            ),
+            (
+                Replace,
                 "xyz.block.buzz.desktop.claude-api-key.debug",
                 "anthropic",
             ),
@@ -271,6 +292,21 @@ mod tests {
                 Delete,
                 "xyz.block.buzz.desktop.agent-env.agent.debug",
                 hex.as_str(),
+            ),
+            (
+                Replace,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                owner.as_str(),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                owner.as_str(),
+            ),
+            (
+                Delete,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                owner.as_str(),
             ),
             (
                 Replace,
@@ -357,6 +393,14 @@ mod tests {
                 "human",
             ),
             (Read, "xyz.block.buzz.desktop.jev-key", "typesafe"),
+            (
+                Read,
+                "xyz.block.buzz.desktop.jev-key",
+                "typesafe:relay.example.com",
+            ),
+            (Read, "xyz.block.buzz.desktop.jev-key.debug", "typesafe:"),
+            (Read, "xyz.block.buzz.desktop.jev-key.debug", "typesafe:a/b"),
+            (Read, "xyz.block.buzz.desktop.jev-key.debug", "other"),
             (Read, "xyz.block.buzz.desktop.claude-api-key", "anthropic"),
             (Read, "xyz.block.buzz.desktop.agent-env.agent", hex.as_str()),
             (Read, "xyz.block.buzz.desktop.agent-env", "default"),
@@ -365,6 +409,11 @@ mod tests {
                 Read,
                 "xyz.block.buzz.desktop.agent-env.agent.debug",
                 upper.as_str(),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                &format!("owner:{upper}"),
             ),
             (
                 Read,

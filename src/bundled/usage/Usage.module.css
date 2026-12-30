@@ -255,3 +255,75 @@
 .figures tbody th {
   font-weight: inherit;
 }
+
+.spendAmount {
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+.spendHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-control-inset);
+}
+.spendTotal {
+  color: var(--text-standard);
+  font-size: var(--text-label);
+  line-height: var(--text-label--line-height);
+  letter-spacing: var(--text-label--letter-spacing);
+  font-weight: var(--text-label--font-weight);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+.spendList {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.spendItem {
+  display: flex;
+}
+.spendItem .spendAmount,
+.spendMenuAmount {
+  color: var(--text-standard);
+  font-size: var(--text-body);
+  line-height: var(--text-body--line-height);
+}
+.spendName {
+  flex: 1;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The agents past the list, counted where their rows would be. */
+.spendMore {
+  display: flex;
+  align-items: center;
+  min-block-size: var(--size-row);
+  margin: 0;
+  padding-inline: var(--space-control-inset);
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+}
+/* In the composer's tool menu, inset like MenuItem so the count aligns with the avatars. */
+.spendMenuMore {
+  padding-inline: var(--space-3);
+}
+.spendFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-block-start: var(--space-1);
+  padding: var(--space-2) var(--space-control-inset);
+  border-top: 1px solid var(--border-standard);
+  white-space: nowrap;
+}

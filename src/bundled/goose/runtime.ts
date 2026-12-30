@@ -1,5 +1,6 @@
 import { GooseVoiceSettings } from "./voice-settings";
 import { openVoice, seatBound, VOICE_STOP_TIMEOUT_MS } from "./voice";
+import type { PRESET } from "../../features/agents/recommended";
 import { ownerInstructions } from "../../features/agent-harness/plugin-instructions";
 import {
   ProjectSource,
@@ -25,14 +26,14 @@ import {
 // signed by the agent's native-held key; the runtime only reports a turn that
 // fails.
 import type { Context } from "../../buzz-mcp/client";
-import {
-  coreMemorySection,
-  MemoryReads,
-  READ_TIMEOUT_MS,
-} from "../../features/agent-harness/core-memory";
+import { coreMemorySection } from "../../features/agent-harness/core-memory";
 import { RESUMED_PROMPT } from "../../buzz-mcp/prompt";
 import { respond } from "../../buzz-mcp/rpc";
-import { appClient, readFile, relayKeyOf } from "../../buzz-mcp/app-client";
+import { appClient, readFile } from "../../buzz-mcp/app-client";
+import {
+  CommunityTools,
+  replyTags,
+} from "../../features/agent-harness/community-tools";
 import {
   type AddedTool,
   addedKey,
@@ -66,7 +67,7 @@ import {
 import type { TranscriptTurn } from "../../features/agents/activity-transcript";
 import {
   ownerReads,
-  readyOwnerReads,
+  readyAgentReads,
   type AgentReads,
   workflowMarked,
 } from "../../features/agents/reads";
@@ -97,16 +98,13 @@ import type { EventData } from "../../features/relay/events";
 import type { RelayData } from "../../features/relay/service";
 import { threadReference } from "../../features/relay/thread-reference";
 import { turnChannel, turnOf } from "../../features/agent-harness/plugin-wake";
+import { type Scope, systemPrompt, turnPrompt } from "../claude-code/prompt";
 import {
-  CONTEXT_LIMIT,
-  type Scope,
-  systemPrompt,
-  turnPrompt,
-} from "../claude-code/prompt";
-import { readAuthorNames } from "../../features/agent-harness/author-names";
+  readConversation,
+  unseenAfter,
+} from "../../features/agent-harness/conversation";
 import {
-  project,
-  readCanvas,
+  readProject,
   worksElsewhere,
 } from "../../features/agent-harness/project";
 import { referencedSkills } from "../../features/agent-harness/referenced-folders";
@@ -147,13 +145,18 @@ import {
 } from "./goose";
 import { forwardedTurn, type GatewayProvider } from "./forwarded";
 import { marked, sessionTags, unforged } from "./transcript";
+import { reportReplies } from "./usage";
+import { abortable } from "../../shared/abortable";
 import {
   absolute,
-  abortable,
   AgentProcess,
   AgentSessions,
   localSessions,
 } from "./sessions";
+import type {
+  AcpSession,
+  TurnRoute,
+} from "../../features/agent-harness/acp/session";
 import type { AcpMcp } from "../../features/agent-harness/acp/types";
 import {
   acpServers,
@@ -186,6 +189,9 @@ export type Config = Readonly<{
   /** The context size, in tokens, its sessions compact at, when below
    * goose's own; unset is goose's default. This device's only. */
   compactAt?: string;
+  /** On Recommended, whose provider, model and thinking level runs replace
+   * these. */
+  preset?: typeof PRESET;
 }>;
 export const DEFAULT_CONFIG: Config = Object.freeze({
   model: "",
@@ -207,8 +213,6 @@ export const running = (
   candidate: RecommendedCandidate | null | undefined,
 ): Config => followRecommended(value, config(value), candidate);
 
-const CONVERSATION_READ_TIMEOUT_MS = 4_000;
-const CHAT = [9, 40002];
 const TITLE_LIMIT = 80;
 
 /** A watch's or timer's prompt, after a context naming the agent as a
@@ -259,6 +263,11 @@ type Entry = {
   /** Forwarded turns running, by conversation, for its status view: their
    * sessions run outside `sessions`. */
   forwarding: Map<string, Readonly<{ sessionId?: string; at: number }>>;
+  /** Forwarded turns a later message of the conversation can steer now. */
+  steerers: Map<string, Steerer>;
+  /** Messages waiting for a turn of their own, by conversation: none may be
+   * passed by a steer. */
+  waiting: Map<string, number>;
   config: Config;
   /** The team sections of the latest run; a change reopens idle sessions. */
   team: string;
@@ -324,7 +333,7 @@ export class GooseRuntime {
     entry.sessions.reconfigure(true);
     pending.resolve();
   }
-  private readonly memoryReads = new MemoryReads();
+  private readonly community = new CommunityTools((key) => this.reads(key));
   private readonly listeners = new Set<() => void>();
   private readonly views = new Map<
     AgentKey,
@@ -974,7 +983,7 @@ export class GooseRuntime {
       // A workflow's mention waits out a reconnect; the check below decides.
       const ready = workflowMarked(trigger.event, agent.owner);
       const reads = ready
-        ? await readyOwnerReads(
+        ? await readyAgentReads(
             this.relay(agent.key),
             agent,
             signal,
@@ -1018,7 +1027,7 @@ export class GooseRuntime {
     // community, or one still listing its channels, does not know yet: it
     // waits, as a workflow's mention does, rather than answer a Solo chat or
     // a DM as a thread. A community that knows it answers at once.
-    await readyOwnerReads(
+    await readyAgentReads(
       this.relay(agent.key),
       agent,
       signal,
@@ -1034,6 +1043,7 @@ export class GooseRuntime {
       agent.owner,
       channel,
       signal,
+      agent.pubkey,
     );
     // Where the host placed it; this harness has no rules of its own.
     const turn = turnOf(trigger, delivery, channel, solo);
@@ -1210,17 +1220,10 @@ export class GooseRuntime {
             : {}),
         };
         if (gateway) {
-          // A forwarded turn always starts one: its route chooses now.
-          const chosen = chooseModel ? await chooseModel() : {};
-          if (!chosen) {
-            delivered = Promise.resolve({ ok: true, undelivered: true });
-            return;
-          }
-          delivered = this.forwarded(entry, agent.key, key, gateway, {
+          const forwardTurn = {
             ...options,
-            ...chosen,
             activity: { ...activity, current: valid },
-            prompt: async (fresh) => {
+            prompt: async (fresh: boolean) => {
               if (!valid()) return undefined;
               // A wake is rebuilt as it is sent, as a refresh would be.
               if (!fresh && !wake) return { text, shown };
@@ -1237,9 +1240,42 @@ export class GooseRuntime {
                 shown: rebuilt.shown,
               };
             },
-          });
+          };
+          // A running turn at the same route and thread takes it as a steer,
+          // unless a message before it waits for a turn of its own.
+          const steerer = entry.steerers.get(key);
+          const steered =
+            steerer?.mark === steerMark(gateway.route.revision, gateway.turn) &&
+            !entry.waiting.has(key)
+              ? await steerer.steer(forwardTurn)
+              : undefined;
+          if (steered) {
+            delivered = steered.settled;
+            return;
+          }
+          const start = this.waits(entry, key);
+          // A forwarded turn of its own: its route chooses now.
+          let chosen: Awaited<ReturnType<TurnRoute>> | undefined;
+          try {
+            chosen = chooseModel ? await chooseModel() : {};
+          } finally {
+            if (!chosen) start();
+          }
+          if (!chosen) {
+            delivered = Promise.resolve({ ok: true, undelivered: true });
+            return;
+          }
+          delivered = this.forwarded(
+            entry,
+            agent.key,
+            key,
+            gateway,
+            { ...forwardTurn, ...chosen },
+            start,
+          ).finally(start);
           return;
         }
+        const waited = this.waits(entry, key);
         delivered = entry.sessions.deliver(key, text, shown, {
           ...options,
           ...(chooseModel ? { route: chooseModel } : {}),
@@ -1269,6 +1305,7 @@ export class GooseRuntime {
           // A Solo chat takes the name goose gives its first session.
           ...(solo && named ? { named } : {}),
         });
+        void delivered.then(waited, waited);
       },
     );
     const handed = handoff.done;
@@ -1305,7 +1342,8 @@ export class GooseRuntime {
         (!nextModel || nextModel === picks.model) &&
         (!nextEffort || nextEffort === picks.effort),
       picks,
-      handed,
+      // A later message waits for this one's handoff, not for its failure.
+      handed: handed.catch(() => undefined),
       settled: Promise.all([same ? prior?.settled : undefined, done]).then(() =>
         entry.sessions.idle(key),
       ),
@@ -1533,13 +1571,18 @@ export class GooseRuntime {
     key: string,
     gateway: ForwardRoute,
     turn: ForwardTurn,
+    /** Told once the turn holds the conversation. */
+    started?: () => void,
   ): Promise<Settled> {
     // The delivery's deadline ends only its wait for the conversation, as
     // an ordinary delivery's does; a turn that has it runs on.
     return entry.sessions
       .exclusive(
         key,
-        (held) => this.forward(entry, agent, key, gateway, turn, held),
+        (held) => {
+          started?.();
+          return this.forward(entry, agent, key, gateway, turn, held);
+        },
         undefined,
         turn.signal,
       )
@@ -1550,6 +1593,21 @@ export class GooseRuntime {
             ? { ok: false, error: LATE, undelivered: true }
             : { ok: false, error: message(error) },
       );
+  }
+
+  /** Counts a message of conversation `key` waiting for a turn of its own;
+   * the answer, called once or more, says it no longer waits. */
+  private waits(entry: Entry, key: string) {
+    const { waiting } = entry;
+    waiting.set(key, (waiting.get(key) ?? 0) + 1);
+    let left = false;
+    return () => {
+      if (left) return;
+      left = true;
+      const rest = (waiting.get(key) ?? 1) - 1;
+      if (rest) waiting.set(key, rest);
+      else waiting.delete(key);
+    };
   }
 
   /** Compacts the saved session a forwarded turn left: by its own turn of
@@ -1681,6 +1739,7 @@ export class GooseRuntime {
         subagents,
       ));
     const { activity } = turn;
+    let steerer: Steerer | undefined;
     const done = forwardedTurn(
       {
         open: (signal) =>
@@ -1699,10 +1758,12 @@ export class GooseRuntime {
               ? AbortSignal.any([signal, turn.signal])
               : signal,
           ),
-        start: async (env, onProcess) => {
+        start: async (env, onProcess, signal) => {
           const goose = await GooseProcess.start(desktop.spawn, {
             cwd: await workspace(),
             env,
+            // The turn waits on it, so it may make room.
+            makeRoom: { signal },
             // Its Buzz tools' server counts in the pool sessions share.
             serve: entry.sessions.pooled((handler, options) =>
               this.serve(handler, options),
@@ -1715,6 +1776,7 @@ export class GooseRuntime {
               secrets: ["agent-env"],
             }),
           });
+          reportReplies(goose, agent);
           // Unread, no session resumes and a new one keeps no print.
           await print(goose).catch(() => undefined);
           return goose;
@@ -1776,6 +1838,57 @@ export class GooseRuntime {
               this.usageOn() ? key : undefined,
             );
         },
+        // A conversation's later message joins the running prompt; a one-off
+        // turn has no conversation to take one from.
+        ...(held && {
+          steerable: (session: AcpSession | undefined, revision?: number) => {
+            if (steerer && entry.steerers.get(key) === steerer)
+              entry.steerers.delete(key);
+            steerer = undefined;
+            if (!session) return;
+            const own: Steerer = {
+              mark: steerMark(revision ?? gateway.route.revision, gateway.turn),
+              steer: async (next) => {
+                const first = await next.prompt(false);
+                if (!first || entry.steerers.get(key) !== own) return undefined;
+                let nextShown = first.shown;
+                const steered = await session.steerRun(
+                  first.text,
+                  {
+                    ...next.activity,
+                    // Wrapped as a steer when sent.
+                    refresh: async () => {
+                      const prompt = await next.prompt(false);
+                      nextShown = prompt?.shown ?? nextShown;
+                      return prompt?.text ?? first.text;
+                    },
+                    delivered: () => {
+                      if (nextShown !== undefined) held.shown(nextShown);
+                      next.activity?.delivered?.();
+                    },
+                  },
+                  next.model,
+                  next.effort,
+                );
+                // One goose took ends as the turn does, which says its
+                // failure; one it never took answers for itself.
+                return (
+                  steered && {
+                    settled: steered.settled.then(async (result) => {
+                      if (result.undelivered) return result;
+                      const outcome = await done;
+                      if (outcome.stopped)
+                        return { ok: true, stopped: true as const };
+                      return outcome.ok ? result : { ok: false };
+                    }),
+                  }
+                );
+              },
+            };
+            steerer = own;
+            entry.steerers.set(key, own);
+          },
+        }),
         outlives: (retirement, exited) => {
           // Before the turn ends: by then, one whose process exited is
           // confirmed retired or failed.
@@ -1883,10 +1996,10 @@ export class GooseRuntime {
         kind: 9,
         content,
         tags: [
-          ["h", channel],
-          ...(topLevel
-            ? []
-            : [["e", threadReference(event)?.rootId ?? event.id, "", "reply"]]),
+          ...replyTags(
+            channel,
+            topLevel ? undefined : (threadReference(event)?.rootId ?? event.id),
+          ),
           ...tags,
         ],
       })
@@ -1913,14 +2026,13 @@ export class GooseRuntime {
     const summary = await reads?.channel(channelId);
     const dm = summary?.dm === true;
     const thread = threadReference(event);
-    const rootId = thread?.rootId ?? event.id;
     // A Solo chat is one conversation, as a DM is.
     const key =
       admitted ??
       scopedSessionKey(
         sessionScope,
         channelId,
-        topLevel || dm ? undefined : rootId,
+        topLevel || dm ? undefined : (thread?.rootId ?? event.id),
       );
 
     // The conversation it was admitted to, not the scope as it is now.
@@ -1937,58 +2049,20 @@ export class GooseRuntime {
     // its own, whatever folder the chat kept.
     const folder = reads ? this.folder(agent.key, key) : undefined;
     const chosen = this.installed(entry, channelId, key);
-    const ownerCanvas = reads?.canvas;
-    const reading = solo
-      ? readCanvas(
-          ownerCanvas && owner
-            ? () => ownerCanvas(channelId, owner)
-            : undefined,
-        ).then(
-          (read) => read && project(read.text, worksElsewhere(folder, chosen)),
-        )
-      : Promise.resolve(undefined);
-    const threadRead = (thread || (resumed && !dm)) && !topLevel;
-    let earlier: readonly EventData[] = [];
-    if (reads && (thread || dm || topLevel || resumed))
-      try {
-        const events = await reads.read(
-          threadRead
-            ? [
-                { ids: [rootId], "#h": [channelId], limit: 1 },
-                { kinds: CHAT, "#h": [channelId], "#e": [rootId], limit: 200 },
-              ]
-            : [{ kinds: CHAT, "#h": [channelId], limit: CONTEXT_LIMIT + 1 }],
-          AbortSignal.timeout(CONVERSATION_READ_TIMEOUT_MS),
-        );
-        earlier = events
-          .filter(
-            (item) =>
-              CHAT.includes(item.kind) &&
-              item.tags.some(
-                ([key, value]) => key === "h" && value === channelId,
-              ) &&
-              item.id !== event.id &&
-              (resumed || item.created_at <= event.created_at),
-          )
-          .sort((a, b) => a.created_at - b.created_at);
-      } catch (error) {
-        console.warn("goose could not read the conversation", error);
-      }
-    // A session already has its own replies; a new one is shown them too.
-    const unseen = earlier.filter(
-      (item) =>
-        item.created_at > seen && (!seen || item.pubkey !== agent.pubkey),
-    );
-    const signingAuthority = reads?.workflowAuthority();
-    const [names, canvas] = await Promise.all([
-      readAuthorNames(
-        reads,
-        [event, ...unseen.slice(-CONTEXT_LIMIT)],
-        signingAuthority,
-      ),
-      reading,
+    const [{ inThread, ...conversation }, loadedProject] = await Promise.all([
+      readConversation(reads, {
+        label: "goose",
+        event,
+        channelId,
+        channel: summary,
+        topLevel,
+        resumed,
+        unseen: unseenAfter(seen, agent.pubkey),
+      }),
+      solo
+        ? readProject(reads, owner, channelId, worksElsewhere(folder, chosen))
+        : undefined,
     ]);
-    const loadedProject = canvas;
     const turnProject =
       scope === "community" && admitted && current()
         ? entry.project.preview(channelId, solo ? loadedProject : NO_PROJECT)
@@ -2010,20 +2084,17 @@ export class GooseRuntime {
         dm,
       },
       ...(thread ? { thread } : {}),
-      context: unseen,
+      ...conversation,
       /** created_at of the newest event the turn is shown. A thread read in a
        * channel session stops at the event: the other threads were not read. */
       shown:
-        threadRead && key === channelId
+        inThread && key === channelId
           ? event.created_at
           : Math.max(
               event.created_at,
-              ...unseen.map((item) => item.created_at),
+              ...conversation.context.map((item) => item.created_at),
             ),
-      total: earlier.length + 1,
       owner,
-      ...(signingAuthority ? { signingAuthority } : {}),
-      names,
       ...(projectContext ? { project: projectContext } : {}),
       ...(scope === "community" && turnProject
         ? { acceptProject: () => entry.project.resolve(channelId, turnProject) }
@@ -2067,6 +2138,8 @@ export class GooseRuntime {
       tools: undefined as unknown as ToolServer,
       retiring: new Set(),
       forwarding: new Map(),
+      steerers: new Map(),
+      waiting: new Map(),
       contexts: new Map(),
       folders: new Map(),
       located: new Map(),
@@ -2079,6 +2152,8 @@ export class GooseRuntime {
       message,
       workSignal,
       contextTokens,
+      _pinned,
+      normalCompletionReason,
     ) => {
       const handle = entry.handle;
       // A call in a conversation answers only while its turn runs unstopped.
@@ -2100,8 +2175,12 @@ export class GooseRuntime {
       const client = () =>
         handle &&
         appClient(handle, {
+          attentionSession: conversation,
+          workspaceContext: conversation === COMMUNITY_SESSION ? {} : context,
           signal,
           callSignal: signal,
+          ...(workSignal &&
+            normalCompletionReason && { normalCompletionReason }),
           // Operation-backed tools need a native call. A forwarded turn's
           // session runs outside `sessions`, so it gets neither.
           ...(turn && { check: turn, nativeCall: turn }),
@@ -2122,11 +2201,7 @@ export class GooseRuntime {
             )) as { data: string };
             return JSON.parse(data);
           },
-          relayAuthor: this.relay(agent)?.snapshot().session.relayAuthor,
-          signingAuthority: relayKeyOf(
-            ownerReads(this.relay(agent), pubkeyOf(agent)),
-          ),
-          searchFrom: this.relay(agent)?.snapshot().session.searchFrom,
+          ...this.community.options(agent),
           read: (path) => {
             // Relative to where the conversation's session runs. While Buzz
             // reconnects, that is the folder its session started in.
@@ -2145,8 +2220,6 @@ export class GooseRuntime {
                 )
               : this.desktop.readFile(path, { cwd });
           },
-          memories: (slug, strong) => this.memories(agent, slug, strong),
-          remembered: () => this.forget(agent),
         });
       const context = (conversation && entry.contexts.get(conversation)) || {};
       return respond(client, context, message, this.added());
@@ -2338,27 +2411,6 @@ export class GooseRuntime {
         reportMcpFailures(handle.pubkey, list, failed, values),
     };
   }
-
-  /** The agent's memory, or only entry `slug`, as the owner's reads of its
-   * community give it: it is encrypted to the owner, so no agent key is
-   * needed. */
-  private memories(agent: AgentKey, slug?: string, strong?: boolean) {
-    const pubkey = pubkeyOf(agent);
-    const reads = this.reads(agent);
-    if (!reads) return Promise.reject(new Error("Buzz is not connected"));
-    return this.memoryReads.read(
-      reads,
-      pubkey,
-      AbortSignal.timeout(READ_TIMEOUT_MS),
-      slug,
-      strong,
-    );
-  }
-  private forget(agent: AgentKey) {
-    const pubkey = pubkeyOf(agent);
-    const reads = this.reads(agent);
-    if (reads) this.memoryReads.forget(reads.connection, pubkey);
-  }
 }
 
 type Gateway = Readonly<{ route: EligibleRoute; turn: TurnContext }>;
@@ -2382,6 +2434,20 @@ type ForwardTurn = Readonly<{
   effort?: string;
   kept?: string;
 }>;
+
+/** A running forwarded turn's steer, for messages at its `mark`: the steered
+ * message's answer, or undefined when it can't join and needs its own turn. */
+type Steerer = Readonly<{
+  mark: string;
+  steer(
+    turn: ForwardTurn,
+  ): Promise<Readonly<{ settled: Promise<Settled> }> | undefined>;
+}>;
+/** A steered message runs under the turn's frozen headers, which name the
+ * turn's first message and trigger, as Codex's do: another route or thread
+ * needs its own turn. */
+const steerMark = (revision: number, turn: TurnContext) =>
+  JSON.stringify([revision, turn.channel_id, turn.thread_id]);
 
 const COMMUNITY_FORWARDING_UNSUPPORTED =
   "Goose cannot use the agent gateway with Community session scope. Choose Thread or Channel scope.";

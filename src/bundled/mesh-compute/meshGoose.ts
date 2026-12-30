@@ -125,6 +125,7 @@ export class MeshGoose {
     // The turn's one session, as its latest tool call reported it.
     let contextTokens: number | undefined;
     const client = appClient(guarded, {
+      workspaceContext: context,
       // Each message it posts carries its session's context size.
       contextTokens: () => contextTokens,
       read: (path) => readFile(this.deps.spawn, cwd, path, signal),
@@ -191,21 +192,32 @@ export class MeshGoose {
       await check();
       const settled = await session.send(prompt);
       signal.throwIfAborted();
-      if (!settled.ok) throw new Error(settled.error || "goose ended the turn");
       const text = settled.text?.trim() ?? "";
+      const answered = settled.answered === true;
+      if (!settled.ok && !(settled.limitStop && (answered || text)))
+        throw new Error(settled.error || "goose ended the turn");
+      const limitNote =
+        !settled.ok && settled.limitStop && settled.error
+          ? `\n\n(${settled.error})`
+          : "";
+      const reply = text ? `${text}${limitNote}` : "";
       saved.messages.push({
         role: "assistant",
         created: Math.floor(Date.now() / 1000),
         content: [
           {
             type: "text",
-            text: text || "(answered with Buzz tools)",
+            text:
+              reply ||
+              (answered && limitNote
+                ? `(answered with Buzz tools)${limitNote}`
+                : "(answered with Buzz tools)"),
           },
         ],
       });
       await check();
       // Empty model output alone is not evidence of a Buzz answer.
-      return { text, answered: settled.answered === true };
+      return { text: reply, answered };
     } catch (error) {
       saved.messages.push({
         role: "assistant",

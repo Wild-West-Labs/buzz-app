@@ -3,7 +3,6 @@ import {
   type CSSProperties,
   type RefObject,
   useCallback,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -12,6 +11,7 @@ import {
 } from "react";
 import { SmileyIcon } from "../../shared/design-system/icons";
 import { useReadyImage } from "../../shared/design-system/useReadyImage";
+import { useSharpImage } from "../../shared/design-system/useSharpImage";
 import { Button } from "../../shared/design-system/ui/Button";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { ReactionDelivery, ReactionTool } from "../conversation/ReactionTool";
@@ -27,7 +27,7 @@ import type {
 } from "../relay/contracts";
 import { isReactionShortcode, type CustomEmoji } from "../relay/emoji";
 import type { RelaySession } from "../relay/session";
-import { selectProfiles } from "../relay/profile-selection";
+import { useProfiles } from "../relay/react";
 import styles from "./Messages.module.css";
 import { isUnicodeEmojiOnly } from "./emoji-size";
 import { catalogEmoji, useReactionEmoji } from "./reaction-emoji";
@@ -134,7 +134,7 @@ function ReactionGlyph({
   session: RelaySession;
 }) {
   const emoji = useReactionEmoji(reaction, session);
-  const source = emoji ? session.media(emoji.url) : undefined;
+  const source = emoji ? session.media(emoji.url, "emoji") : undefined;
   return source ? (
     <ReactionImage key={source} source={source} reaction={reaction} />
   ) : (
@@ -149,7 +149,9 @@ function ReactionImage({
   source: string;
   reaction: MessageReaction;
 }) {
-  const { status, failing, image } = useReadyImage(source, "eager");
+  const ready = useReadyImage(source, "eager");
+  const { status, failing } = ready;
+  const image = useSharpImage(ready);
   // A source that failed keeps the placeholder until a retry loads.
   const placeholder = failing && status !== "loaded";
   return (
@@ -211,15 +213,10 @@ function ReactionPreviewContent({
       ? [session.viewer, ...authorIds.filter((id) => id !== session.viewer)]
       : authorIds;
   }, [authorIds, session.viewer]);
-  const reactorProfiles = useMemo(
-    () => selectProfiles(session.profiles, previewAuthors),
-    [session.profiles, previewAuthors],
-  );
-  const loadedReactors = useSyncExternalStore(
-    reactorProfiles.subscribe,
-    reactorProfiles.snapshot,
-    reactorProfiles.snapshot,
-  );
+  // Opening enriches a small first page, never pointer transit across a pill.
+  const loadedReactors = useProfiles(session.profiles, previewAuthors, {
+    ensure: previewAuthors.slice(0, 32),
+  });
   const users = previewAuthors.map((authorId) =>
     authorId === session.viewer
       ? "You"
@@ -227,12 +224,6 @@ function ReactionPreviewContent({
         profiles?.get(authorId)?.name ??
         authorId.slice(0, 10)),
   );
-  // Opening enriches a small first page, never pointer transit across a pill.
-  useEffect(() => {
-    void session.profiles
-      .ensure(previewAuthors.slice(0, 32), "background")
-      .catch(() => {});
-  }, [session.profiles, previewAuthors]);
   const observePeople = useCallback(
     (element: HTMLElement | null) => {
       peopleList.current = element;
@@ -343,15 +334,9 @@ function ReactionEmoji({
   // Who reacted stays readable to people who cannot react.
   const shown = previewOpen && !previewDismissed && !busy;
   const grouped = authorIds.length > 1;
-  const labelProfiles = useMemo(
-    () => selectProfiles(session.profiles, grouped ? [] : authorIds),
-    [session.profiles, grouped, authorIds],
-  );
-  const loadedLabel = useSyncExternalStore(
-    grouped ? noSubscribe : labelProfiles.subscribe,
-    labelProfiles.snapshot,
-    labelProfiles.snapshot,
-  );
+  const loadedLabel = useProfiles(session.profiles, grouped ? [] : authorIds, {
+    ensure: false,
+  });
   const authorId = authorIds[0] ?? "";
   const user =
     authorId === session.viewer

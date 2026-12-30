@@ -1,6 +1,7 @@
 import {
   useEffect,
   useEffectEvent,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -20,17 +21,21 @@ import {
   SendIcon,
 } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
-import { DateTimePicker } from "../../shared/design-system/ui/DateTimePicker";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { EmptyState } from "../../shared/design-system/ui/EmptyState";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
 import {
   MenuGroupLabel,
+  MenuIcon,
   MenuItem,
+  MenuNote,
   MenuPopup,
   MenuRoot,
   MenuSection,
+  MenuSubmenu,
+  MenuSubmenuPopup,
+  MenuSubmenuTrigger,
   MenuTrailing,
   MenuTrigger,
 } from "../../shared/design-system/ui/Menu";
@@ -43,6 +48,11 @@ import {
 } from "../../shared/design-system/ui/Popover";
 import type { RelaySession } from "../relay/session";
 import { ComposerSheet } from "./ComposerSheet";
+import {
+  FutureTimePicker,
+  FutureTimeSummary,
+  useFutureTime,
+} from "./FutureTime";
 import { useComposerHost, useComposerScope } from "./composer-overlay";
 import { MessageListRow } from "./MessageListRow";
 import { schedulePresets } from "./schedule-presets";
@@ -65,31 +75,6 @@ export function sendTimePhrase(at: number, now = nowSeconds()) {
   return /^(Today|Tomorrow|Yesterday) /.test(label)
     ? `${label[0]?.toLowerCase() ?? ""}${label.slice(1)}`
     : label;
-}
-
-/** The local time zone's everyday name ("Eastern Time"), or its zone id. */
-function zoneName(at: Date) {
-  for (const timeZoneName of ["longGeneric", "short"] as const) {
-    try {
-      const name = new Intl.DateTimeFormat([], { timeZoneName })
-        .formatToParts(at)
-        .find((part) => part.type === "timeZoneName")?.value;
-      if (name) return name;
-    } catch {
-      // An older engine without this style tries the next one.
-    }
-  }
-  return Intl.DateTimeFormat().resolvedOptions().timeZone;
-}
-
-const STEP_MINUTES = 15;
-
-/** An hour from now, on the next whole `STEP_MINUTES`. */
-function defaultTime(now: number) {
-  const date = new Date((now + 3600) * 1000);
-  const minutes = date.getMinutes() + (date.getSeconds() ? 1 : 0);
-  date.setMinutes(Math.ceil(minutes / STEP_MINUTES) * STEP_MINUTES, 0, 0);
-  return date;
 }
 
 /** Choose a send time, inside a popover anchored to the control that asked. */
@@ -154,19 +139,10 @@ function ScheduleTimeForm({
   close(): void;
   confirm(at: number): Promise<void> | void;
 }) {
-  const [opened] = useState(nowSeconds);
-  const [value, setValue] = useState(() =>
-    initial !== undefined && initial > opened && initial <= opened + maxAhead
-      ? new Date(initial * 1000)
-      : defaultTime(opened),
-  );
+  const time = useFutureTime({ initial, maxAhead });
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
-  const min = new Date((opened + 60) * 1000);
-  const max = new Date((opened + maxAhead) * 1000);
-  const at = Math.floor(value.getTime() / 1000);
-  const now = nowSeconds();
-  const valid = at > now && at <= now + maxAhead;
+  const { at, valid } = time;
   const submit = async () => {
     if (!valid || pending) return;
     setPending(true);
@@ -190,29 +166,13 @@ function ScheduleTimeForm({
       }}
     >
       <PopoverTitle>{title}</PopoverTitle>
-      <DateTimePicker
-        value={value}
-        onChange={(next) => {
-          setValue(next);
-          setError(undefined);
-        }}
-        min={min}
-        max={max}
-        step={STEP_MINUTES}
+      <FutureTimePicker
+        time={time}
         label="Send"
         disabled={pending}
+        onChange={() => setError(undefined)}
       />
-      <p role="status" className={`text-body-sm text-subtle ${styles.summary}`}>
-        {valid
-          ? `Sends ${value.toLocaleString([], {
-              weekday: "short",
-              month: "short",
-              day: "numeric",
-              hour: "numeric",
-              minute: "2-digit",
-            })} · ${zoneName(value)}`
-          : `Choose a time in the future, within ${Math.floor(maxAhead / 86_400)} days.`}
-      </p>
+      <FutureTimeSummary time={time} verb="Sends" />
       {error && (
         <p role="alert" className="text-body-sm text-danger">
           {error}
@@ -359,6 +319,8 @@ export function ScheduleSend({
   rootId,
   disabled,
   onSchedule,
+  submenu,
+  onPickerChange,
 }: {
   scheduled: ScheduledSends;
   channelId: string;
@@ -366,9 +328,23 @@ export function ScheduleSend({
   /** Scheduling the current draft is not possible right now. */
   disabled: boolean;
   onSchedule(at: number): void;
+  /** Draws a row of an enclosing menu that opens the presets beside it,
+   * instead of a toolbar button. The date and time picker then opens from
+   * `anchor`, the control that opened the menu. */
+  submenu?: Readonly<{ anchor: Element | null }> | undefined;
+  /** The date and time picker opened or closed. */
+  onPickerChange?: ((open: boolean) => void) | undefined;
 }) {
   const state = useScheduled(scheduled);
-  const [custom, setCustom] = useState(false);
+  const [custom, setCustomState] = useState(false);
+  const setCustom = (open: boolean) => {
+    setCustomState(open);
+    onPickerChange?.(open);
+  };
+  const pickerChange = useRef(onPickerChange);
+  pickerChange.current = onPickerChange;
+  // A picker that goes away with this control is closed.
+  useEffect(() => () => pickerChange.current?.(false), []);
   const [trigger, setTrigger] = useState<HTMLElement | null>(null);
   const { limits } = scheduled;
   const [, tick] = useState(0);
@@ -438,6 +414,71 @@ export function ScheduleSend({
       ? `You have the most scheduled messages this community allows (${limits.maxPending}).`
       : undefined;
   const cannotSchedule = disabled || !!blocked;
+  const choices = (
+    <>
+      {presets.map((preset) => (
+        <MenuItem
+          key={preset.label}
+          disabled={cannotSchedule}
+          // From now, even if the menu stayed open a while.
+          onClick={() =>
+            onSchedule(
+              schedulePresets(new Date(), limits.maxAhead).find(
+                (fresh) => fresh.label === preset.label,
+              )?.at ?? preset.at,
+            )
+          }
+        >
+          {preset.label}
+          <MenuTrailing>{preset.hint}</MenuTrailing>
+        </MenuItem>
+      ))}
+    </>
+  );
+  const pick = (
+    <MenuItem
+      disabled={cannotSchedule}
+      // The menu hands focus back to its button first, then the picker
+      // opens beside it.
+      onClick={() => requestAnimationFrame(() => setCustom(true))}
+    >
+      Pick date & time…
+    </MenuItem>
+  );
+  const picker = (
+    <SchedulePopover
+      anchor={submenu ? submenu.anchor : trigger}
+      open={custom}
+      onOpenChange={setCustom}
+      title="Schedule send"
+      confirmLabel="Schedule"
+      maxAhead={limits.maxAhead}
+      confirm={(scheduledAt) => {
+        setCustom(false);
+        onSchedule(scheduledAt);
+      }}
+    />
+  );
+  if (submenu)
+    return (
+      <>
+        <MenuSubmenu onOpenChange={(open) => open && setOpenedAt(new Date())}>
+          {/* A blocked community still opens it, to say why. */}
+          <MenuSubmenuTrigger disabled={disabled && !blocked}>
+            <MenuIcon>
+              <ClockUpIcon size={16} />
+            </MenuIcon>
+            Schedule send
+          </MenuSubmenuTrigger>
+          <MenuSubmenuPopup aria-label="Schedule send">
+            {blocked && <MenuNote>{blocked}</MenuNote>}
+            <MenuSection>{choices}</MenuSection>
+            <MenuSection>{pick}</MenuSection>
+          </MenuSubmenuPopup>
+        </MenuSubmenu>
+        {picker}
+      </>
+    );
   return (
     <>
       <span className={styles.divider} aria-hidden="true" />
@@ -458,48 +499,12 @@ export function ScheduleSend({
         <MenuPopup align="start">
           <MenuSection>
             <MenuGroupLabel>Schedule send</MenuGroupLabel>
-            {presets.map((preset) => (
-              <MenuItem
-                key={preset.label}
-                disabled={cannotSchedule}
-                // From now, even if the menu stayed open a while.
-                onClick={() =>
-                  onSchedule(
-                    schedulePresets(new Date(), limits.maxAhead).find(
-                      (fresh) => fresh.label === preset.label,
-                    )?.at ?? preset.at,
-                  )
-                }
-              >
-                {preset.label}
-                <MenuTrailing>{preset.hint}</MenuTrailing>
-              </MenuItem>
-            ))}
+            {choices}
           </MenuSection>
-          <MenuSection>
-            <MenuItem
-              disabled={cannotSchedule}
-              // The menu hands focus back to its button first, then the
-              // picker opens beside it.
-              onClick={() => requestAnimationFrame(() => setCustom(true))}
-            >
-              Pick date & time…
-            </MenuItem>
-          </MenuSection>
+          <MenuSection>{pick}</MenuSection>
         </MenuPopup>
       </MenuRoot>
-      <SchedulePopover
-        anchor={trigger}
-        open={custom}
-        onOpenChange={setCustom}
-        title="Schedule send"
-        confirmLabel="Schedule"
-        maxAhead={limits.maxAhead}
-        confirm={(scheduledAt) => {
-          setCustom(false);
-          onSchedule(scheduledAt);
-        }}
-      />
+      {picker}
     </>
   );
 }
@@ -540,8 +545,9 @@ export function ComposerScheduledBar({
 }) {
   const state = useScheduled(scheduled);
   const view = useComposerScope();
-  const host = useComposerHost(view?.handle);
   const [open, setOpen] = useState(false);
+  // Finding the host reads layout, so measure only while the list needs it.
+  const host = useComposerHost(open ? view?.handle : undefined);
   const here = conversationSchedules(state.schedules, channelId, rootId);
   const visible = here.filter(needsAttention);
   if (!visible.length && !open) return null;

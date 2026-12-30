@@ -55,6 +55,12 @@ impl Drop for Attempt {
 #[derive(Clone, Default)]
 pub(crate) struct OAuthCallbackHost(Arc<Mutex<HashMap<String, Attempt>>>);
 
+struct CallbackMode {
+    parameter: &'static str,
+    builderlab_page: bool,
+    retain_result: bool,
+}
+
 impl OAuthCallbackHost {
     pub(crate) fn document_load(
         &self,
@@ -74,7 +80,17 @@ impl OAuthCallbackHost {
         request: OAuthRequest,
         open: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<OAuthAttempt, String> {
-        self.begin_with_parameter(owner, request, "redirect_uri", open, None)
+        self.begin_with_parameter(
+            owner,
+            request,
+            CallbackMode {
+                parameter: "redirect_uri",
+                builderlab_page: true,
+                retain_result: false,
+            },
+            open,
+            None,
+        )
     }
 
     /// NIP-FA binds its handoff secret instead of requiring echoed OAuth state.
@@ -94,7 +110,36 @@ impl OAuthCallbackHost {
                 callback_path: format!("/federated/{}", uuid::Uuid::new_v4()),
                 use_state: false,
             },
-            "return_to",
+            CallbackMode {
+                parameter: "return_to",
+                builderlab_page: false,
+                retain_result: true,
+            },
+            open,
+            browser,
+        )
+    }
+
+    /// Purpose-bound account login uses standard CLI PKCE and native-owned OAuth state.
+    pub(crate) fn begin_identity_action(
+        &self,
+        owner: &str,
+        authorization_url: String,
+        open: impl FnOnce(&str) -> Result<(), String>,
+        browser: Option<String>,
+    ) -> Result<OAuthAttempt, String> {
+        self.begin_with_parameter(
+            owner,
+            OAuthRequest {
+                authorization_url,
+                callback_path: format!("/federated/{}", uuid::Uuid::new_v4()),
+                use_state: true,
+            },
+            CallbackMode {
+                parameter: "redirect_uri",
+                builderlab_page: false,
+                retain_result: true,
+            },
             open,
             browser,
         )
@@ -110,7 +155,11 @@ impl OAuthCallbackHost {
                 callback_path: format!("/handoff/{}", uuid::Uuid::new_v4()),
                 use_state: false,
             },
-            "return_to",
+            CallbackMode {
+                parameter: "return_to",
+                builderlab_page: false,
+                retain_result: true,
+            },
             |_| Ok(()),
             None,
         )
@@ -120,7 +169,7 @@ impl OAuthCallbackHost {
         &self,
         owner: &str,
         request: OAuthRequest,
-        callback_parameter: &str,
+        mode: CallbackMode,
         open: impl FnOnce(&str) -> Result<(), String>,
         browser: Option<String>,
     ) -> Result<OAuthAttempt, String> {
@@ -175,7 +224,7 @@ impl OAuthCallbackHost {
         let callback = format!("http://{authority}{path}");
         authorization
             .query_pairs_mut()
-            .append_pair(callback_parameter, &callback);
+            .append_pair(mode.parameter, &callback);
         // Native-owned, single-use CSRF correlation (RFC 8252 §8.9; RFC 9700 §2.1).
         // Disabled only for an explicit custom-protocol compatibility exception.
         let expected_state = if request.use_state {
@@ -187,8 +236,8 @@ impl OAuthCallbackHost {
         } else {
             None
         };
-        // Generic OAuth keeps Builderlab presentation.
-        let builderlab = callback_parameter == "redirect_uri";
+        // Callback spelling does not determine native result custody or presentation.
+        let builderlab = mode.builderlab_page;
         let id = uuid::Uuid::new_v4().to_string();
         let focus = focus::FocusReturn::default();
         let armed = browser.is_some();
@@ -223,9 +272,9 @@ impl OAuthCallbackHost {
                 id: id.clone(),
                 result: Some(receive),
                 task,
-                // A native FI login retains its completed handoff until wait/cancel.
-                // Generic OAuth keeps its existing finished-task replacement rule.
-                retain_result: callback_parameter == "return_to",
+                // Native logins retain their handoff until wait/cancel, including
+                // purpose logins that use standard OAuth callback parameters.
+                retain_result: mode.retain_result,
                 focus,
             },
         );

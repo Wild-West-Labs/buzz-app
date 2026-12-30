@@ -19,7 +19,18 @@ const VIEWER = "1".repeat(64);
 const PAGERDUTY = "2".repeat(64);
 const GITHUB = "3".repeat(64);
 const OTHER_OWNER = "4".repeat(64);
+/** Stable like the session's profile snapshot; names the other owner. */
+const knownProfiles = new Map([
+  [OTHER_OWNER, { pubkey: OTHER_OWNER, name: "Rowan" }],
+]);
 const ARCHIVED = "6".repeat(64);
+/** Text a reader sees: decorative avatars' initials are aria-hidden. */
+const shown = (element: Element | undefined) => {
+  const copy = element?.cloneNode(true) as Element | undefined;
+  for (const hidden of copy?.querySelectorAll('[aria-hidden="true"]') ?? [])
+    hidden.remove();
+  return copy?.textContent ?? "";
+};
 const CHANNEL = "5b0c3a52-9d6e-4f0a-8a51-1f6f0c2d7e11";
 
 type Revision = { id: string; content: string; tags: string[][] };
@@ -30,6 +41,7 @@ async function setup({
   checking = false,
   syncing = false,
   manager = true,
+  duplicateNames = false,
   owners = {
     [PAGERDUTY]: VIEWER,
     [GITHUB]: OTHER_OWNER,
@@ -102,8 +114,15 @@ async function setup({
         (event) => tag(event, "d") === (filter["#d"] as string[])[0],
       );
     return [
-      profile(PAGERDUTY, "PagerDuty prod", VIEWER),
-      profile(GITHUB, "GitHub repo", OTHER_OWNER),
+      ...(duplicateNames
+        ? [
+            profile(GITHUB, "Webhook", OTHER_OWNER),
+            profile(PAGERDUTY, "Webhook", VIEWER),
+          ]
+        : [
+            profile(PAGERDUTY, "PagerDuty prod", VIEWER),
+            profile(GITHUB, "GitHub repo", OTHER_OWNER),
+          ]),
       profile(ARCHIVED, "Archived webhook", VIEWER),
     ];
   });
@@ -162,13 +181,17 @@ async function setup({
       for (const listener of archiveListeners) listener();
     },
   };
+  const profileListeners = new Set<() => void>();
   const session = {
     viewer: VIEWER,
     archives,
     readRemote,
     profiles: {
-      snapshot: () => new Map(),
-      subscribe: () => () => {},
+      snapshot: () => knownProfiles,
+      subscribe: (listener: () => void) => {
+        profileListeners.add(listener);
+        return () => profileListeners.delete(listener);
+      },
       ensure: async () => {},
       owner: (pubkey: string) => owners[pubkey],
     },
@@ -253,6 +276,11 @@ async function setup({
     publish: () => act(() => publish()),
     subscribed,
     discover,
+    forgetOwner: (agent: string) =>
+      act(() => {
+        delete owners[agent];
+        for (const listener of profileListeners) listener();
+      }),
     archiveOnRelay: (agent: string) => {
       archived = [...archived, agent];
     },
@@ -300,7 +328,7 @@ it("labels owners from verified attestations, not a profile's auth tag", async (
   await screen.findByRole("combobox", { name: "Integration" });
   expect(await optionsOf("Integration")).toEqual([
     "PagerDuty prod (Unknown owner)",
-    `GitHub repo (Owner ${OTHER_OWNER.slice(0, 8)})`,
+    `GitHub repo (Owner Rowan)`,
   ]);
 });
 
@@ -311,7 +339,7 @@ it("subscribes an integration, edits its filter, unsubscribes and subscribes aga
   expect(rows()).toHaveLength(0);
   expect(await optionsOf("Integration")).toEqual([
     "PagerDuty prod (Yours)",
-    `GitHub repo (Owner ${OTHER_OWNER.slice(0, 8)})`,
+    `GitHub repo (Owner Rowan)`,
   ]);
 
   const chosen = "true";
@@ -338,7 +366,7 @@ it("subscribes an integration, edits its filter, unsubscribes and subscribes aga
   expect(readRemote).toHaveBeenCalledWith([
     expect.objectContaining({ artifact: "history" }),
   ]);
-  expect(rows().map((row) => row.textContent)).toEqual([
+  expect(rows().map(shown)).toEqual([
     "PagerDuty prodYours · custom expression",
   ]);
   expect(rows()[0]?.getAttribute("aria-current")).toBe("true");
@@ -525,6 +553,50 @@ it("removes the integration from the channel before deleting its subscription, s
   expect(memberAdministration.run).toHaveBeenCalledTimes(2);
 });
 
+it("distinguishes duplicate integration names by owner and puts yours first", async () => {
+  const { send } = await setup({ duplicateNames: true });
+  await screen.findByRole("combobox", { name: "Integration" });
+  expect(await optionsOf("Integration")).toEqual([
+    "Webhook (Yours)",
+    "Webhook (Owner Rowan)",
+  ]);
+  await choose("Integration", "Webhook (Owner Rowan)");
+  fireEvent.change(screen.getByRole("textbox", { name: "Filter" }), {
+    target: { value: "false" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
+  await screen.findByRole("region", { name: "Subscription detail" });
+  expect(shown(must(rows()[0]))).toContain("Owner Rowan");
+  expect(sent(send, 0)).toMatchObject({
+    p: GITHUB,
+    content: JSON.stringify({ version: 1, filter: "false" }),
+  });
+});
+
+it("keeps your default integration if a profile refresh changes the order before subscribing", async () => {
+  const { send, memberAdministration, forgetOwner } = await setup({
+    duplicateNames: true,
+  });
+  await screen.findByRole("combobox", { name: "Integration" });
+  expect(combobox("Integration").textContent).toContain("Yours");
+  forgetOwner(PAGERDUTY);
+  expect(await optionsOf("Integration")).toEqual([
+    "Webhook (Owner Rowan)",
+    "Webhook (Unknown owner)",
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
+  await screen.findByRole("region", { name: "Subscription detail" });
+  expect(memberAdministration.run).toHaveBeenCalledWith(CHANNEL, {
+    pubkey: PAGERDUTY,
+    expectedRole: "absent",
+    role: "member",
+  });
+  expect(sent(send, 0)).toMatchObject({
+    p: PAGERDUTY,
+    content: JSON.stringify({ version: 1, filter: "true" }),
+  });
+});
+
 it("offers no integration to subscribe until the channel's subscriptions have loaded", async () => {
   const { publish, subscribed } = await setup({ syncing: true });
   await screen.findByText("Loading integrations…");
@@ -536,9 +608,7 @@ it("offers no integration to subscribe until the channel's subscriptions have lo
     within(list()).getByRole("button", { name: "+ Add subscription" }),
   );
   await screen.findByRole("combobox", { name: "Integration" });
-  expect(await optionsOf("Integration")).toEqual([
-    `GitHub repo (Owner ${OTHER_OWNER.slice(0, 8)})`,
-  ]);
+  expect(await optionsOf("Integration")).toEqual([`GitHub repo (Owner Rowan)`]);
 });
 
 it("refuses to add an integration whose subscription already exists", async () => {
@@ -563,7 +633,7 @@ it("keeps a detail pane with its own buttons when every integration is already s
   fireEvent.click(
     within(list()).getByRole("button", { name: "+ Add subscription" }),
   );
-  await choose("Integration", `GitHub repo (Owner ${OTHER_OWNER.slice(0, 8)})`);
+  await choose("Integration", `GitHub repo (Owner Rowan)`);
   expect(
     (screen.getByRole("textbox", { name: "Filter" }) as HTMLTextAreaElement)
       .value,

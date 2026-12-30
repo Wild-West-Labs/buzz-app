@@ -6,7 +6,6 @@ import {
   CHANNEL_LEVEL_PROMPT,
 } from "../../buzz-mcp/prompt";
 import type { EventData } from "../../features/relay/events";
-import { messageAuthor } from "../../features/relay/fold";
 import { mentionSection } from "../../features/agent-harness/base-prompt";
 import { coreMemorySection } from "../../features/agent-harness/core-memory";
 import {
@@ -19,12 +18,10 @@ import type { Facts } from "../../features/agent-harness/sections";
 import {
   type AuthorNames,
   CONTENT_LIMIT,
-  contentFields,
+  type ContextMessage,
+  contextRecord,
   eventBody,
   quoted,
-  relayedField,
-  relayedSource,
-  withNames,
 } from "../../features/agent-harness/turn-records";
 import channelHandoff from "./session_handoff_channel.md?raw";
 import threadHandoff from "./session_handoff_thread.md?raw";
@@ -36,6 +33,10 @@ export const CONTEXT_LIMIT = 12;
 
 const section = (tag: string, body: string, attributes = "") =>
   `<${tag}${attributes}>\n${body.trim()}\n</${tag}>`;
+
+/** The agent's own instructions as its system prompt carries them. */
+export const agentInstructionsSection = (instructions: string) =>
+  section("agent-instructions", instructions);
 
 export function systemPrompt(
   input: Readonly<{
@@ -76,7 +77,7 @@ export function systemPrompt(
     section("workspace", `Current working directory: ${input.cwd}`),
     input.repositories ?? "",
     input.instructions?.trim()
-      ? section("agent-instructions", input.instructions)
+      ? agentInstructionsSection(input.instructions)
       : "",
     input.team?.trim() ?? "",
     coreMemorySection(input.memory),
@@ -107,7 +108,7 @@ export type TurnInput = Readonly<{
   sourceRoot?: string;
   /** Messages of the conversation the session has not been shown: earlier
    * ones, and for a resumed turn also those after it. */
-  context: readonly EventData[];
+  context: readonly ContextMessage[];
   /** Messages the conversation has in all. */
   total: number;
   /** The chat's workspace Canvas section, for a Solo chat with one. */
@@ -196,26 +197,13 @@ export function turnPrompt(input: TurnInput) {
           note: `Messages not yet shown in this session, not new requests: the latest ${CONTEXT_LIMIT} at most, ${CONTENT_LIMIT} characters each.`,
           total: input.total,
           truncated: context.length < input.context.length,
-          messages: context.map((message) => {
-            const pubkey = messageAuthor(message, input.signingAuthority);
-            return withNames(
-              {
-                id: message.id,
-                pubkey,
-                ...relayedField(
-                  relayedSource(input.owner, message),
-                  input.names,
-                ),
-                created_at: message.created_at,
-                ...contentFields(
-                  message.content,
-                  message.tags,
-                  inThread ? (thread?.rootId ?? event.id) : undefined,
-                ),
-              },
-              input.names?.(pubkey),
-            );
-          }),
+          messages: context.map((message) =>
+            contextRecord(
+              message,
+              input,
+              inThread ? (thread?.rootId ?? event.id) : undefined,
+            ),
+          ),
         }),
       ),
     );

@@ -1,7 +1,10 @@
 import { viewerMember } from "../../features/relay/membership";
 import {
+  createContext,
   type ReactNode,
+  type RefObject,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -11,9 +14,16 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { ActivityFeed } from "../../features/activity/service";
+import {
+  Virtualizer,
+  type CustomContainerComponentProps,
+  type CustomItemComponentProps,
+  type VirtualizerHandle,
+} from "virtua";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
-import type { InboxItem } from "../../features/relay/inbox";
+import { rowPreviewMentions, type InboxItem } from "../../features/relay/inbox";
+import type { ChannelSummary } from "../../features/relay/contracts";
 import type {
   PageTabsProps,
   PageTabTarget,
@@ -22,6 +32,7 @@ import type { Navigation } from "../../features/navigation/controller";
 import type { NavigationScope } from "../../features/navigation/targets";
 import type { PageNavigation } from "../../features/navigation/service";
 import type { ThreadClaims } from "../../features/pages/message-link";
+import { ActivityLoadStatus, useRetryFocus } from "./ActivityLoadStatus";
 import { reactionRows } from "./reaction-rows";
 import { routeOf } from "./route";
 import {
@@ -29,6 +40,7 @@ import {
   InboxRowButton,
   LocalActivityRowButton,
   ReactionRowButton,
+  type RowIdentity,
   rowIdentity,
   rowProfileIds,
 } from "./InboxRow";
@@ -40,13 +52,9 @@ import {
   useLocalActivity,
 } from "./local-activity";
 import { withMentionedIds } from "../../features/messages/PreviewText";
-import { activityConversation, useActivityMutes } from "./useActivityMutes";
-import {
-  useChannelRoster,
-  useProfileGeneration,
-  useRelayConnection,
-} from "../../features/relay/react";
-import { selectProfiles } from "../../features/relay/profile-selection";
+import { activityConversation } from "./useActivityMutes";
+import { useActivityProfiles, useInboxActivity } from "./useInboxActivity";
+import { useRelayConnection } from "../../features/relay/react";
 import { useIdentityNames } from "../../features/identity-names/react";
 import { relativeTimestamp } from "../../shared/relative-timestamp";
 import { EmptyState } from "../../shared/design-system/ui/EmptyState";
@@ -64,11 +72,12 @@ import {
 } from "../../shared/design-system/ui/PanelHeader";
 import {
   BellIcon,
+  BellMinusIcon,
+  BellPlusIcon,
   CheckIcon,
   EnvelopeIcon,
   EnvelopeOpenIcon,
 } from "../../shared/design-system/icons";
-import { LoadStatusIndicator } from "../../shared/LoadStatusIndicator";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import {
   ContextMenuRoot,
@@ -133,7 +142,7 @@ const matchesActivity = (
     case "mentions":
       return item.mentioned;
     case "threads":
-      return item.thread;
+      return item.thread && !item.unfollowed;
   }
 };
 const targetOf = (item: InboxItem) => ({
@@ -149,6 +158,35 @@ const targetOf = (item: InboxItem) => ({
 // A press on one of these, or one of these keys, chooses something else.
 const CHOICES =
   'a[href], button, input, select, textarea, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="tab"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]';
+/** A row whose menu is opening or open, with the state its actions show. */
+type MenuTarget = {
+  id: string;
+  unread: boolean;
+  follow?: { rootId: string; following: boolean };
+};
+
+/** The thread a row's menu follows: its thread, or the one its top-level
+ * message would start. None in a DM, for a reply whose root is unknown, for a
+ * session's top-level timeline (several unrelated messages), or
+ * where a message's own menu offers none (a channel not joined or not
+ * current). */
+function followRoot(item: InboxItem, channel: ChannelSummary | undefined) {
+  if (
+    !channel ||
+    channel.channelType === "dm" ||
+    channel.cached ||
+    (channel.readOnly && channel.viewerRole !== "guest") ||
+    item.rootUnknown ||
+    // A session's top-level timeline, including its mention-only projection.
+    item.timeline ||
+    (channel.channelType === "solo" && !item.thread)
+  )
+    return;
+  if (item.target.kind === "thread") return item.target.rootId;
+  if (item.target.kind === "message")
+    return item.rootId ?? item.target.messageId;
+}
+
 const CHOICE_KEYS = new Set(["Enter", " ", "Escape", "ContextMenu"]);
 const MODIFIER_KEYS = new Set([
   "Shift",
@@ -196,16 +234,149 @@ const selections = new WeakMap<
     scrollTop?: number | undefined;
     /** Whether the selected row overlapped the list's visible box. */
     selectedShown?: boolean | undefined;
+    /** Measured row heights keyed by row id, reused even when rows shift while away. */
+    rowSizes?: Map<string, number> | undefined;
+    defaultSize?: number | undefined;
   }
 >();
 /** Whether the selected row overlaps the list's visible box, once rendered. */
-function selectedInView(list: HTMLElement) {
+function selectedInView(
+  list: HTMLElement,
+  handle?: VirtualizerHandle | null,
+  selectedIndex = -1,
+) {
+  if (handle && selectedIndex >= 0 && list.clientHeight > 0) {
+    const top = handle.getItemOffset(selectedIndex);
+    const bottom = top + handle.getItemSize(selectedIndex);
+    return bottom > list.scrollTop && top < list.scrollTop + list.clientHeight;
+  }
   const row = list.querySelector("li[data-selected]");
   if (!row) return undefined;
   const bounds = list.getBoundingClientRect();
   const rect = row.getBoundingClientRect();
   return rect.bottom > bounds.top && rect.top < bounds.bottom;
 }
+function mergeRowSizes(
+  existing: Map<string, number> | undefined,
+  handle: VirtualizerHandle | null,
+  rows: readonly { id: string }[],
+) {
+  if (!handle) return existing;
+  const [sizes] = handle.cache;
+  const next = existing ?? new Map<string, number>();
+  for (let i = 0; i < rows.length && i < sizes.length; i++) {
+    const size = sizes[i];
+    const row = rows[i];
+    if (row && size !== undefined && size > 0) next.set(row.id, size);
+  }
+  return next;
+}
+function saveScrollPosition(
+  session: RelaySession,
+  list: HTMLElement,
+  handle: VirtualizerHandle | null,
+  rows: readonly { id: string }[],
+  selectedIndex: number,
+  includeSelected: boolean,
+) {
+  const prev = selections.get(session);
+  selections.set(session, {
+    ...prev,
+    scrollTop: list.scrollTop,
+    rowSizes: mergeRowSizes(prev?.rowSizes, handle, rows),
+    defaultSize: handle?.cache[1] ?? prev?.defaultSize,
+    ...(includeSelected &&
+      !covered(list) && {
+        selectedShown: selectedInView(list, handle, selectedIndex),
+      }),
+  });
+}
+/** Initial row height estimate before Virtua measures rows (matches ~68px rows). */
+const ESTIMATED_ROW_HEIGHT = 68;
+const INITIAL_VIRTUAL_ROWS = 15;
+const noKeepMounted: readonly number[] = Object.freeze([]);
+
+type VirtualRowMeta = {
+  id: string;
+  menu: boolean;
+  unread: boolean;
+  readable: boolean;
+  selected: boolean;
+};
+
+type InboxVirtualContextValue = {
+  listRef: RefObject<HTMLUListElement | null>;
+  pending: boolean;
+  meta: readonly VirtualRowMeta[];
+  onFocusRow: (id: string | undefined) => void;
+};
+
+const InboxVirtualContext = createContext<InboxVirtualContextValue | null>(
+  null,
+);
+
+function VirtualListContainer({
+  ref,
+  style,
+  children,
+}: CustomContainerComponentProps) {
+  const context = useContext(InboxVirtualContext);
+  const listRef = context?.listRef;
+  const onFocusRow = context?.onFocusRow;
+  const setRef = useCallback(
+    (node: HTMLUListElement | null) => {
+      if (listRef) listRef.current = node;
+      if (typeof ref === "function") ref(node);
+      else if (ref && "current" in ref)
+        (ref as { current: HTMLUListElement | null }).current = node;
+    },
+    [listRef, ref],
+  );
+  return (
+    <ul
+      ref={setRef}
+      style={style}
+      className={styles.list}
+      aria-label="Activity"
+      aria-busy={context?.pending}
+      onFocus={(event) => {
+        const id =
+          event.target.closest<HTMLElement>("li[data-inbox-row]")?.dataset
+            .inboxRow;
+        if (id) onFocusRow?.(id);
+      }}
+    >
+      {children}
+    </ul>
+  );
+}
+
+function VirtualListItem({
+  ref,
+  style,
+  index,
+  children,
+}: CustomItemComponentProps) {
+  const context = useContext(InboxVirtualContext);
+  const meta = context?.meta[index];
+  return (
+    <li
+      ref={ref}
+      style={style}
+      className={styles.row}
+      aria-posinset={index + 1}
+      aria-setsize={context?.meta.length}
+      data-inbox-row={meta?.id}
+      data-inbox-menu={meta?.menu ? "" : undefined}
+      data-unread={meta?.unread || undefined}
+      data-action={meta?.readable || undefined}
+      data-selected={meta?.selected || undefined}
+    >
+      <div className={styles.rowBody}>{children}</div>
+    </li>
+  );
+}
+
 /** Whether another tab covers the list, or it is hidden; neither is measured. */
 const covered = (list: HTMLElement) => !!list.closest("[hidden], [inert]");
 
@@ -298,6 +469,13 @@ type InboxViewProps = {
 
 const never = () => false;
 
+/** A row's stable click, which runs the latest committed render's handler.
+ * Built outside the component so it holds only the ref and the id: a closure
+ * made in a render would keep that render's whole scope alive. */
+const latestClick =
+  (clicks: RefObject<Map<string, () => void>>, id: string) => () =>
+    clicks.current.get(id)?.();
+
 /** The conversation list is Inbox's first tab; conversations open beside it. */
 export function InboxView({ tabs: Tabs, ...props }: InboxViewProps) {
   const list = (
@@ -339,38 +517,27 @@ function InboxList({
   isOpen(target: PageTabTarget): boolean;
 }) {
   const previewId = useId();
-  const list = useChannelRoster(session.channels);
-  // This page shows activity from every conversation: hear it at once.
-  useEffect(() => session.foreground?.(), [session]);
-  // Rows and filters look channels up by id on every render.
-  const channelById = useMemo(
-    () => new Map(list.channels.map((channel) => [channel.id, channel])),
-    [list.channels],
-  );
-  const muted = useActivityMutes(session);
-  const inbox = useSyncExternalStore(
-    session.unread.subscribeInbox,
-    session.unread.inbox,
-    session.unread.inbox,
-  );
-  const feed = useSyncExternalStore(
-    session.inboxFeed.subscribe,
-    session.inboxFeed.snapshot,
-    session.inboxFeed.snapshot,
-  );
-  const reactionFeed = useSyncExternalStore(
-    session.inboxFeed.reactions.subscribe,
-    session.inboxFeed.reactions.snapshot,
-  );
+  const [error, setError] = useState<string>();
+  const {
+    list,
+    channelById,
+    muted,
+    inbox,
+    feed,
+    reactions: reactionFeed,
+    unmutedReactions: activityReactions,
+    sync,
+    loading,
+    failure,
+    retrying,
+    stale,
+    idle,
+    refresh: refreshActivity,
+  } = useInboxActivity(session, error);
   const choices = useSyncExternalStore(
     session.agentChoices.subscribe,
     session.agentChoices.snapshot,
     session.agentChoices.snapshot,
-  );
-  const sync = useSyncExternalStore(
-    session.unread.subscribeSync,
-    session.unread.sync,
-    session.unread.sync,
   );
   const localSnapshot = useLocalActivity(localActivity);
   const localAll = scopedLocalActivity(localSnapshot, scope);
@@ -589,26 +756,21 @@ function InboxList({
   const focusRow = useRef<string | undefined>(undefined);
   const workspace = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
-  const retryFocus = useRef(false);
+  const virtualizer = useRef<VirtualizerHandle | null>(null);
+  // Keep the row holding keyboard focus mounted while the user scrolls away.
+  const [focusedRowId, setFocusedRowId] = useState<string>();
+  const initialSaved = useRef(selections.get(session));
   const retiredFocus = useRef(false);
-  const retryButton = useCallback((button: HTMLButtonElement | null) => {
-    if (!button) return;
-    // Capture ownership before removal, not after focus has fallen to body.
-    return () => {
-      retryFocus.current = document.activeElement === button;
-    };
-  }, []);
 
   const [pending, setPending] = useState(false);
-  const [refreshAfterRoster, setRefreshAfterRoster] = useState(false);
-  const [error, setError] = useState<string>();
-  /** `unread` is the row's read state when its menu opened, which fixes the
-   * menu's one read action for as long as it stays open. */
-  const [menu, setMenu] = useState<{
-    id: string;
-    unread: boolean;
-    anchor?: HTMLElement;
-  }>();
+  /** `unread` is the row's read state when its menu opened, and `follow` its
+   * thread's follow state then, which fix the menu's actions for as long as
+   * it stays open. */
+  const [menu, setMenu] = useState<MenuTarget & { anchor?: HTMLElement }>();
+  /** The menu that is closing, whose action stays while it animates out. */
+  const [closing, setClosing] = useState<typeof menu>();
+  /** The row a context gesture pressed, until Base UI decides to open. */
+  const pressed = useRef<MenuTarget>(undefined);
   const active = useRef(false);
   const busy = useRef(false);
   const failedMutation = useRef<
@@ -633,23 +795,10 @@ function InboxList({
     };
   }, []);
   useEffect(() => {
-    // A completed discovery revision can retire an earlier feed attempt.
+    // Each discovery revision asks again, as for the activity itself.
     void list.asOf;
-    if (list.status !== "ready") return;
-    if (refreshAfterRoster) {
-      setRefreshAfterRoster(false);
-      void Promise.all([
-        session.unread.refresh(),
-        session.inboxFeed.refresh(),
-        session.inboxFeed.reactions.refresh(),
-      ]);
-    } else {
-      void session.unread.ensure();
-      void session.inboxFeed.ensure();
-      void session.inboxFeed.reactions.ensure();
-      session.agentChoices.ensure();
-    }
-  }, [session, list.status, list.asOf, refreshAfterRoster]);
+    if (list.status === "ready") session.agentChoices.ensure();
+  }, [session, list.status, list.asOf]);
   const items = inbox.items;
   const activityItems = items
     .map((item) =>
@@ -744,22 +893,12 @@ function InboxList({
   // Enrich bounded activity candidates before applying Sender: unknown authors
   // must be able to appear after their profiles arrive, even in an empty view.
   // Keep main's bounded optional profile demand, independent of presentation.
-  const activityReactions = reactionFeed.items.filter(
-    (item) =>
-      !muted.has(item.channelId) ||
-      channelById.get(item.channelId)?.channelType === "dm",
-  );
   const candidateIds = [
     ...activityItems.slice(0, 50).map((item) => item.authorId),
     ...activityReactions
       .slice(0, 50)
       .flatMap((item) => item.events.map((event) => event.pubkey)),
   ];
-  const matchingAuthors = [...new Set(candidateIds)].sort().join(":");
-  const authorIds = useMemo(
-    () => (matchingAuthors ? matchingAuthors.split(":") : []),
-    [matchingAuthors],
-  );
   const cachedProfiles = useSyncExternalStore(
     session.profiles.subscribe,
     session.profiles.snapshot,
@@ -833,83 +972,184 @@ function InboxList({
       item,
     })),
   ].sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  const selectedIndex = selectedId
+    ? rows.findIndex((row) => row.id === selectedId)
+    : -1;
+  const rowsRef = useRef(rows);
   const listView = useRef(visible);
   // The view a read's success is judged against, not the one it was clicked in.
   const readView = useRef({ unreadOnly, selectedId });
   useLayoutEffect(() => {
+    rowsRef.current = rows;
     listView.current = visible;
     readView.current = { unreadOnly, selectedId };
   });
+  useLayoutEffect(
+    () => () => {
+      const list = scroller.current;
+      if (!list || covered(list)) return;
+      saveScrollPosition(
+        session,
+        list,
+        virtualizer.current,
+        rowsRef.current,
+        -1,
+        false,
+      );
+    },
+    [session],
+  );
   useLayoutEffect(() => {
     const list = scroller.current;
+    const handle = virtualizer.current;
     // A covered list skips layout: measuring it forces that layout, and
     // revealing a row in it scrolls nothing. It is placed on the commit that
     // uncovers it; what showed before it was covered still holds.
     if (!list || covered(list)) return;
     // Compositor scrolling may update the position before its scroll event.
-    if (placed.current !== list && visible.length && list.scrollTop === 0) {
+    if (placed.current !== list && rows.length && list.scrollTop === 0) {
       const saved = selections.get(session);
       if (saved?.scrollTop) list.scrollTop = saved.scrollTop;
-      if (saved?.selectedShown && selectedInView(list) === false)
-        list
-          .querySelector("li[data-selected]")
-          ?.scrollIntoView({ block: "nearest" });
+      if (
+        saved?.selectedShown &&
+        selectedInView(list, handle, selectedIndex) === false
+      ) {
+        if (handle && selectedIndex >= 0 && list.clientHeight > 0) {
+          const itemTop = handle.getItemOffset(selectedIndex);
+          const itemBottom = itemTop + handle.getItemSize(selectedIndex);
+          if (itemTop < list.scrollTop) list.scrollTop = itemTop;
+          else if (itemBottom > list.scrollTop + list.clientHeight)
+            list.scrollTop = Math.max(0, itemBottom - list.clientHeight);
+        } else {
+          list
+            .querySelector("li[data-selected]")
+            ?.scrollIntoView({ block: "nearest" });
+        }
+      }
     }
-    if (visible.length) placed.current = list;
+    if (rows.length) placed.current = list;
     // Selecting a row, or rows arriving above it, moves nothing the scroll
     // handler sees, so record whether it shows after each commit too.
-    const shown = selectedInView(list);
+    const shown = selectedInView(list, handle, selectedIndex);
     if (typeof shown === "boolean")
       selections.set(session, {
         ...selections.get(session),
         selectedShown: shown,
       });
   });
-  const profileKey = withMentionedIds(
-    [
-      ...authorIds,
-      ...reactionItems
-        .slice(0, 50)
-        .flatMap((item) => rowProfileIds({}, channelById.get(item.channelId))),
-      ...visible
-        .slice(0, 50)
-        .flatMap((item) =>
-          rowProfileIds(item, channelById.get(item.channelId)),
-        ),
-    ],
-    [
-      ...reactionItems.slice(0, 50).map((item) => item.message),
-      ...visible.slice(0, 50).map((item) => item.previewMentions),
-    ],
-  )
-    .sort()
-    .join(":");
-  const profileIds = useMemo(
-    () => (profileKey ? profileKey.split(":") : []),
-    [profileKey],
-  );
-  const selection = useMemo(
-    () => selectProfiles(session.profiles, profileIds),
-    [session, profileIds],
-  );
-  const profiles = useSyncExternalStore(
-    selection.subscribe,
-    selection.snapshot,
-    selection.snapshot,
+  // Keep the visible window anchored when live arrivals or deletions shift rows
+  // above a scrolled viewport. Capture several top visible rows with their
+  // createdAt so a row that itself received new activity and jumped to the top
+  // is skipped in favor of the next visible row that kept its place.
+  const scrollAnchors = useRef<
+    { id: string; createdAt: number; delta: number }[]
+  >([]);
+  const recordAnchor = () => {
+    const handle = virtualizer.current;
+    const list = scroller.current;
+    if (!handle || !list || list.scrollTop <= 0) {
+      scrollAnchors.current = [];
+      return;
+    }
+    const start = handle.findItemIndex(list.scrollTop);
+    const captured: { id: string; createdAt: number; delta: number }[] = [];
+    for (let i = start; i < Math.min(rowsRef.current.length, start + 4); i++) {
+      const row = rowsRef.current[i];
+      if (!row) continue;
+      captured.push({
+        id: row.id,
+        createdAt: row.createdAt,
+        delta: list.scrollTop - handle.getItemOffset(i),
+      });
+    }
+    scrollAnchors.current = captured;
+  };
+  const rowOrder = rows.map((row) => row.id).join("\0");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-anchor only when the row order changes.
+  useLayoutEffect(() => {
+    const handle = virtualizer.current;
+    const list = scroller.current;
+    const held = scrollAnchors.current;
+    if (
+      handle &&
+      list &&
+      held.length > 0 &&
+      placed.current === list &&
+      list.scrollTop > 0
+    ) {
+      for (const candidate of held) {
+        const index = rows.findIndex((row) => row.id === candidate.id);
+        const match = index >= 0 ? rows[index] : undefined;
+        // Skip a row whose own createdAt advanced (it moved to the top).
+        if (!match || match.createdAt > candidate.createdAt) continue;
+        const nextTop = Math.max(
+          0,
+          handle.getItemOffset(index) + candidate.delta,
+        );
+        if (Math.abs(list.scrollTop - nextTop) > 1) list.scrollTop = nextTop;
+        break;
+      }
+    }
+    recordAnchor();
+  }, [rowOrder]);
+  const profiles = useActivityProfiles(
+    session,
+    list,
+    withMentionedIds(
+      [
+        ...candidateIds,
+        ...reactionItems
+          .slice(0, 50)
+          .flatMap((item) =>
+            rowProfileIds({}, channelById.get(item.channelId)),
+          ),
+        ...visible
+          .slice(0, 50)
+          .flatMap((item) =>
+            rowProfileIds(item, channelById.get(item.channelId)),
+          ),
+      ],
+      [
+        ...reactionItems
+          .slice(0, 50)
+          .map((item) => rowPreviewMentions(item.message)),
+        ...visible.slice(0, 50).map((item) => item.previewMentions),
+      ],
+    ),
   );
   const name = useIdentityNames(session.names);
-  const profileGeneration = useProfileGeneration(session.profiles);
-  useEffect(() => {
-    // A settled discovery revision can retire earlier optional profile reads.
-    void list.asOf;
-    void profileGeneration;
-    if (profileIds.length && list.status === "ready")
-      void session.profiles.ensure(profileIds, "background").catch(() => {});
-  }, [session, profileIds, list.status, list.asOf, profileGeneration]);
+  // Memoized rows skip while their item, names and channel hold.
+  const identityOf = useMemo(() => {
+    const identities = new WeakMap<InboxItem, RowIdentity>();
+    return (item: InboxItem) => {
+      let identity = identities.get(item);
+      if (!identity) {
+        const channel = channelById.get(item.channelId);
+        identity = rowIdentity(item, channel, profiles, name);
+        identities.set(item, identity);
+      }
+      return identity;
+    };
+  }, [channelById, profiles, name]);
+  // Each row keeps one click handler, which runs the latest committed render's.
+  const latestClicks = useRef(new Map<string, () => void>());
+  const rowClicks = useRef(new Map<string, () => void>());
+  const renderedClicks = new Map<string, () => void>();
   useLayoutEffect(() => {
-    const id = focusRow.current;
-    if (id === undefined || pending) return;
-    focusRow.current = undefined;
+    latestClicks.current = renderedClicks;
+    for (const id of rowClicks.current.keys())
+      if (!renderedClicks.has(id)) rowClicks.current.delete(id);
+  });
+  const rowClick = (id: string, run: () => void) => {
+    renderedClicks.set(id, run);
+    let click = rowClicks.current.get(id);
+    if (!click) {
+      click = latestClick(latestClicks, id);
+      rowClicks.current.set(id, click);
+    }
+    return click;
+  };
+  function moveFocus(id: string) {
     const row = [
       ...(workspace.current?.querySelectorAll<HTMLElement>(
         "li[data-inbox-row]",
@@ -920,6 +1160,12 @@ function InboxList({
     )?.focus({
       preventScroll: true,
     });
+  }
+  useLayoutEffect(() => {
+    const id = focusRow.current;
+    if (id === undefined || pending) return;
+    focusRow.current = undefined;
+    moveFocus(id);
   });
   async function run(
     work: () => Promise<unknown>,
@@ -959,16 +1205,7 @@ function InboxList({
   }
   function refresh(retrySync = false) {
     void run(async () => {
-      if (list.status !== "ready") {
-        setRefreshAfterRoster(true);
-        session.channels.ensureList();
-      } else {
-        await Promise.all([
-          session.unread.refresh(),
-          session.inboxFeed.refresh(),
-          session.inboxFeed.reactions.refresh(),
-        ]);
-      }
+      await refreshActivity();
       if (retrySync && active.current) await session.unread.retrySync();
     });
   }
@@ -1011,6 +1248,16 @@ function InboxList({
     if (!focused || focused === document.body) return true;
     return !!listRef.current?.contains(focused);
   }
+  /** Whether focus is still on row [id] (or was dropped with it), so a slow
+   * Unfollow save never pulls focus off a row the user has moved to. */
+  function rowOwnsFocus(id: string) {
+    const focused = document.activeElement;
+    if (!focused || focused === document.body) return true;
+    return (
+      focused.closest<HTMLElement>("li[data-inbox-row]")?.dataset.inboxRow ===
+      id
+    );
+  }
   function markRead(item: InboxItem) {
     // Captured at click: the successor, if this row held focus.
     const held = focusAfter(item);
@@ -1034,11 +1281,15 @@ function InboxList({
     );
   }
   /** Undo outlives the page and the busy guard: unread again on this device
-   * (saved read state is not rewound), on the same local path as Mark unread. */
+   * (saved read state is not rewound). For one message it restores only that
+   * reminder, where Mark unread goes to every device from there on. */
   function undoRead(item: InboxItem) {
     void (async () => {
+      const { target } = item;
       try {
-        await session.unread.markUnreadLocal(item.target);
+        if (target.kind === "message")
+          await session.unread.undoMessageRead(target);
+        else await session.unread.markUnreadLocal(target);
       } catch {
         notify("Couldn't mark unread", "error");
       }
@@ -1102,19 +1353,20 @@ function InboxList({
       );
     };
     // Prepare once per click, not once per Retry: later arrivals are a new intent.
-    let readChannel: (() => Promise<unknown>) | undefined;
+    let readItem: (() => Promise<unknown>) | undefined;
     let readSteps: readonly (() => Promise<unknown>)[] | undefined;
     const work = async () => {
       if (unread) await session.unread.markUnreadLocal(item.target);
-      else if (item.target.kind === "channel") {
-        readChannel ??= session.unread.prepareChannelRead(
-          item.channelId,
-          threadId,
-        );
-        await readChannel();
-      } else if (item.timeline)
-        await session.unread.markTimelineRead(item.channelId, item.messageIds);
-      else {
+      else if (item.target.kind === "channel" || item.timeline) {
+        readItem ??=
+          item.target.kind === "channel"
+            ? session.unread.prepareChannelRead(item.channelId, threadId)
+            : session.unread.prepareTimelineRead(
+                item.channelId,
+                item.messageIds,
+              );
+        await readItem();
+      } else {
         // One cut for every step and Retry: a newer Mark as unread stops it.
         readSteps ??= session.unread.prepareReadThrough(item.readThrough);
         while (remaining.length) {
@@ -1164,28 +1416,7 @@ function InboxList({
     refresh(true);
   }
   const canRead = sync.capability === "frontier-sync";
-  const loading =
-    reactionFeed.status === "loading" ||
-    list.status === "idle" ||
-    list.status === "loading" ||
-    inbox.status === "loading" ||
-    feed.status === "loading";
-  const failure =
-    reactionFeed.error ??
-    error ??
-    list.error ??
-    inbox.error ??
-    feed.error ??
-    sync.error;
-  useLayoutEffect(() => {
-    if (!retryFocus.current) return;
-    retryFocus.current = false;
-    // Refresh leaves while its read runs: move focus in the commit that
-    // removes it, before the page falls back to its tab.
-    if (failure || document.activeElement !== document.body) return;
-    focusToolbar();
-  });
-  const stale = inbox.freshness === "stale";
+  const retryButton = useRetryFocus(failure, focusToolbar);
   const filtered =
     activity !== "all" || senderFilter !== "everyone" || unreadOnly;
   // Nothing unread anywhere: say so, rather than suggest a filter hid it.
@@ -1211,470 +1442,588 @@ function InboxList({
         }
         status={
           <div className={styles.refreshSlot}>
-            {failure ? (
-              <LoadStatusIndicator
-                key="failure"
-                className={styles.refreshIndicator}
-                state="error"
-                label="Retry activity"
-                reason={failure}
-                pending={pending}
-                buttonRef={retryButton}
-                onRetry={retry}
-              />
-            ) : loading ? (
-              <span
-                className={`${styles.refreshStatus} text-caption text-subtle`}
-                role="status"
-              >
-                Checking recent activity…
-              </span>
-            ) : (
-              (stale || inbox.status === "idle" || feed.status === "idle") && (
-                <LoadStatusIndicator
-                  key="refresh"
-                  className={styles.refreshIndicator}
-                  state={stale ? "reconnecting" : "idle"}
-                  label="Refresh"
-                  reason={
-                    stale
-                      ? "Reconnecting. Activity refreshes when the connection is back."
-                      : "Check recent activity"
-                  }
-                  pending={pending}
-                  buttonRef={retryButton}
-                  onRetry={() => refresh()}
-                />
-              )
-            )}
+            <ActivityLoadStatus
+              className={styles.refreshIndicator}
+              failure={failure}
+              loading={loading}
+              loadingStatus={
+                <span
+                  className={`${styles.refreshStatus} text-caption text-subtle`}
+                  role="status"
+                >
+                  Checking recent activity…
+                </span>
+              }
+              stale={stale}
+              idle={idle}
+              pending={pending}
+              buttonRef={retryButton}
+              onRetry={retry}
+              onRefresh={() => refresh()}
+            />
           </div>
         }
       />
     </header>
   );
+  // The message row under a press or key, with its read and follow state then.
+  const menuTarget = (element: Element): MenuTarget | undefined => {
+    const id = element.closest<HTMLElement>("li[data-inbox-menu]")?.dataset
+      .inboxRow;
+    if (!id) return;
+    const item = visible.find((entry) => entry.id === id);
+    if (item) {
+      const rootId = followRoot(item, channelById.get(item.channelId));
+      return {
+        id: item.id,
+        unread: hasUnread(item),
+        ...(rootId && {
+          follow: {
+            rootId,
+            following: session.unread.following(item.channelId, rootId),
+          },
+        }),
+      };
+    }
+    const localItem = localVisible.find((entry) => entry.key === id);
+    if (!localItem) return;
+    return {
+      id: localItem.key,
+      unread: localItem.unread,
+    };
+  };
+  /** Saves a thread follow from a row's menu, unless another window already
+   * made it. There is no undo: writing the opposite choice back can't restore
+   * an automatic follow (from replying), and an explicit choice would then
+   * outlast it. Unfollowing can drop the row, so focus moves on first. */
+  function saveFollow(shownId: string, rootId: string, following: boolean) {
+    // The menu shows its snapshot; act only if the row still follows that
+    // root and the choice isn't already saved.
+    const item = listView.current.find((entry) => entry.id === shownId);
+    if (!item) return;
+    const { channelId } = item;
+    if (
+      followRoot(item, channelById.get(channelId)) !== rootId ||
+      session.unread.following(channelId, rootId) === following
+    )
+      return;
+    // Captured at click: the successor, if this row held focus.
+    const held = following ? null : focusAfter(item);
+    session.unread.follow(channelId, rootId, following).then(
+      () => {
+        // Like Mark as read, a saved choice shows no toast: the menu's label
+        // already says what it does. Follow publishes the new inbox before it
+        // resolves, so the list has already re-rendered; a row still listed
+        // (a mention keeps it) keeps focus.
+        if (
+          held != null &&
+          !listView.current.some((entry) => entry.id === item.id) &&
+          rowOwnsFocus(item.id)
+        ) {
+          const mounted =
+            !held ||
+            [
+              ...(workspace.current?.querySelectorAll<HTMLElement>(
+                "li[data-inbox-row]",
+              ) ?? []),
+            ].some((entry) => entry.dataset.inboxRow === held);
+          if (mounted) {
+            moveFocus(held);
+          } else {
+            // Mount the offscreen successor before handing it focus.
+            focusRow.current = held;
+            setFocusedRowId(held);
+          }
+        }
+      },
+      () => notify("Couldn't save thread follow", "error"),
+    );
+  }
+  const press = (element: Element) => {
+    pressed.current = menuTarget(element);
+    return pressed.current;
+  };
+  const shown = menu ?? closing;
+  const shownItem = shown && visible.find((item) => item.id === shown.id);
+  const shownLocalItem =
+    shown && !shownItem
+      ? localVisible.find((item) => item.key === shown.id)
+      : undefined;
+  const shownFollow = shown?.follow;
+  const shownIdentity =
+    shownItem &&
+    rowIdentity(
+      shownItem,
+      channelById.get(shownItem.channelId),
+      profiles,
+      name,
+    );
+  const menuIndex = shown?.id
+    ? rows.findIndex((row) => row.id === shown.id)
+    : -1;
+  const focusIndex = focusRow.current
+    ? rows.findIndex((row) => row.id === focusRow.current)
+    : -1;
+  const focusedIndex = focusedRowId
+    ? rows.findIndex((row) => row.id === focusedRowId)
+    : -1;
+  const keepMounted = useMemo(() => {
+    const indices = new Set<number>();
+    if (selectedIndex >= 0) indices.add(selectedIndex);
+    if (menuIndex >= 0) indices.add(menuIndex);
+    if (focusIndex >= 0) indices.add(focusIndex);
+    if (focusedIndex >= 0) indices.add(focusedIndex);
+    return indices.size ? [...indices].sort((a, b) => a - b) : noKeepMounted;
+  }, [selectedIndex, menuIndex, focusIndex, focusedIndex]);
+  const restoredCache: VirtualizerHandle["cache"] | undefined =
+    initialSaved.current?.rowSizes && rows.length > 0
+      ? [
+          rows.map((row) => initialSaved.current?.rowSizes?.get(row.id) ?? -1),
+          initialSaved.current.defaultSize ?? ESTIMATED_ROW_HEIGHT,
+        ]
+      : undefined;
+  const virtualContext: InboxVirtualContextValue = {
+    listRef,
+    pending,
+    onFocusRow: setFocusedRowId,
+    meta: rows.map((row) => {
+      if (row.kind === "reaction")
+        return {
+          id: row.id,
+          menu: false,
+          unread: false,
+          readable: false,
+          selected: false,
+        };
+      if (row.kind === "local")
+        return {
+          id: row.id,
+          menu: true,
+          unread: row.item.unread,
+          readable: row.item.unread,
+          selected: false,
+        };
+      const unread = hasUnread(row.item);
+      return {
+        id: row.id,
+        menu: true,
+        unread,
+        readable: unread && canRead,
+        selected: selectedId === row.id,
+      };
+    }),
+  };
+  const renderRowBody = (row: (typeof rows)[number]) => {
+    if (row.kind === "local") {
+      const item = row.item;
+      const context = localActivityContext(item);
+      return (
+        <div
+          key={item.key}
+          className={`${styles.rowSurface} ${listRowStyles.unreadActionHost}`}
+        >
+          <LocalActivityRowButton
+            item={item}
+            time={relativeTimestamp(item.timestamp)}
+            previewId={`${previewId}-${item.key}`}
+            disabled={pending}
+            onClick={rowClick(item.key, () =>
+              openLocalActivityItem(item, navigator, localActivity),
+            )}
+          />
+          {item.unread && (
+            <span className={listRowStyles.unreadAction}>
+              <IconButton
+                size="sm"
+                variant="ghost"
+                disabled={pending}
+                aria-label={`Mark as read ${item.actorName} in ${context}`}
+                title="Mark as read"
+                onClick={() => void localActivity?.markItemRead(item.key)}
+                icon={<EnvelopeOpenIcon size={16} aria-hidden="true" />}
+              />
+            </span>
+          )}
+        </div>
+      );
+    }
+    if (row.kind === "reaction") {
+      const item = row.item;
+      return (
+        <ReactionRowButton
+          key={item.id}
+          item={item}
+          session={session}
+          profiles={profiles}
+          name={name}
+          channel={channelById.get(item.channelId)}
+          time={relativeTimestamp(item.createdAt)}
+          selected={selectedId === item.id}
+          onClick={rowClick(item.id, () => {
+            const target: PageTabTarget = {
+              ...tabTarget(
+                {
+                  channelId: item.channelId,
+                  messageId: item.message.id,
+                  ...(item.message.threadRootId && {
+                    rootId: item.message.threadRootId,
+                  }),
+                  thread: !!item.message.threadRootId,
+                },
+                channelById.get(item.channelId),
+              ),
+              messageId: item.message.id,
+            };
+            offerThread(target, (offered) => {
+              const shown = openTab(target);
+              setOpened(shown ? target : undefined);
+              cancelRetry();
+              setSelectedTarget({
+                channelId: item.channelId,
+                messageId: item.message.id,
+                reaction: item.id,
+              });
+              if (!shown)
+                void navigator.open({
+                  version: 1,
+                  kind: "conversation",
+                  scope,
+                  channelId: item.channelId,
+                  messageId: item.message.id,
+                  ...(item.message.threadRootId
+                    ? {
+                        threadRootId: item.message.threadRootId,
+                        // Pages already declined it.
+                        ...(!offered && {
+                          messageLink: "thread" as const,
+                        }),
+                      }
+                    : {}),
+                });
+            });
+          })}
+        />
+      );
+    }
+    const item = row.item;
+    const channel = channelById.get(item.channelId);
+    const identity = identityOf(item);
+    const { sender, context } = identity;
+    const unread = hasUnread(item);
+    const readable = unread && canRead;
+    return (
+      <div
+        key={item.id}
+        className={`${styles.rowSurface} ${listRowStyles.unreadActionHost}`}
+      >
+        <InboxRowButton
+          item={item}
+          identity={identity}
+          session={session}
+          feed={feed}
+          time={relativeTimestamp(item.createdAt)}
+          previewId={`${previewId}-${item.id}`}
+          disabled={pending}
+          selected={selectedId === item.id}
+          onClick={rowClick(item.id, () => {
+            // A row is inert while its read state changes.
+            if (busy.current) return;
+            // Opening an unread row reads it, here or in the
+            // page that claims its thread.
+            const read = (detached?: boolean) => {
+              if (selectedId === item.id || !unread || !canRead) return;
+              mutate(
+                item,
+                false,
+                undefined,
+                undefined,
+                tabTarget(item, channel).threadId,
+                detached,
+              );
+            };
+            offerThread(
+              tabTarget(item, channel),
+              (offered) => {
+                if (busy.current) return;
+                // The selected row reveals its current message in
+                // its captured tab, even after regrouping or
+                // reading would open a whole conversation as a
+                // thread. A captured thread follows the row,
+                // which may now open whole.
+                const reselect =
+                  selectedId === item.id &&
+                  opened &&
+                  !opened.threadId &&
+                  tabTarget(item, channel).threadId
+                    ? opened
+                    : undefined;
+                if (
+                  reselect
+                    ? !openTab(reselect)
+                    : !openRow(
+                        item,
+                        channel,
+                        unread &&
+                          activity !== "mentions" &&
+                          activityConversation(item, muted) === item &&
+                          selectedId !== item.id,
+                      )
+                )
+                  void navigator.open({
+                    version: 1,
+                    kind: "conversation",
+                    scope,
+                    channelId: item.channelId,
+                    messageId: item.messageId,
+                    ...(item.rootId && {
+                      threadRootId: item.rootId,
+                      // Pages already declined it.
+                      ...(!offered && {
+                        messageLink: "thread" as const,
+                      }),
+                    }),
+                  });
+                // The selected row is the same visit, even when its
+                // current representative changed after reading.
+                if (selectedId === item.id) return;
+                cancelRetry();
+                setSelectedTarget(targetOf(item));
+                read();
+              },
+              item.rootUnknown,
+              () => {
+                if (!busy.current) read(true);
+              },
+            );
+          })}
+        />
+        {readable && (
+          <span className={listRowStyles.unreadAction}>
+            <IconButton
+              size="sm"
+              variant="ghost"
+              disabled={pending}
+              aria-label={`Mark as read ${sender} in ${context}`}
+              title="Mark as read"
+              onClick={() => markRead(item)}
+              icon={<EnvelopeOpenIcon size={16} aria-hidden="true" />}
+            />
+          </span>
+        )}
+      </div>
+    );
+  };
   return (
     <div data-buzz-ui="" className={styles.page}>
       <div ref={workspace} className={styles.workspace}>
         <div className={styles.listPane}>
           {toolbar}
-          <div
-            ref={scroller}
-            className={styles.scroll}
-            onScroll={(event) => {
-              // Saved as it moves, so any teardown keeps the last offset.
-              // Rows arriving above a covered list can still anchor it,
-              // which saves only the offset.
-              const list = event.currentTarget;
-              selections.set(session, {
-                ...selections.get(session),
-                scrollTop: list.scrollTop,
-                ...(!covered(list) && {
-                  selectedShown: selectedInView(list),
-                }),
-              });
+          {/* One context menu for the list: a Base UI menu root on every row
+              made each list render measurably slower. A press or key over a
+              message row opens its menu; elsewhere keeps the native menu. */}
+          <ContextMenuRoot
+            // A row that leaves the list closes its menu, as when each row
+            // hosted its own.
+            open={!!menu && (!!shownItem || !!shownLocalItem)}
+            onOpenChange={(open) => {
+              if (open) {
+                if (pressed.current) setMenu(pressed.current);
+                return;
+              }
+              setClosing(menu);
+              setMenu(undefined);
+            }}
+            onOpenChangeComplete={(open) => {
+              if (!open) setClosing(undefined);
             }}
           >
-            {!rows.length &&
-              (inbox.status === "ready" || feed.status === "ready") &&
-              !loading &&
-              !failure && (
-                <div className={styles.empty} role="status">
-                  <EmptyState
-                    icon={caughtUp ? <CheckIcon /> : <BellIcon />}
-                    title={
-                      activity === "reactions" && senderFilter === "everyone"
-                        ? "No reactions yet."
-                        : caughtUp
-                          ? "All caught up"
-                          : unreadOnly
-                            ? "No unread activity in this view"
-                            : "No recent activity in this view"
-                    }
-                    description={
-                      activity === "reactions"
-                        ? "When someone reacts to your messages, you’ll see it here."
-                        : caughtUp
-                          ? "New replies, mentions and DMs show up here."
-                          : "Mentions, direct messages, and replies in threads you participate in appear here."
-                    }
-                    action={
-                      filtered ? (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => {
-                            setFilter(
-                              caughtUp
-                                ? { attention: "all" }
-                                : {
-                                    activity: "all",
-                                    sender: "everyone",
-                                    attention: "all",
-                                  },
-                            );
-                            focusToolbar();
-                          }}
-                        >
-                          {caughtUp ? "Show all" : "Clear filters"}
-                        </Button>
-                      ) : undefined
-                    }
-                  />
-                </div>
-              )}
-            <ul
-              ref={listRef}
-              className={styles.list}
-              aria-label="Activity"
-              aria-busy={pending}
+            <ContextMenuTrigger
+              render={
+                <div
+                  ref={scroller}
+                  data-preview-scroll=""
+                  className={styles.scroll}
+                  onScroll={(event) => {
+                    // Saved as it moves, so any teardown keeps the last offset.
+                    // Rows arriving above a covered list can still anchor it,
+                    // which saves only the offset.
+                    const list = event.currentTarget;
+                    recordAnchor();
+                    saveScrollPosition(
+                      session,
+                      list,
+                      virtualizer.current,
+                      rows,
+                      selectedIndex,
+                      true,
+                    );
+                  }}
+                />
+              }
+              onContextMenu={(event) => {
+                if (press(event.target as Element)) return;
+                event.preventBaseUIHandler();
+                // Base UI's document listener would cancel the native menu.
+                event.stopPropagation();
+              }}
+              onTouchStart={(event) => {
+                if (!press(event.target as Element))
+                  event.preventBaseUIHandler();
+              }}
+              onKeyDown={(event) => {
+                if (
+                  event.key !== "ContextMenu" &&
+                  !(event.shiftKey && event.key === "F10")
+                )
+                  return;
+                const target = menuTarget(event.target as Element);
+                if (!target) return;
+                event.preventDefault();
+                setMenu({ ...target, anchor: event.target as HTMLElement });
+              }}
             >
-              {rows.map((row) => {
-                if (row.kind === "reaction") {
-                  const item = row.item;
-                  return (
-                    <li
-                      key={item.id}
-                      className={styles.row}
-                      data-inbox-row={item.id}
-                    >
-                      <ReactionRowButton
-                        item={item}
-                        session={session}
-                        profiles={profiles}
-                        name={name}
-                        channel={channelById.get(item.channelId)}
-                        selected={selectedId === item.id}
-                        onClick={() => {
-                          const target: PageTabTarget = {
-                            ...tabTarget(
-                              {
-                                channelId: item.channelId,
-                                messageId: item.message.id,
-                                ...(item.message.threadRootId && {
-                                  rootId: item.message.threadRootId,
-                                }),
-                                thread: !!item.message.threadRootId,
-                              },
-                              channelById.get(item.channelId),
-                            ),
-                            messageId: item.message.id,
-                          };
-                          offerThread(target, (offered) => {
-                            const shown = openTab(target);
-                            setOpened(shown ? target : undefined);
-                            cancelRetry();
-                            setSelectedTarget({
-                              channelId: item.channelId,
-                              messageId: item.message.id,
-                              reaction: item.id,
-                            });
-                            if (!shown)
-                              void navigator.open({
-                                version: 1,
-                                kind: "conversation",
-                                scope,
-                                channelId: item.channelId,
-                                messageId: item.message.id,
-                                ...(item.message.threadRootId
-                                  ? {
-                                      threadRootId: item.message.threadRootId,
-                                      // Pages already declined it.
-                                      ...(!offered && {
-                                        messageLink: "thread" as const,
-                                      }),
-                                    }
-                                  : {}),
-                              });
-                          });
-                        }}
-                      />
-                    </li>
-                  );
-                }
-                if (row.kind === "local") {
-                  const item = row.item;
-                  const context = localActivityContext(item);
-                  const menuUnread =
-                    menu?.id === item.key ? menu.unread : item.unread;
-                  return (
-                    <li
-                      key={item.key}
-                      data-inbox-row={item.key}
-                      className={styles.row}
-                      data-unread={item.unread || undefined}
-                      data-action={item.unread || undefined}
-                    >
-                      <ContextMenuRoot
-                        open={menu?.id === item.key}
-                        onOpenChange={(open) =>
-                          setMenu(
-                            open
-                              ? { id: item.key, unread: item.unread }
-                              : undefined,
-                          )
-                        }
-                      >
-                        <ContextMenuTrigger
-                          render={
-                            <div
-                              className={`${styles.rowSurface} ${listRowStyles.unreadActionHost}`}
-                            />
-                          }
-                          onKeyDown={(event) => {
-                            if (
-                              event.key === "ContextMenu" ||
-                              (event.shiftKey && event.key === "F10")
-                            ) {
-                              event.preventDefault();
-                              setMenu({
-                                id: item.key,
-                                unread: item.unread,
-                                anchor: event.target as HTMLElement,
-                              });
-                            }
-                          }}
-                        >
-                          <LocalActivityRowButton
-                            item={item}
-                            time={relativeTimestamp(item.timestamp)}
-                            previewId={`${previewId}-${item.key}`}
-                            disabled={pending}
-                            onClick={() =>
-                              openLocalActivityItem(
-                                item,
-                                navigator,
-                                localActivity,
-                              )
-                            }
-                          />
-                          {item.unread && (
-                            <span className={listRowStyles.unreadAction}>
-                              <IconButton
-                                size="sm"
-                                variant="ghost"
-                                disabled={pending}
-                                aria-label={`Mark as read ${item.actorName} in ${context}`}
-                                title="Mark as read"
-                                onClick={() =>
-                                  void localActivity?.markItemRead(item.key)
-                                }
-                                icon={
-                                  <EnvelopeOpenIcon
-                                    size={16}
-                                    aria-hidden="true"
-                                  />
-                                }
-                              />
-                            </span>
-                          )}
-                        </ContextMenuTrigger>
-                        <MenuPopup
-                          size="compact"
-                          aria-label={`Actions for ${item.actorName} in ${context}`}
-                          anchor={
-                            menu?.id === item.key ? menu.anchor : undefined
-                          }
-                        >
-                          <MenuItem
-                            disabled={pending || menuUnread !== item.unread}
-                            onClick={() =>
-                              void (menuUnread
-                                ? localActivity?.markItemRead(item.key)
-                                : localActivity?.markItemUnread(item.key))
-                            }
-                          >
-                            <MenuIcon>
-                              {menuUnread ? (
-                                <EnvelopeOpenIcon size={14} />
-                              ) : (
-                                <EnvelopeIcon size={14} />
-                              )}
-                            </MenuIcon>
-                            {menuUnread ? "Mark as read" : "Mark as unread"}
-                          </MenuItem>
-                        </MenuPopup>
-                      </ContextMenuRoot>
-                    </li>
-                  );
-                }
-                const item = row.item;
-                const channel = channelById.get(item.channelId);
-                const identity = rowIdentity(item, channel, profiles, name);
-                const { sender, context } = identity;
-                const unread = hasUnread(item);
-                const readable = unread && canRead;
-                const menuUnread = menu?.id === item.id ? menu.unread : unread;
-                return (
-                  <li
-                    key={item.id}
-                    data-inbox-row={item.id}
-                    className={styles.row}
-                    data-unread={unread || undefined}
-                    data-action={readable || undefined}
-                    data-selected={selectedId === item.id || undefined}
-                  >
-                    <ContextMenuRoot
-                      open={menu?.id === item.id}
-                      onOpenChange={(open) =>
-                        setMenu(open ? { id: item.id, unread } : undefined)
+              {!rows.length &&
+                (inbox.status === "ready" || feed.status === "ready") &&
+                !loading &&
+                !failure &&
+                !retrying && (
+                  <div className={styles.empty} role="status">
+                    <EmptyState
+                      icon={caughtUp ? <CheckIcon /> : <BellIcon />}
+                      title={
+                        activity === "reactions" && senderFilter === "everyone"
+                          ? "No reactions yet."
+                          : caughtUp
+                            ? "All caught up"
+                            : unreadOnly
+                              ? "No unread activity in this view"
+                              : "No recent activity in this view"
                       }
-                    >
-                      <ContextMenuTrigger
-                        render={
-                          <div
-                            className={`${styles.rowSurface} ${listRowStyles.unreadActionHost}`}
-                          />
-                        }
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === "ContextMenu" ||
-                            (event.shiftKey && event.key === "F10")
-                          ) {
-                            event.preventDefault();
-                            setMenu({
-                              id: item.id,
-                              unread,
-                              anchor: event.target as HTMLElement,
-                            });
-                          }
-                        }}
-                      >
-                        <InboxRowButton
-                          item={item}
-                          identity={identity}
-                          session={session}
-                          feed={feed}
-                          time={relativeTimestamp(item.createdAt)}
-                          previewId={`${previewId}-${item.id}`}
-                          disabled={pending}
-                          selected={selectedId === item.id}
-                          onClick={() => {
-                            // A row is inert while its read state changes.
-                            if (busy.current) return;
-                            // Opening an unread row reads it, here or in the
-                            // page that claims its thread.
-                            const read = (detached?: boolean) => {
-                              if (selectedId === item.id || !unread || !canRead)
-                                return;
-                              mutate(
-                                item,
-                                false,
-                                undefined,
-                                undefined,
-                                tabTarget(item, channel).threadId,
-                                detached,
+                      description={
+                        activity === "reactions"
+                          ? "When someone reacts to your messages, you’ll see it here."
+                          : caughtUp
+                            ? "New replies, mentions and DMs show up here."
+                            : "Mentions, direct messages, and replies in threads you participate in appear here."
+                      }
+                      action={
+                        filtered ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setFilter(
+                                caughtUp
+                                  ? { attention: "all" }
+                                  : {
+                                      activity: "all",
+                                      sender: "everyone",
+                                      attention: "all",
+                                    },
                               );
-                            };
-                            offerThread(
-                              tabTarget(item, channel),
-                              (offered) => {
-                                if (busy.current) return;
-                                // The selected row reveals its current message in
-                                // its captured tab, even after regrouping or
-                                // reading would open a whole conversation as a
-                                // thread. A captured thread follows the row,
-                                // which may now open whole.
-                                const reselect =
-                                  selectedId === item.id &&
-                                  opened &&
-                                  !opened.threadId &&
-                                  tabTarget(item, channel).threadId
-                                    ? opened
-                                    : undefined;
-                                if (
-                                  reselect
-                                    ? !openTab(reselect)
-                                    : !openRow(
-                                        item,
-                                        channel,
-                                        unread &&
-                                          activity !== "mentions" &&
-                                          (item.target.kind === "channel" ||
-                                            !muted.has(item.channelId)) &&
-                                          selectedId !== item.id,
-                                      )
-                                )
-                                  void navigator.open({
-                                    version: 1,
-                                    kind: "conversation",
-                                    scope,
-                                    channelId: item.channelId,
-                                    messageId: item.messageId,
-                                    ...(item.rootId && {
-                                      threadRootId: item.rootId,
-                                      // Pages already declined it.
-                                      ...(!offered && {
-                                        messageLink: "thread" as const,
-                                      }),
-                                    }),
-                                  });
-                                // The selected row is the same visit, even when its
-                                // current representative changed after reading.
-                                if (selectedId === item.id) return;
-                                cancelRetry();
-                                setSelectedTarget(targetOf(item));
-                                read();
-                              },
-                              item.rootUnknown,
-                              () => {
-                                if (!busy.current) read(true);
-                              },
-                            );
-                          }}
-                        />
-                        {readable && (
-                          <span className={listRowStyles.unreadAction}>
-                            <IconButton
-                              size="sm"
-                              variant="ghost"
-                              disabled={pending}
-                              aria-label={`Mark as read ${sender} in ${context}`}
-                              title="Mark as read"
-                              onClick={() => markRead(item)}
-                              icon={
-                                <EnvelopeOpenIcon
-                                  size={16}
-                                  aria-hidden="true"
-                                />
-                              }
-                            />
-                          </span>
-                        )}
-                      </ContextMenuTrigger>
-                      <MenuPopup
-                        size="compact"
-                        aria-label={`Actions for ${sender} in ${context}`}
-                        anchor={menu?.id === item.id ? menu.anchor : undefined}
-                      >
-                        {/* One action, for the row's read state when the menu
-                            opened. It stays, disabled, when it cannot run, so
-                            the menu is never empty. That includes the row's
-                            state changing under the open menu: the item keeps
-                            its label rather than reversing under the pointer. */}
-                        <MenuItem
-                          disabled={
-                            pending || !canRead || menuUnread !== unread
-                          }
-                          onClick={() =>
-                            menuUnread ? markRead(item) : mutate(item, true)
-                          }
-                        >
-                          <MenuIcon>
-                            {menuUnread ? (
-                              <EnvelopeOpenIcon size={14} />
-                            ) : (
-                              <EnvelopeIcon size={14} />
-                            )}
-                          </MenuIcon>
-                          {menuUnread ? "Mark as read" : "Mark as unread"}
-                        </MenuItem>
-                      </MenuPopup>
-                    </ContextMenuRoot>
-                  </li>
-                );
-              })}
-            </ul>
-          </div>
+                              focusToolbar();
+                            }}
+                          >
+                            {caughtUp ? "Show all" : "Clear filters"}
+                          </Button>
+                        ) : undefined
+                      }
+                    />
+                  </div>
+                )}
+              <InboxVirtualContext value={virtualContext}>
+                <Virtualizer
+                  ref={virtualizer}
+                  scrollRef={scroller}
+                  data={rows}
+                  itemSize={ESTIMATED_ROW_HEIGHT}
+                  ssrCount={INITIAL_VIRTUAL_ROWS}
+                  keepMounted={keepMounted}
+                  as={VirtualListContainer}
+                  item={VirtualListItem}
+                  {...(restoredCache ? { cache: restoredCache } : {})}
+                >
+                  {(row) => renderRowBody(row)}
+                </Virtualizer>
+              </InboxVirtualContext>
+            </ContextMenuTrigger>
+            <MenuPopup
+              size="compact"
+              aria-label={
+                shownIdentity
+                  ? `Actions for ${shownIdentity.sender} in ${shownIdentity.context}`
+                  : shownLocalItem
+                    ? `Actions for ${shownLocalItem.actorName} in ${localActivityContext(shownLocalItem)}`
+                    : undefined
+              }
+              anchor={menu?.anchor}
+            >
+              {/* The read action, for the row's read state when the menu
+                    opened. It stays, disabled, when it cannot run, so
+                    the menu is never empty. That includes the row's
+                    state changing under the open menu: the item keeps
+                    its label rather than reversing under the pointer, as
+                    the follow action does. */}
+              {shown && shownItem && (
+                <MenuItem
+                  disabled={
+                    pending || !canRead || shown.unread !== hasUnread(shownItem)
+                  }
+                  onClick={() =>
+                    shown.unread ? markRead(shownItem) : mutate(shownItem, true)
+                  }
+                >
+                  <MenuIcon>
+                    {shown.unread ? (
+                      <EnvelopeOpenIcon size={14} />
+                    ) : (
+                      <EnvelopeIcon size={14} />
+                    )}
+                  </MenuIcon>
+                  {shown.unread ? "Mark as read" : "Mark as unread"}
+                </MenuItem>
+              )}
+              {shown && shownLocalItem && (
+                <MenuItem
+                  disabled={pending || shown.unread !== shownLocalItem.unread}
+                  onClick={() =>
+                    void (shown.unread
+                      ? localActivity?.markItemRead(shownLocalItem.key)
+                      : localActivity?.markItemUnread(shownLocalItem.key))
+                  }
+                >
+                  <MenuIcon>
+                    {shown.unread ? (
+                      <EnvelopeOpenIcon size={14} />
+                    ) : (
+                      <EnvelopeIcon size={14} />
+                    )}
+                  </MenuIcon>
+                  {shown.unread ? "Mark as read" : "Mark as unread"}
+                </MenuItem>
+              )}
+              {shownFollow && shownItem && (
+                <MenuItem
+                  onClick={() =>
+                    saveFollow(
+                      shownItem.id,
+                      shownFollow.rootId,
+                      !shownFollow.following,
+                    )
+                  }
+                >
+                  <MenuIcon>
+                    {shownFollow.following ? (
+                      <BellMinusIcon size={14} />
+                    ) : (
+                      <BellPlusIcon size={14} />
+                    )}
+                  </MenuIcon>
+                  {shownFollow.following ? "Unfollow thread" : "Follow thread"}
+                </MenuItem>
+              )}
+            </MenuPopup>
+          </ContextMenuRoot>
         </div>
       </div>
     </div>

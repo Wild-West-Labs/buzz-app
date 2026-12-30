@@ -26,14 +26,13 @@ const aliasMatch = (choice: MentionChoice, needle: string) =>
  * README section 4 rule 3: a choice whose shown label matches the query leads
  * when one of its names (aliases, never generated label parts) is the query,
  * or, for the viewer's own agent, continues it with a new word (`Sol 6` for
- * `sol`, not `Solana`). `needle` is normalized and non-empty.
+ * `sol`, not `Solana`). A verified username that is the query leads whatever
+ * the label. `needle` is normalized and non-empty.
  */
 function leads(choice: MentionChoice, needle: string) {
-  if (
-    (choice.agent && !choice.owned) ||
-    !Number.isFinite(nameMatch(choice.label, needle))
-  )
-    return false;
+  if (choice.agent && !choice.owned) return false;
+  if (choice.username && normalized(choice.username) === needle) return true;
+  if (!Number.isFinite(nameMatch(choice.label, needle))) return false;
   return choice.aliases.some(
     (name) =>
       normalized(name) === needle ||
@@ -392,6 +391,15 @@ export function continuedMention(
   return (
     continuingNames(member ? choices.filter(channelMember) : choices, query)
       .length > 0
+  );
+}
+/** Whether one of the choice's known names equals the query (README section 5). */
+export function namesQuery(choice: MentionChoice, query: string) {
+  const needle = normalized(query);
+  return (
+    !!needle &&
+    choice.aliases.length > 0 &&
+    choiceNames(choice).some((name) => normalized(name) === needle)
   );
 }
 /**

@@ -38,7 +38,7 @@ export type SoloRegionSource = Readonly<{
   subscribe(listener: () => void): () => void;
   read(binding: SoloRegionBinding): SoloRegionSnapshot;
   component: ComponentType<SoloRegionProps>;
-  /** Compose tasks with ordinary chats in the host's existing workspace inventory. */
+  /** Compose plugin content with ordinary chats in the host's existing workspace inventory. */
   composeWorkspaces?: true;
   /** Select a newly created host workspace using this source’s own selection policy. */
   openWorkspace?(
@@ -139,11 +139,15 @@ export type SoloRegionProps = Readonly<{
     Workspace?: ComponentType<SoloWorkspaceProps>;
     /** A joined channel's native heading and actions around source-owned content. */
     ChannelGroup?: ComponentType<SoloChannelGroupProps>;
+    /** `ui.ChannelGroup` accepts `expandable: false` to omit its disclosure and body. */
+    channelGroupExpandable?: true;
     /** Workspace and ChannelGroup accept entries for their Solo overflow menus. */
     headerMenuActions?: true;
-    /** Workspace and ChannelGroup accept `headerCreateAction`. Older hosts take
-     * only the deprecated `onNewTask`. */
+    /** Workspace and ChannelGroup accept `headerCreateAction`. Older hosts
+     * ignore it. */
     headerCreateAction?: true;
+    /** Workspace accepts `contentLabel`. Older hosts call its content "tasks". */
+    workspaceContentLabel?: true;
     Chats?: ComponentType<Readonly<{ all?: boolean }>>;
     /** All ordinary chats without workspace chrome; keeps host rows and filing. */
     ChatList?: ComponentType;
@@ -192,6 +196,13 @@ export type SoloChannelGroupProps = Readonly<{
   channelId: string;
   selected?: boolean;
   onSelect(): void;
+  /** Whether the group can expand to reveal `children`; defaults to `true`.
+   * The plugin decides when a group has content to reveal. When `false`, the
+   * host omits the disclosure control, leaves the body unmounted even if
+   * `expanded` is `true`, does not call `onToggle`, and keeps header and row
+   * controls. Older hosts without `ui.channelGroupExpandable` ignore this prop
+   * and still render the disclosure control. */
+  expandable?: boolean | undefined;
   expanded: boolean;
   controls: string;
   disclosureLabel: string;
@@ -201,10 +212,6 @@ export type SoloChannelGroupProps = Readonly<{
    * placement the host shows only the button, which narrow rows hide, and adds
    * no Actions menu item. */
   headerCreateAction?: SoloHeaderCreateAction | undefined;
-  /** @deprecated Use `headerCreateAction` where `ui.headerCreateAction` is
-   * true. Shown as a create action labelled "New task"; ignored when
-   * `headerCreateAction` is set. */
-  onNewTask?(): void;
   headerLeading?: SoloHeaderLeading | undefined;
   /** Team-row placement only: controls after the channel name, in order. Other placements ignore them. */
   rowControls?: readonly SoloRowControl[] | undefined;
@@ -224,7 +231,7 @@ export type SoloChannelGroupProps = Readonly<{
   /** Team-row placement only. A card shown as icons draws the channel as a
    * tile without the group: no disclosure, create action, row controls or
    * content. While this is set, the tile shows a dot and gives this text, e.g.
-   * "2 tasks need you", in its hint and accessible description. */
+   * "2 items to review", in its hint and accessible description. */
   tileAttention?: string | undefined;
   children?: ReactNode;
 }>;
@@ -233,10 +240,12 @@ export type SoloWorkspaceProps = Readonly<{
   selected?: boolean;
   onSelect?(): void;
   headerCreateAction?: SoloHeaderCreateAction | undefined;
-  /** @deprecated Use `headerCreateAction` where `ui.headerCreateAction` is
-   * true. Shown as a create action labelled "New task"; ignored when
-   * `headerCreateAction` is set. */
-  onNewTask?(): void;
+  /** What the disclosure calls this content: a short plural noun in lower
+   * case, such as "docs". The host names the disclosure "Show <label> in
+   * <workspace name>" or "Hide …", and "Show <label> and chats in …" when the
+   * workspace also lists its chats. Pass it where `ui.workspaceContentLabel`
+   * is true. Without it, the host says "content". */
+  contentLabel?: string | undefined;
   headerLeading?: SoloHeaderLeading | undefined;
   headerMenuActions?: readonly SoloHeaderMenuAction[] | undefined;
   /** Independent header content that stays visible when collapsed. */
@@ -255,6 +264,8 @@ export type SoloConversationProps = Readonly<{
   onOpen?(): void;
   /** Selection from the source-owned destination. */
   selected?: boolean;
+  /** An action withdrawn or relabelled while the menu is open keeps its place,
+   * unavailable. An added one shows the next time the menu opens. */
   menuActions?: readonly SoloRegionAction[];
   /** Not called for a conversation outside this region. Renaming replaces it with the host editor. */
   children(conversation: SoloConversation): ReactNode;
@@ -359,7 +370,7 @@ export type SoloWorkspaceSnapshot = Readonly<{
   canCreate: boolean;
   error?: string;
 }>;
-/** Personal Solo workspaces. Region task filing stays with the region owner. */
+/** Personal Solo workspaces. Filing region content stays with the region owner. */
 export type SoloWorkspaces = Readonly<{
   snapshot(binding: SoloRegionBinding): SoloWorkspaceSnapshot;
   subscribe(binding: SoloRegionBinding, listener: () => void): () => void;

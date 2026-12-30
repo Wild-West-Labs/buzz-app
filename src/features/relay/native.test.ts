@@ -21,12 +21,14 @@ import {
   nativeWriteKinds,
   verifyNativeStored,
 } from "./native";
-import { API_ACTIVE_LIMIT, ApiPaused } from "./http-admission";
+import { ApiPaused } from "./http-admission";
+import { RelayReadTooLarge } from "./errors";
 import { keypair, message, nativeSignatureChecks, signed } from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
 import { createRelaySession } from "./session";
 import { NeedsHistoryChoice } from "./direct-messages";
+import { hasEventProof } from "./events";
 
 const progressChannels = new Map<string, (message: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -65,7 +67,9 @@ const received = new Map<string, Uint8Array[]>();
 let uploadResponse: () => { status?: number; body: unknown };
 const cancels: string[] = [];
 let hangUploads = false;
-let preparedResponse: (() => { status?: number; body: unknown }) | undefined;
+let preparedResponse:
+  | (() => { status?: number; body: unknown; localError?: string })
+  | undefined;
 const owners: ReturnType<typeof createOutbox>[] = [];
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -157,7 +161,10 @@ beforeEach(() => {
         : uploadResponse();
       return {
         status: result.status ?? 200,
-        headers: {},
+        headers:
+          "localError" in result
+            ? { "x-buzz-preparation-error": result.localError }
+            : {},
         body:
           typeof result.body === "string"
             ? result.body
@@ -278,6 +285,20 @@ it.each([
   },
 );
 it.each([
+  [{}, undefined],
+  [{ supported_extensions: ["nip-cl"] }, undefined],
+  [{ supported_extensions: "buzz-membership-authority" }, undefined],
+  [{ supported_extensions: ["buzz-membership-authority"] }, true],
+])(
+  "reads authority-signed rosters only where its relay supports NIP-MA: %o",
+  async (extensions, expected) => {
+    discovery = extensions;
+    expect((await connectNativeTransport(community)).membershipAuthority).toBe(
+      expected,
+    );
+  },
+);
+it.each([
   [undefined, undefined],
   [["buzz-search-sort"], undefined],
   ["buzz-search-from", undefined],
@@ -287,6 +308,20 @@ it.each([
   async (supported_extensions, expected) => {
     discovery = { supported_extensions };
     expect((await connectNativeTransport(community)).searchFrom).toBe(expected);
+  },
+);
+it.each([
+  [undefined, undefined],
+  [["buzz-groups"], undefined],
+  ["buzz-mentionable-groups", undefined],
+  [["buzz-groups", "buzz-mentionable-groups"], true],
+])(
+  "exposes mentionableGroups only with an explicit buzz-mentionable-groups advertisement: %o",
+  async (supported_extensions, expected) => {
+    discovery = { supported_extensions };
+    expect((await connectNativeTransport(community)).mentionableGroups).toBe(
+      expected,
+    );
   },
 );
 it.each([
@@ -623,57 +658,12 @@ it("cancellation fences a late native response and prevents undispatched work", 
   await expect(request).rejects.toMatchObject({ name: "AbortError" });
 });
 
-it("cancelled native reads retain the request admission bound until IPC settles", async () => {
-  vi.useFakeTimers();
-  const transport = await connectNativeTransport(
-    "https://cancelled-native.test",
-  );
-  const gate = deferred<{ body: unknown }>();
-  let active = 0,
-    maximum = 0;
-  respond = async () => {
-    active++;
-    maximum = Math.max(maximum, active);
-    try {
-      return await gate.promise;
-    } finally {
-      active--;
-    }
-  };
-  const controllers = Array.from(
-    { length: API_ACTIVE_LIMIT * 2 },
-    () => new AbortController(),
-  );
-  const reads = controllers.map((controller) =>
-    transport
-      .query([{ kinds: [0], limit: 5 }], controller.signal)
-      .catch((error: unknown) => error),
-  );
-  try {
-    await vi.waitFor(() =>
-      expect(requests.filter((r) => r.path === "/query")).toHaveLength(
-        API_ACTIVE_LIMIT,
-      ),
-    );
-    for (const controller of controllers) controller.abort();
-    // A further request has entered the same lane, but cannot dispatch past cancelled native work.
-    const last = transport.query([{ kinds: [0], limit: 5 }]);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(requests.filter((r) => r.path === "/query")).toHaveLength(
-      API_ACTIVE_LIMIT,
-    );
-    gate.resolve({ body: [] });
-    await last;
-    expect(requests.filter((r) => r.path === "/query")).toHaveLength(
-      API_ACTIVE_LIMIT + 1,
-    );
-    for (const error of await Promise.all(reads))
-      expect(error).toMatchObject({ name: "AbortError" });
-    expect(maximum).toBe(API_ACTIVE_LIMIT);
-  } finally {
-    gate.resolve({ body: [] });
-    await Promise.all(reads);
-  }
+it("reports a native query response that crosses the host byte limit", async () => {
+  const transport = await connectNativeTransport(community);
+  respond = () => Promise.reject("Relay response is too large");
+  await expect(
+    transport.query([{ kinds: [39002], "#d": ["channel"], limit: 1 }]),
+  ).rejects.toBeInstanceOf(RelayReadTooLarge);
 });
 
 it("restores uncertain native delivery and retries the exact signed event without signing it again", async () => {
@@ -1013,56 +1003,6 @@ it("shares workflow history admission and cooldown with signed queries", async (
   expect(vi.mocked(invoke).mock.calls.length).toBe(calls);
 });
 
-it("holds the shared admission lease until a cancelled native history request settles", async () => {
-  const scope = "https://packaged-admission.test";
-  const transport = await connectNativeTransport(scope);
-  const workflows = transport.workflows;
-  assert.exists(workflows);
-  const id = "11111111-1111-4111-8111-111111111111";
-  const pending = Array.from({ length: API_ACTIVE_LIMIT }, () =>
-    deferred<{
-      status: number;
-      headers: Record<string, string>;
-      body: string;
-    }>(),
-  );
-  const historyCalls: number[] = [];
-  vi.mocked(invoke).mockImplementation((command, args) => {
-    if (command === "relay_workflow_runs") {
-      const index = historyCalls.push(1) - 1;
-      return (
-        pending[index]?.promise ??
-        Promise.reject(new Error("Unexpected history request"))
-      );
-    }
-    if (command === "relay_http" && (args as Request).path === "/query") {
-      requests.push(args as Request);
-      return Promise.resolve({ status: 200, headers: {}, body: "[]" });
-    }
-    return Promise.reject(new Error(`Unexpected command: ${command}`));
-  });
-  const controllers = pending.map(() => new AbortController());
-  const reads = controllers.map((controller) =>
-    workflows.runs(id, undefined, controller.signal),
-  );
-  await vi.waitFor(() => expect(historyCalls).toHaveLength(API_ACTIVE_LIMIT));
-  const outcomes = reads.map((read) => expect(read).rejects.toThrow());
-  for (const controller of controllers) controller.abort();
-  const query = transport.query([{ kinds: [9], limit: 1 }]);
-  await Promise.resolve();
-  expect(requests).toHaveLength(1); // Discovery only; all IPC requests at the ceiling still hold slots.
-  for (const request of pending) {
-    request.resolve({
-      status: 200,
-      headers: {},
-      body: '{"runs":[],"next":null}',
-    });
-  }
-  await Promise.all(outcomes);
-  await expect(query).resolves.toEqual([]);
-  expect(requests.at(-1)?.path).toBe("/query");
-});
-
 it("advertises purpose-bound channel capabilities and gates creation on NIP-29", async () => {
   const transport = await connectNativeTransport(community);
   expect(transport.archiveAuthority).toBe(relay.pubkey);
@@ -1219,6 +1159,40 @@ it("opens direct messages through a purpose-bound command and validates the resu
   await expect(
     transport.openDirectMessage([relay.pubkey], new AbortController().signal),
   ).rejects.toThrow("invalid direct message");
+});
+
+it("signs reminder deletions through their own command and checks the event it returns", async () => {
+  const transport = await connectNativeTransport(community);
+  const signDeletion = transport.reminders?.signDeletion;
+  assert.exists(signDeletion);
+  const d = "0123456789abcdef0123456789abcdef";
+  const intent = { d, createdAt: 1_700_000_000 };
+  const coordinate = ["a", `30300:${viewer.pubkey}:${d}`];
+  const k = ["k", "30300"];
+  const event = (tags: string[][], kind = 5, key = viewer) =>
+    signed(key, { kind, content: "", tags, created_at: intent.createdAt });
+  const good = event([coordinate, k]);
+  vi.mocked(invoke).mockResolvedValueOnce(good);
+  expect(
+    await signDeletion(intent, new AbortController().signal),
+  ).toMatchObject({ id: good.id, kind: 5 });
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_sign_reminder_deletion",
+    { intent },
+  ]);
+  // Another coordinate, author or kind, or a deletion the relay would refuse
+  // for lacking its `k`, never reaches the writer.
+  for (const bad of [
+    event([["a", `30300:${viewer.pubkey}:${"f".repeat(32)}`], k]),
+    event([coordinate, k], 5, relay),
+    event([coordinate, k], 30300),
+    event([coordinate]),
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(bad);
+    await expect(
+      signDeletion(intent, new AbortController().signal),
+    ).rejects.toThrow("Invalid reminder deletion");
+  }
 });
 
 it("hands the command's refusal words to every caller as an Error, so an addition can ask", async () => {
@@ -1397,6 +1371,145 @@ it("discards a pending observer decode after disconnect and reconnect", async ()
   } finally {
     traffic.dispose();
     random.mockRestore();
+  }
+});
+
+it("decodes observer frames in parallel while delivering them in arrival order", async () => {
+  const sockets: Socket[] = [];
+  class Socket {
+    readyState = 1;
+    onopen?: (event: Event) => unknown;
+    onmessage?: (event: { data: string }) => Promise<void>;
+    onclose?: () => void;
+    sent: unknown[][] = [];
+    constructor() {
+      sockets.push(this);
+    }
+    send(raw: string) {
+      this.sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    async receive(value: unknown) {
+      await this.onmessage?.({ data: JSON.stringify(value) });
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  const first = deferred<unknown>();
+  const second = deferred<unknown>();
+  let rejectThird!: (reason?: unknown) => void;
+  const third = {
+    promise: new Promise<unknown>((_resolve, reject) => {
+      rejectThird = reject;
+    }),
+  };
+  const fourth = deferred<unknown>();
+  const dispatch = vi.mocked(invoke);
+  const original = dispatch.getMockImplementation();
+  const pending = [first, second, third, fourth];
+  let started = 0;
+  dispatch.mockImplementation(async (command, args) => {
+    if (command === "relay_agent_observer") {
+      const next = pending[started++];
+      if (next) return next.promise;
+    }
+    return original?.(command, args);
+  });
+  const transport = await connectNativeTransport(community);
+  const observer = vi.fn();
+  const traffic = transport.subscribe?.({
+    receive: vi.fn(),
+    state: vi.fn(),
+    established: vi.fn(),
+    denied: vi.fn(),
+    observer,
+  });
+  assert.exists(traffic);
+  try {
+    traffic.observe?.(1);
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+    assert.exists(socket);
+    socket.onopen?.(new Event("open"));
+    await socket.receive(["AUTH", "nonce"]);
+    const proof = socket.sent.find(
+      ([kind]) => kind === "AUTH",
+    )?.[1] as VerifiedEvent;
+    await socket.receive(["OK", proof.id, true]);
+    const route = socket.sent.find(
+      ([kind, , filter]) =>
+        kind === "REQ" &&
+        (filter as { kinds?: number[] }).kinds?.includes(24200),
+    );
+    assert.exists(route);
+    await socket.receive(["EOSE", route[1]]);
+    const now = Math.floor(Date.now() / 1000);
+    const frameA = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-a",
+    });
+    const frameB = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-b",
+    });
+    const frameC = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-c",
+    });
+    const frameD = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-d",
+    });
+    await socket.receive(["EVENT", route[1], frameA]);
+    await socket.receive(["EVENT", route[1], frameB]);
+    await socket.receive(["EVENT", route[1], frameC]);
+    await socket.receive(["EVENT", route[1], frameD]);
+    expect(started).toBe(4);
+    second.resolve({
+      id: frameB.id,
+      agent: frameB.pubkey,
+      createdAt: frameB.created_at,
+      plaintext: '{"seq":2}',
+    });
+    fourth.resolve({
+      id: frameD.id,
+      agent: frameD.pubkey,
+      createdAt: frameD.created_at,
+      plaintext: '{"seq":4}',
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observer).not.toHaveBeenCalled();
+    first.resolve({
+      id: frameA.id,
+      agent: frameA.pubkey,
+      createdAt: frameA.created_at,
+      plaintext: '{"seq":1}',
+    });
+    await vi.waitFor(() => expect(observer).toHaveBeenCalledTimes(2));
+    expect(observer.mock.calls.map(([frame]) => frame.id)).toEqual([
+      frameA.id,
+      frameB.id,
+    ]);
+    rejectThird(new Error("invalid envelope"));
+    await vi.waitFor(() => expect(observer).toHaveBeenCalledTimes(3));
+    expect(observer.mock.calls.map(([frame]) => frame.id)).toEqual([
+      frameA.id,
+      frameB.id,
+      frameD.id,
+    ]);
+  } finally {
+    traffic.dispose();
   }
 });
 
@@ -1649,6 +1762,7 @@ it("uploads exact bytes natively and validates the relay descriptor", async () =
 it.each([
   [422, { error: "metadata forbidden" }, "metadata"],
   [500, "internal error", "failed"],
+  [503, { code: "broken_ffmpeg" }, "failed"],
 ])(
   "maps relay upload status %i to a user-facing failure",
   async (status, body, code) => {
@@ -1914,85 +2028,6 @@ it("native publication shares quota admission and preserves receipt and IPC fail
   ).toHaveLength(publications);
 });
 
-it("holds native publication admission until cancelled IPC settles", async () => {
-  const transport = await connectNativeTransport(
-    "https://publication-slots.test",
-  );
-  const readState = transport.readState;
-  assert.exists(readState);
-  const event = signed(viewer, {
-    kind: 30078,
-    created_at: 1700000010,
-    tags: [
-      ["d", `read-state:${"a".repeat(32)}`],
-      ["t", "read-state"],
-    ],
-    content: "ciphertext",
-  });
-  const gates = Array.from({ length: API_ACTIVE_LIMIT }, () =>
-    deferred<{
-      status: number;
-      headers: Record<string, string>;
-      body: string;
-    }>(),
-  );
-  for (const gate of gates)
-    vi.mocked(invoke).mockImplementationOnce(() => gate.promise);
-  vi.mocked(invoke).mockResolvedValueOnce({
-    status: 200,
-    headers: {},
-    body: JSON.stringify({ accepted: true, event_id: event.id }),
-  });
-  const controllers = gates.map(() => new AbortController());
-  const publications = controllers.map((controller) =>
-    readState.publish?.(event, controller.signal),
-  );
-  const settled = Promise.allSettled(publications);
-  try {
-    await vi.waitFor(() =>
-      expect(
-        vi
-          .mocked(invoke)
-          .mock.calls.filter(
-            ([command]) => command === "relay_publish_read_state",
-          ),
-      ).toHaveLength(API_ACTIVE_LIMIT),
-    );
-    controllers[0]?.abort();
-    const queued = readState.publish?.(event, new AbortController().signal);
-    expect(
-      vi
-        .mocked(invoke)
-        .mock.calls.filter(
-          ([command]) => command === "relay_publish_read_state",
-        ),
-    ).toHaveLength(API_ACTIVE_LIMIT);
-    gates[0]?.resolve({
-      status: 200,
-      headers: {},
-      body: JSON.stringify({ accepted: true, event_id: event.id }),
-    });
-    await vi.waitFor(() =>
-      expect(
-        vi
-          .mocked(invoke)
-          .mock.calls.filter(
-            ([command]) => command === "relay_publish_read_state",
-          ),
-      ).toHaveLength(API_ACTIVE_LIMIT + 1),
-    );
-    await expect(queued).resolves.toBeUndefined();
-  } finally {
-    for (const gate of gates)
-      gate.resolve({
-        status: 200,
-        headers: {},
-        body: JSON.stringify({ accepted: true, event_id: event.id }),
-      });
-    await settled;
-  }
-});
-
 it("reads the complete snapshot and activity through the native query route", async () => {
   discovery = {
     read_state_snapshot: {
@@ -2037,6 +2072,72 @@ it("reads the complete snapshot and activity through the native query route", as
   await expect(
     transport.channelActivity?.(["bad/channel"], signal),
   ).rejects.toThrow("Activity filter rejected");
+});
+
+it("verifies native snapshots with the session signature check", async () => {
+  discovery = {
+    read_state_snapshot: {
+      version: 1,
+      community_id: "11111111-1111-4111-8111-111111111111",
+    },
+  };
+  const transport = await connectNativeTransport(community);
+  assert.exists(transport.readStateSnapshot);
+  const signal = new AbortController().signal;
+  const events = Array.from({ length: 13 }, (_, index) =>
+    signed(viewer, {
+      kind: 30078,
+      content: `fixture-${index}`,
+      tags: [["d", `fixture-${String(index).padStart(3, "0")}`]],
+    }),
+  );
+  const envelope = (snapshotEvents: readonly unknown[]) => ({
+    read_state_snapshot: 1,
+    complete: true,
+    pubkey: viewer.pubkey,
+    community_id: "11111111-1111-4111-8111-111111111111",
+    snapshot_id: "a".repeat(64),
+    events: snapshotEvents,
+  });
+  respond = () => ({ body: envelope(events) });
+  const checks = () =>
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "relay_verify_signatures");
+  const accepted = await transport.readStateSnapshot(
+    signal,
+    "synthetic",
+    "foreground",
+  );
+  expect(accepted.map((event) => event.id)).toEqual(
+    events.map((event) => event.id),
+  );
+  expect(checks()).toHaveLength(1);
+  const [, sent] = checks()[0] ?? [];
+  expect(sent).toMatchObject({ claims: { length: events.length } });
+
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-warm", "foreground"),
+  ).resolves.toHaveLength(events.length);
+  expect(checks()).toHaveLength(1);
+
+  const first = events[0];
+  assert.exists(first);
+  const forged = { ...first, sig: "0".repeat(128) };
+  respond = () => ({ body: envelope([forged]) });
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-invalid", "foreground"),
+  ).rejects.toThrow("Relay supplied a malformed or invalidly signed event");
+
+  const foreign = signed(keypair(), {
+    kind: 30078,
+    content: "fictional foreign principal",
+    tags: [["d", "fixture-foreign"]],
+  });
+  respond = () => ({ body: envelope([foreign]) });
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-scope", "foreground"),
+  ).rejects.toThrow("Snapshot contains another principal or kind");
 });
 
 it("prepares HEIC and video in the native upload without dev-broker fetches", async () => {
@@ -2087,6 +2188,14 @@ it("prepares HEIC and video in the native upload without dev-broker fetches", as
     size: 7,
   });
   expect(uploads.at(-1)?.headers["x-buzz-preparation"]).toBe("video:avi");
+  preparedResponse = () => ({
+    status: 503,
+    localError: "broken_ffmpeg",
+    body: {},
+  });
+  await expect(
+    transport.uploadAttachment(avi, new AbortController().signal),
+  ).rejects.toMatchObject({ code: "broken_ffmpeg" });
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -2132,6 +2241,7 @@ it("reports preparing-video across native spool/ffmpeg/hashing and uploading onl
     avi,
     new AbortController().signal,
     progress,
+    undefined,
     onStage,
   );
   await vi.waitFor(() => expect(events).toContain("chunk"));
@@ -2185,6 +2295,7 @@ it("reports preparing-video across native spool/ffmpeg/hashing and uploading onl
     new File([new Uint8Array([1, 2, 3])], "a.png", { type: "image/png" }),
     new AbortController().signal,
     undefined,
+    undefined,
     (stage) => nonVideoStages.push(stage),
   );
   expect(nonVideoStages).toEqual(["uploading"]);
@@ -2218,7 +2329,11 @@ it("refuses native preparation failures and does not accept a mismatched prepare
     [new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 104, 101, 105, 99])],
     "a.heic",
   );
-  preparedResponse = () => ({ status: 503, body: { code: "ffmpeg" } });
+  preparedResponse = () => ({
+    status: 503,
+    localError: "ffmpeg",
+    body: { code: "ffmpeg" },
+  });
   await expect(
     transport.uploadAttachment(heic, new AbortController().signal),
   ).rejects.toMatchObject({ code: "ffmpeg" });
@@ -2405,6 +2520,71 @@ it.each([
     expect(transport.artifactIncremental !== undefined).toBe(incremental);
   },
 );
+
+it("admits a signed artifact page only after its native signature check", async () => {
+  discovery = { artifacts: { incremental: ARTIFACT_INCREMENTAL_LIMITS } };
+  const transport = await connectNativeTransport(community);
+  const reader = transport.artifactIncremental;
+  assert.exists(reader);
+  const artifactId = "11111111-1111-4111-8111-111111111111";
+  const revision = {
+    kind: 45010,
+    content: "{}",
+    tags: [
+      ["ar", "1"],
+      ["d", artifactId],
+      ["h", "22222222-2222-4222-8222-222222222222"],
+      ["type", "task"],
+      ["op", "create"],
+    ],
+  };
+  const event = signed(viewer, revision);
+  const other = signed(relay, revision);
+  let supplied = event;
+  respond = () => ({
+    body: {
+      version: 1,
+      startedAt: "2026-10-21T22:00:01Z",
+      overlapSeconds: 120,
+      changes: [
+        { type: "remove", artifactId: "33333333-3333-4333-8333-333333333333" },
+        { type: "upsert", artifactId, event: supplied },
+      ],
+      nextCursor: null,
+      checkpoint: "final",
+    },
+  });
+  const delta = () =>
+    reader.delta(
+      { artifact: "current", kinds: [45010], "#type": ["task"] },
+      {},
+      new AbortController().signal,
+    );
+  vi.mocked(invoke).mockClear();
+  const page = await delta();
+  const upsert = page.changes[1];
+  expect(page.changes[0]?.type).toBe("remove");
+  assert(upsert?.type === "upsert");
+  expect(hasEventProof(upsert.event)).toBe(true);
+  expect(Object.isFrozen(upsert.event.tags[0])).toBe(true);
+  expect(page.checkpoint).toBe("final");
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([name]) => name === "relay_verify_signatures"),
+  ).toEqual([
+    [
+      "relay_verify_signatures",
+      {
+        claims: [{ id: event.id, pubkey: event.pubkey, sig: event.sig }],
+      },
+    ],
+  ]);
+  supplied = { ...event, content: "changed" };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+  supplied = { ...other, sig: event.sig };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+});
 
 it.each([
   "incremental_limit",

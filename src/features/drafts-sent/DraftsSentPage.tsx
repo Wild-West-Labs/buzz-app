@@ -2,6 +2,7 @@ import { DraftPreview } from "./DraftPreview";
 import type { ConversationHostServices } from "../conversation/ConversationHost";
 import type { ConversationExtensions } from "../conversation/contracts";
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -66,7 +67,14 @@ import {
   type Shape,
 } from "./context";
 import { clearDraft, useDrafts } from "./drafts";
-import { SENT_LIMIT, matches, preview, sentEntries, type Entry } from "./model";
+import {
+  SENT_LIMIT,
+  SENT_MAX,
+  matches,
+  preview,
+  sentEntries,
+  type Entry,
+} from "./model";
 import { listed, scopeOf } from "./scope";
 import { useActivity, useDeletions, useSent } from "./views";
 import styles from "./DraftsSent.module.css";
@@ -93,6 +101,16 @@ type Row = {
   activity?: Activity | undefined;
   status?: Status | undefined;
   placeholder?: boolean | undefined;
+};
+/** A row's handlers, read when the row is used so rows needn't re-render for new closures. */
+type RowActions = {
+  pick(
+    entry: Entry,
+    draft: boolean,
+    trigger: HTMLButtonElement,
+    touch: boolean,
+  ): void;
+  clear(entry: Entry, button: HTMLElement): void;
 };
 
 /** The conversation a row's status is read from: its thread, its DM or Solo chat, or its post's replies. */
@@ -254,7 +272,8 @@ function ScopedPage({
   );
   const [notice, setNotice] = useState<string>();
   const searchInput = useRef<HTMLInputElement>(null);
-  const { sent, refresh: refreshSent } = useSent(session, viewer);
+  const [sentLimit, setSentLimit] = useState(SENT_LIMIT);
+  const { sent, refresh: refreshSent } = useSent(session, viewer, sentLimit);
 
   const byId = useMemo(
     () => new Map(channels.map((channel) => [channel.id, channel])),
@@ -362,15 +381,20 @@ function ScopedPage({
   const shownDrafts = entries.filter(shown);
   const sentList = useMemo(
     () =>
-      sentEntries(sent.events, viewer).filter(
+      sentEntries(sent.events, viewer, sent.limit).filter(
         (entry) =>
           byId.has(entry.channelId) && listed(byId.get(entry.channelId)),
       ),
-    [sent.events, viewer, byId],
+    [sent.events, sent.limit, viewer, byId],
   );
 
+  // Reply status covers the latest messages; older ones list without it, so loading them
+  // neither adds conversation reads nor takes the latest ones' share of them.
   const { threads, rooms } = contextFilters(
-    [...sentList, ...shownDrafts.filter((entry) => entry.threadRootId)],
+    [
+      ...sentList.slice(0, SENT_LIMIT),
+      ...shownDrafts.filter((entry) => entry.threadRootId),
+    ],
     isRoom,
   );
   const context = useActivity(session, threads, rooms);
@@ -526,6 +550,9 @@ function ScopedPage({
   const visibleSent = sentRows.filter((row) =>
     matches(text(row), row.place.title, search),
   );
+  /** Load older was pressed and its messages aren't here yet. */
+  const wantsOlder = sent.limit < sentLimit;
+  const olderFailed = wantsOlder && sent.status === "error";
   const sentLoading =
     (sent.status === "loading" || sent.status === "idle") &&
     !sent.events.length;
@@ -646,130 +673,69 @@ function ScopedPage({
     (neighbor ?? searchInput.current)?.focus();
   }
 
+  function pick(
+    entry: Entry,
+    draft: boolean,
+    trigger: HTMLButtonElement,
+    touch: boolean,
+  ) {
+    if (visit.current?.entry.id === entry.id) return;
+    // A new message's draft has no conversation to preview it in, so
+    // it continues on its New message page.
+    if (entry.recipients) {
+      void open(entry, true);
+      return;
+    }
+    const next = { entry, draft, trigger, autoFocus: !touch };
+    selectedIndex.current = drafts.entries.findIndex(
+      (draft) => draft.id === entry.id,
+    );
+    visit.current = next;
+    setSelected(next);
+    setNotice(undefined);
+  }
+  const rowActions = useRef<RowActions>({ pick, clear });
+  useLayoutEffect(() => {
+    rowActions.current = { pick, clear };
+  });
+
   function row(item: Row, draft: boolean) {
     const { entry, place, status } = item;
-    const destinationIcon = place.kind !== "dm";
-    const person = place.kind === "dm" ? (place.members[0] ?? viewer) : viewer;
-    const profile = profiles.get(person);
-    const Icon = channelIcon(byId.get(entry.channelId));
-    const context = entry.threadRootId ? "· Thread" : undefined;
+    const dm = place.kind === "dm";
+    const profile = dm ? profiles.get(place.members[0] ?? viewer) : undefined;
     const line = text(item);
-    const time = entry.createdAt
-      ? draft
-        ? relativeTimestamp(entry.createdAt, now / 1000)
-        : formatTime(entry.createdAt)
-      : "";
-    const where = `${place.title}${entry.threadRootId ? ", thread" : ""}`;
-    const label = [
-      `${draft ? "Continue draft" : "View message"} in ${where}: ${line}`,
-      status?.detail,
-    ]
-      .filter(Boolean)
-      .join(". ");
-    const destination = (
-      <MessageListRow
-        aria-label={label}
-        disabled={!draft && !place.available}
-        selected={selected?.entry.id === entry.id}
-        aria-current={selected?.entry.id === entry.id ? "true" : undefined}
-        ref={selected?.entry.id === entry.id ? selectedRow : undefined}
-        data-preview-row=""
-        title={
-          draft || place.available
-            ? undefined
-            : "This conversation is not available right now"
-        }
-        onClick={(event) => {
-          if (visit.current?.entry.id === entry.id) return;
-          // A new message's draft has no conversation to preview it in, so
-          // it continues on its New message page.
-          if (entry.recipients) {
-            void open(entry, true);
-            return;
-          }
-          const next = {
-            entry,
-            draft,
-            trigger: event.currentTarget,
-            autoFocus:
-              (event.nativeEvent as PointerEvent).pointerType !== "touch",
-          };
-          selectedIndex.current = drafts.entries.findIndex(
-            (draft) => draft.id === entry.id,
-          );
-          visit.current = next;
-          setSelected(next);
-          setNotice(undefined);
-        }}
-        avatar={
-          <Avatar
-            size="fill"
-            alt=""
-            fallback={place.title}
-            src={
-              destinationIcon
-                ? undefined
-                : avatarMedia(profile?.picture, session.media)
-            }
-            fallbackContent={destinationIcon ? <Icon size={16} /> : undefined}
-            shape={destinationIcon || profile?.isAgent ? "squircle" : "circle"}
-          />
-        }
-        sender={<span className={styles.destinationName}>{place.title}</span>}
-        source={context}
-        time={
-          <span className={styles.rowMeta}>
-            <span className={styles.deliveryMeta}>
-              {status && (
-                <span
-                  className={`text-caption ${styles.pill}`}
-                  data-tone={status.tone}
-                  title={status.detail}
-                >
-                  {status.icon === "reply" ? (
-                    <ThreadIcon size={12} />
-                  ) : status.icon === "check" ? (
-                    <CheckIcon size={12} />
-                  ) : (
-                    <span className={styles.dot} />
-                  )}
-                  {status.label}
-                </span>
-              )}
-              {time && entry.createdAt !== undefined && (
-                <time
-                  dateTime={new Date(entry.createdAt * 1000).toISOString()}
-                  title={formatFullTimestamp(entry.createdAt)}
-                >
-                  {time}
-                </time>
-              )}
-            </span>
-          </span>
-        }
-        preview={line}
-      />
-    );
     return (
-      <li className={styles.row} key={entry.id}>
-        {draft ? (
-          <NavigationCard>
-            {destination}
-            <span className={styles.clear}>
-              <IconButton
-                variant="bare"
-                icon={<TrashIcon size={16} aria-hidden="true" />}
-                aria-label={`Clear draft in ${where}: ${line}`}
-                title="Clear draft"
-                data-clear-draft=""
-                onClick={(event) => clear(entry, event.currentTarget)}
-              />
-            </span>
-          </NavigationCard>
-        ) : (
-          destination
-        )}
-      </li>
+      <ListRow
+        key={entry.id}
+        entry={entry}
+        draft={draft}
+        title={place.title}
+        destination={!dm}
+        available={place.available}
+        line={line}
+        time={
+          entry.createdAt
+            ? draft
+              ? relativeTimestamp(entry.createdAt, now / 1000)
+              : formatTime(entry.createdAt)
+            : ""
+        }
+        fullTime={
+          entry.createdAt !== undefined
+            ? formatFullTimestamp(entry.createdAt)
+            : undefined
+        }
+        statusTone={status?.tone}
+        statusIcon={status?.icon}
+        statusLabel={status?.label}
+        statusDetail={status?.detail}
+        picture={dm ? avatarMedia(profile?.picture, session.media) : undefined}
+        agent={!!profile?.isAgent}
+        Icon={channelIcon(byId.get(entry.channelId))}
+        selected={selected?.entry.id === entry.id}
+        selectedRef={selectedRow}
+        actions={rowActions}
+      />
     );
   }
 
@@ -946,7 +912,7 @@ function ScopedPage({
           <div className={styles.draftList}>
             {view === "sent" && searchField}
             <div className={styles.section}>
-              {sent.status === "error" && (
+              {sent.status === "error" && !olderFailed && (
                 <div
                   role="alert"
                   className={`${styles.notice} ${styles.sectionCopy}`}
@@ -983,7 +949,7 @@ function ScopedPage({
                   <EmptyState
                     icon={<SendIcon size={24} />}
                     title={`No sent messages match “${search.trim()}”`}
-                    description={`Search covers your latest ${SENT_LIMIT} messages.`}
+                    description={`Search covers your latest ${sent.limit} messages.`}
                     action={
                       <Button
                         size="sm"
@@ -1004,10 +970,30 @@ function ScopedPage({
                   />
                 )}
               </LoadingRegion>
-              {sentRows.length >= SENT_LIMIT && (
-                <p className={`text-caption text-subtle ${styles.sectionCopy}`}>
-                  Showing your latest {SENT_LIMIT} messages.
-                </p>
+              {sent.full && (
+                <div className={`${styles.notice} ${styles.sectionCopy}`}>
+                  <p
+                    role={olderFailed ? "alert" : undefined}
+                    className="text-caption text-subtle"
+                  >
+                    {olderFailed
+                      ? "Older messages could not be loaded."
+                      : `Showing your latest ${sent.limit} messages.`}
+                  </p>
+                  {sent.limit < SENT_MAX && (
+                    <Button
+                      size="sm"
+                      loading={wantsOlder && sent.status === "loading"}
+                      onClick={() =>
+                        wantsOlder
+                          ? refreshSent.current()
+                          : setSentLimit(SENT_MAX)
+                      }
+                    >
+                      {olderFailed ? "Retry" : "Load older"}
+                    </Button>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -1017,3 +1003,144 @@ function ScopedPage({
     </div>
   );
 }
+
+/** One Drafts or Sent row. Memoized: selecting a row, or a store update,
+ * re-renders only the rows whose content changed, not all of them. */
+const ListRow = memo(function ListRow({
+  entry,
+  draft,
+  title,
+  destination,
+  available,
+  line,
+  time,
+  fullTime,
+  statusTone,
+  statusIcon,
+  statusLabel,
+  statusDetail,
+  picture,
+  agent,
+  Icon,
+  selected,
+  selectedRef,
+  actions,
+}: {
+  entry: Entry;
+  draft: boolean;
+  title: string;
+  /** Shows the conversation's icon, not a person. */
+  destination: boolean;
+  available: boolean;
+  line: string;
+  time: string;
+  /** Read by the parent, which follows the clock preference. */
+  fullTime?: string | undefined;
+  statusTone?: Status["tone"] | undefined;
+  statusIcon?: Status["icon"] | undefined;
+  statusLabel?: string | undefined;
+  statusDetail?: string | undefined;
+  picture?: string | undefined;
+  agent: boolean;
+  Icon: ReturnType<typeof channelIcon>;
+  selected: boolean;
+  selectedRef: React.RefObject<HTMLButtonElement | null>;
+  actions: React.RefObject<RowActions>;
+}) {
+  const where = `${title}${entry.threadRootId ? ", thread" : ""}`;
+  const label = [
+    `${draft ? "Continue draft" : "View message"} in ${where}: ${line}`,
+    statusDetail,
+  ]
+    .filter(Boolean)
+    .join(". ");
+  const row = (
+    <MessageListRow
+      aria-label={label}
+      disabled={!draft && !available}
+      selected={selected}
+      aria-current={selected ? "true" : undefined}
+      ref={selected ? selectedRef : undefined}
+      data-preview-row=""
+      title={
+        draft || available
+          ? undefined
+          : "This conversation is not available right now"
+      }
+      onClick={(event) =>
+        actions.current.pick(
+          entry,
+          draft,
+          event.currentTarget,
+          (event.nativeEvent as PointerEvent).pointerType === "touch",
+        )
+      }
+      avatar={
+        <Avatar
+          size="fill"
+          alt=""
+          fallback={title}
+          src={destination ? undefined : picture}
+          fallbackContent={destination ? <Icon size={16} /> : undefined}
+          shape={destination || agent ? "squircle" : "circle"}
+        />
+      }
+      sender={<span className={styles.destinationName}>{title}</span>}
+      source={entry.threadRootId ? "· Thread" : undefined}
+      time={
+        <span className={styles.rowMeta}>
+          <span className={styles.deliveryMeta}>
+            {statusTone !== undefined && (
+              <span
+                className={`text-caption ${styles.pill}`}
+                data-tone={statusTone}
+                title={statusDetail}
+              >
+                {statusIcon === "reply" ? (
+                  <ThreadIcon size={12} />
+                ) : statusIcon === "check" ? (
+                  <CheckIcon size={12} />
+                ) : (
+                  <span className={styles.dot} />
+                )}
+                {statusLabel}
+              </span>
+            )}
+            {time && entry.createdAt !== undefined && (
+              <time
+                dateTime={new Date(entry.createdAt * 1000).toISOString()}
+                title={fullTime}
+              >
+                {time}
+              </time>
+            )}
+          </span>
+        </span>
+      }
+      preview={line}
+    />
+  );
+  return (
+    <li className={styles.row}>
+      {draft ? (
+        <NavigationCard>
+          {row}
+          <span className={styles.clear}>
+            <IconButton
+              variant="bare"
+              icon={<TrashIcon size={16} aria-hidden="true" />}
+              aria-label={`Clear draft in ${where}: ${line}`}
+              title="Clear draft"
+              data-clear-draft=""
+              onClick={(event) =>
+                actions.current.clear(entry, event.currentTarget)
+              }
+            />
+          </span>
+        </NavigationCard>
+      ) : (
+        row
+      )}
+    </li>
+  );
+});

@@ -3,9 +3,11 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
+import userEvent from "@testing-library/user-event";
 import { composerDOMFixture } from "./composer-testing";
 import type { ComposerInputElement } from "./composer-dom";
 import { MessageComposer } from "./MessageComposer";
+import { MessageEditScope } from "./MessageEditScope";
 import {
   act,
   cleanup,
@@ -29,11 +31,16 @@ import {
   MessageReadStateItem,
   useMessageKeyActions,
 } from "./MessageManagement";
+import { MessageRow } from "./MessageRow";
+import type { ChannelMessage } from "../relay/contracts";
+import { ChannelTimeline } from "./ChannelTimeline";
+import { PaneShownScope } from "../panels/pane-shown";
 import { createRelaySession } from "../relay/session";
 import { followUpRecovery } from "./follow-up-storage";
 import { readJournal, type ReadJournal } from "../relay/read-state-storage";
 import {
   OLD_EVENT_NOT_FOUND,
+  PublishNotSent,
   PublishRejected,
   type OutboxStorage,
   type OutgoingEvent,
@@ -240,6 +247,11 @@ async function fixture(
               ? [agentProfile]
               : []),
           ];
+        if (
+          filter.kinds?.includes(40003) &&
+          filter["#e"]?.includes(original.id)
+        )
+          return relayed;
         if (filter.kinds?.includes(9))
           return [
             original,
@@ -346,6 +358,7 @@ async function fixture(
   fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
   return {
     owner,
+    peer,
     original,
     publications,
     async setRole(next: "member" | "guest") {
@@ -366,6 +379,19 @@ async function fixture(
       await owner.session.read([
         { kinds: [0], authors: [agent.pubkey], limit: 1 },
       ]);
+    },
+    deleteOnRelay() {
+      relayed.push(
+        signed(viewer, {
+          kind: 5,
+          created_at: 1700000001,
+          content: "",
+          tags: [
+            ["e", original.id],
+            ["h", "room"],
+          ],
+        }),
+      );
     },
     async relayHas(event: RelayEvent) {
       relayed.push(event);
@@ -409,6 +435,193 @@ async function edit() {
   expect(editor()).toHaveFocus();
   expect(screen.queryByRole("dialog", { name: "Edit message" })).toBeNull();
 }
+
+it("keeps a failed edit out of a later title change", async () => {
+  const h = await fixture();
+  await edit();
+  fill("Unpublished correction");
+  submit();
+  await waitFor(() => expect(h.publications).toHaveLength(1));
+  await act(async () =>
+    h.publication(0).result.reject(new PublishNotSent("Rate limited")),
+  );
+  const discard = await screen.findByRole("button", {
+    name: "Discard failed update",
+  });
+  expect(screen.getByText("Original message")).toBeVisible();
+  const actions = screen.getByRole("button", { name: "Message actions" });
+  fireEvent.click(actions);
+  const minimize = () => screen.findByRole("menuitem", { name: "Minimize" });
+  expect(await minimize()).toHaveAttribute("aria-disabled", "true");
+  fireEvent.keyDown(await minimize(), { key: "Escape" });
+  fireEvent.click(discard);
+  await waitFor(() => expect(discard).not.toBeInTheDocument());
+  fireEvent.click(actions);
+  fireEvent.click(await minimize());
+  await waitFor(() => expect(h.publications).toHaveLength(2));
+  const { event } = h.publication(1);
+  expect(event.tags).toContainEqual(["thread-title", "1"]);
+  expect(event.content).toBe("Original message");
+});
+
+it("minimizes a message and restores it from the title menu", async () => {
+  const user = userEvent.setup();
+  const h = await fixture();
+  const { session } = h.owner;
+  cleanup();
+  function Surface() {
+    const { rows } = useSyncExternalStore(
+      (listener) => session.channels.subscribeWindow("room", listener),
+      () => session.channels.window("room"),
+    );
+    const row = rows[0];
+    assert.exists(row);
+    return (
+      <MessageManagement session={session} channelId="room">
+        <MessageRow
+          row={row}
+          session={session}
+          profile={{ name: "Alex" }}
+          media={() => undefined}
+          onOpenLink={() => false}
+          day={false}
+          retry={undefined}
+          onOpenThread={() => {}}
+        />
+        <MessageComposer
+          session={session}
+          scope="management-test"
+          channelId="room"
+          channelName="Room"
+        />
+      </MessageManagement>
+    );
+  }
+  render(<Surface />);
+  const open = async (name: string) => {
+    const trigger = screen.getByRole("button", {
+      name: "More message actions",
+    });
+    act(() => trigger.focus());
+    await user.keyboard("{Enter}");
+    return screen.findByRole("menuitem", { name });
+  };
+  const choose = async (name: string) => {
+    const item = await open(name);
+    act(() => item.focus());
+    await user.keyboard("{Enter}");
+  };
+  await choose("Minimize");
+  await waitFor(() => expect(h.publications).toHaveLength(1));
+  const claim = h.publication(0);
+  expect(claim.event.tags).toContainEqual(["thread-title", "1"]);
+  const title = await screen.findByRole("button", {
+    name: /^Thread by .*Original message/,
+  });
+  expect(title).toBeVisible();
+  expect(screen.getByRole("textbox")).toHaveFocus();
+  expect(await open("Show in full")).toHaveAttribute("aria-disabled", "true");
+  await user.keyboard("{Escape}");
+  await act(async () => {
+    claim.result.resolve();
+    await h.relayHas(claim.event);
+  });
+  await choose("Show in full");
+  await waitFor(() => expect(h.publications).toHaveLength(2));
+  expect(title).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox")).toHaveFocus();
+  const restore = h.publication(1);
+  expect(restore.event.tags).toContainEqual(["thread-title", "0"]);
+  await act(async () => {
+    restore.result.resolve();
+    await h.relayHas(restore.event);
+  });
+  expect(session.channels.window("room").rows[0]?.threadTitle).toBeUndefined();
+});
+
+it("reports a refused title change after the menu closes", async () => {
+  const h = await fixture();
+  h.deleteOnRelay();
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Minimize" }));
+  expect(await screen.findByText(/message was deleted/)).toBeVisible();
+});
+
+it("offers title actions only on eligible messages and conversations", async () => {
+  const h = await fixture();
+  cleanup();
+  const { session } = h.owner;
+  const original = session.channels.window("room").rows[0];
+  assert.exists(original);
+  const live = session.channels.list();
+  const draw = (
+    change: Partial<ChannelMessage>,
+    channel: Partial<(typeof live.channels)[number]> = {},
+  ) => {
+    const list = {
+      ...live,
+      channels: live.channels.map((item) => ({ ...item, ...channel })),
+    };
+    const source = {
+      ...session,
+      channels: { ...session.channels, list: () => list },
+    };
+    return (
+      <MessageManagement session={source} channelId="room">
+        <MenuRoot>
+          <MenuTrigger>Message actions</MenuTrigger>
+          <MenuPopup>
+            <MessageManagementItems
+              row={{ ...original, ...change }}
+              session={source}
+              group="edit"
+            />
+          </MenuPopup>
+        </MenuRoot>
+      </MessageManagement>
+    );
+  };
+  const view = render(draw({}));
+  fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+  await screen.findByRole("menuitem", { name: "Minimize" });
+  view.rerender(draw({ threadTitle: true, content: "Two\nlines" }));
+  expect(screen.getByRole("menuitem", { name: "Show in full" })).toBeVisible();
+  for (const change of [
+    { threadRootId: "root" },
+    { relayedFrom: { agent: h.peer.pubkey, verified: true } },
+    { audience: "details" },
+    { messageData: "{}" },
+    { messageData: "{}", threadTitle: true },
+    { sentFromThread: { rootId: "root" } },
+    {
+      forward: {
+        note: "",
+        snapshot: {
+          id: "source",
+          channelId: "topic",
+          authorId: h.peer.pubkey,
+          authorName: "Lee",
+          createdAt: 1,
+          content: "Hello",
+        },
+      },
+    },
+    { delivery: "sending" },
+  ] satisfies Partial<ChannelMessage>[]) {
+    view.rerender(draw(change));
+    expect(
+      screen.queryByRole("menuitem", { name: /Minimize|Show in full/ }),
+    ).toBeNull();
+  }
+  for (const channel of [
+    { archived: true },
+    { readOnly: true },
+    { channelType: "dm" },
+    { channelType: "solo" },
+  ] as const) {
+    view.rerender(draw({}, channel));
+    expect(screen.queryByRole("menuitem", { name: "Minimize" })).toBeNull();
+  }
+});
 
 it("edits in the composer, retains a rejected change and retries the same operation", async () => {
   const h = await fixture();
@@ -572,6 +785,7 @@ it.each(["member", "guest"] as const)(
       role,
     );
     await screen.findByRole("menuitem", { name: /Mark as (unread|read)/ });
+    expect(screen.queryByRole("menuitem", { name: "Minimize" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: "Delete message" }),
     ).toBeNull();
@@ -1788,10 +2002,7 @@ it("waits for confirmed membership before entering a restored channel visit", as
     snapshot = live;
     for (const listener of listeners) listener();
   });
-  expect(enterChannel).toHaveBeenCalledExactlyOnceWith(
-    "room",
-    document.hasFocus(),
-  );
+  expect(enterChannel).toHaveBeenCalledExactlyOnceWith("room", false);
   expect(screen.queryByRole("alert")).toBeNull();
   mounted.unmount();
   expect(leaveChannel).toHaveBeenCalledExactlyOnceWith("room");
@@ -1822,7 +2033,7 @@ it("offers no read action on an agents-audience message", async () => {
   ).toHaveLength(1);
 });
 
-it("offers no keyboard unread action on an agents-audience or own message, but does on your workflow's", async () => {
+it("offers no keyboard unread action on an agents-audience or own message, or on a relay unread no longer holds, but does on your workflow's", async () => {
   const h = await fixture(false, true);
   cleanup();
   const row = h.owner.session.channels.window("room").rows[0];
@@ -1843,6 +2054,13 @@ it("offers no keyboard unread action on an agents-audience or own message, but d
         authorId: viewer,
         workflowOwnerId: viewer,
       }),
+      // A verified relay of your agent whose evidence unread dropped.
+      actions.canMarkUnread({
+        ...row,
+        id: "f".repeat(64),
+        authorId: viewer,
+        relayedFrom: { agent: "a".repeat(64), verified: true },
+      }),
     );
     return null;
   };
@@ -1851,7 +2069,7 @@ it("offers no keyboard unread action on an agents-audience or own message, but d
       <Probe />
     </MessageManagement>,
   );
-  expect(seen.slice(-4)).toEqual([true, false, false, true]);
+  expect(seen.slice(-5)).toEqual([true, false, false, true, false]);
 });
 
 async function heldUnreadAction(action: "read" | "unread") {
@@ -1884,7 +2102,9 @@ async function heldUnreadAction(action: "read" | "unread") {
       <MenuRoot>
         <MenuTrigger>Read actions</MenuTrigger>
         <MenuPopup>
-          <MessageReadStateItem row={row} session={current} />
+          <MessageEditScope threadRootId="root">
+            <MessageReadStateItem row={row} session={current} />
+          </MessageEditScope>
         </MenuPopup>
       </MenuRoot>
     </MessageManagement>
@@ -1897,11 +2117,10 @@ async function heldUnreadAction(action: "read" | "unread") {
   if (action === "read")
     expect(mutation).toHaveBeenCalledExactlyOnceWith("room", row.id);
   else
-    expect(mutation).toHaveBeenCalledExactlyOnceWith({
-      kind: "message",
-      channelId: "room",
-      messageId: row.id,
-    });
+    expect(mutation).toHaveBeenCalledExactlyOnceWith(
+      { kind: "message", channelId: "room", messageId: row.id },
+      "root",
+    );
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   return { result, mutation, mounted, surface, session };
 }
@@ -2028,10 +2247,7 @@ it("keeps one unread visit until the last channel or thread view closes", async 
     </MessageManagement>,
   );
   await act(async () => {});
-  expect(enterChannel).toHaveBeenCalledExactlyOnceWith(
-    "room",
-    document.hasFocus(),
-  );
+  expect(enterChannel).toHaveBeenCalledExactlyOnceWith("room", false);
   channel.rerender(
     <MessageManagement session={session} channelId="room" active={false}>
       Channel
@@ -2129,7 +2345,7 @@ it("does not offer Edit message in a preview without a composer", async () => {
   expect(t.publications).toHaveLength(0);
 });
 
-it("row visits follow document focus and visibility, including inactive entry and final cleanup", async () => {
+it("row visits wait for the timeline's loaded messages, then follow document focus and visibility", async () => {
   const focus = vi.spyOn(document, "hasFocus").mockReturnValue(false);
   const visibility = vi
     .spyOn(document, "visibilityState", "get")
@@ -2142,11 +2358,29 @@ it("row visits follow document focus and visibility, including inactive entry an
       ...h.owner.session,
       unread: { ...h.owner.session.unread, setChannelActive: setActive },
     };
-    render(
+    const tree = (loaded: boolean, shown = true, refreshing = false) => (
       <MessageManagement session={session} channelId="room">
-        Conversation
-      </MessageManagement>,
+        <PaneShownScope shown={shown}>
+          <ChannelTimeline
+            channelId="room"
+            scope="row-visit"
+            queries={session}
+            window={{
+              channelId: "room",
+              status: loaded ? "ready" : "loading",
+              freshness: loaded ? "verified" : "cached",
+              error: undefined,
+              hasMore: false,
+              loadingOlder: false,
+              refreshing,
+              rows: [],
+            }}
+            onOpenLink={() => false}
+          />
+        </PaneShownScope>
+      </MessageManagement>
     );
+    const view = render(tree(false));
     await act(async () => {});
     const unread = session.unread;
     const snapshot = () =>
@@ -2154,6 +2388,25 @@ it("row visits follow document focus and visibility, including inactive entry an
     expect(snapshot().row?.observedCount).toBe(1);
     focus.mockReturnValue(true);
     act(() => window.dispatchEvent(new Event("focus")));
+    // Still loading, or offline: the row keeps its unread message.
+    expect(snapshot().row?.observedCount).toBe(1);
+    // Rows restored from disk wait for the head read that verifies them.
+    view.rerender(tree(true, true, true));
+    await act(async () => {});
+    expect(snapshot().row?.observedCount).toBe(1);
+    // Loaded behind another tab is not shown either.
+    view.rerender(tree(true, false));
+    await act(async () => {});
+    expect(snapshot().row?.observedCount).toBe(1);
+    view.rerender(tree(true));
+    expect(snapshot().row?.observedCount).toBe(0);
+    // Covered again, the row shows what arrives meanwhile.
+    view.rerender(tree(true, false));
+    await act(async () =>
+      h.relayHas(message(h.peer, "room", "Arrived while covered", 1700000010)),
+    );
+    expect(snapshot().row?.observedCount).toBe(1);
+    view.rerender(tree(true));
     expect(snapshot().row?.observedCount).toBe(0);
     visibility.mockReturnValue("hidden");
     act(() => document.dispatchEvent(new Event("visibilitychange")));

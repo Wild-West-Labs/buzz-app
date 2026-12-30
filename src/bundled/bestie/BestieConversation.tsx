@@ -37,7 +37,10 @@ import {
 } from "../../features/conversation/Conversation";
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import type { ConversationExtensions } from "../../features/conversation/contracts";
-import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
+import type {
+  ConversationHostServices,
+  ConversationInteractions,
+} from "../../features/conversation/ConversationHost";
 import { FixedDirectMessage } from "../../features/messages/mention-admission";
 import { useComposerWrites } from "../../features/messages/composer-writes";
 import { LayerReader } from "../../features/messages/LayerReader";
@@ -71,7 +74,11 @@ import { flushSync } from "react-dom";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
-import { GearIcon, SidebarRightIcon } from "../../shared/design-system/icons";
+import {
+  GearIcon,
+  SidebarRightIcon,
+  XIcon,
+} from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
   type BestieRoute,
@@ -354,6 +361,24 @@ export function BestieConversation({
     },
     onCloseTabs: (tabs, entries) => dismissContent(tabs, entries, "main"),
   });
+  const { openConversationLink } = secondary;
+  // The inline thread shares these handlers with the main conversation.
+  const latestLink = useRef({ openConversationLink, channelId: channel.id });
+  useLayoutEffect(() => {
+    latestLink.current = { openConversationLink, channelId: channel.id };
+  });
+  const onOpenLink = useCallback<ConversationInteractions["onOpenLink"]>(
+    (url, origin) => {
+      const { openConversationLink, channelId } = latestLink.current;
+      return openConversationLink(channelId, url, origin);
+    },
+    [],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: panel availability follows the subscribed list.
+  const canOpenLink = useCallback(
+    (url: string) => !!host.panels.resolve(url),
+    [host, availablePanels],
+  );
   const { readingOnly } = useComposerWrites(session, channel.id, false);
   const composes = composesIn(channel, readingOnly);
   const appliedVisit = useRef<string>(undefined);
@@ -619,18 +644,26 @@ export function BestieConversation({
       ) ?? main.current
     )?.focus({ preventScroll: true });
   });
-  const toggle = (expanded: boolean) => (
+  const closePane = (
+    <IconButton
+      size="sm"
+      variant="ghost"
+      aria-label="Close all tabs in side pane"
+      title="Close all tabs in side pane"
+      icon={<XIcon size="1rem" />}
+      onClick={secondary.closeSidePane}
+    />
+  );
+  const openPane = (
     <IconButton
       ref={secondary.splitTrigger}
       size="sm"
       variant="ghost"
       aria-label="Toggle tab pane"
-      title={expanded ? "Close tab pane" : "Open tab pane"}
-      aria-expanded={expanded}
+      title="Open tab pane"
+      aria-expanded={false}
       icon={<SidebarRightIcon size="1rem" />}
-      onClick={() =>
-        expanded ? secondary.closePane() : state.setPaneOpen(true)
-      }
+      onClick={() => state.setPaneOpen(true)}
     />
   );
   return (
@@ -647,9 +680,8 @@ export function BestieConversation({
           active
           navigation={host.navigation}
           interactions={{
-            onOpenLink: (url, origin) =>
-              secondary.openConversationLink(channel.id, url, origin),
-            canOpenLink: (url) => !!host.panels.resolve(url),
+            onOpenLink,
+            canOpenLink,
             onOpenMediaReview: media.open,
           }}
           mediaReview={media.review}
@@ -730,7 +762,7 @@ export function BestieConversation({
                         />
                         {!paneOpen &&
                         (sideItems.length > 0 || secondary.drawer.side)
-                          ? toggle(false)
+                          ? openPane
                           : null}
                       </>
                     }
@@ -820,7 +852,7 @@ export function BestieConversation({
                       items={sideItems}
                       value={secondary.selectedTab}
                       select={secondary.selectPanelTab}
-                      actions={toggle(true)}
+                      actions={closePane}
                       tabMenu={tabMenu}
                       drag={secondary.drag.side}
                     />

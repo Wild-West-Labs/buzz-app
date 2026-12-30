@@ -1,19 +1,29 @@
-import type { ContributionReader, SendGate } from "../conversation/contracts";
+import type {
+  ContributionReader,
+  OutgoingTitlePolicy,
+  SendGate,
+} from "../conversation/contracts";
+import { isHuddleRoom } from "../huddle/lifecycle";
 import type { UploadedAttachment } from "../relay/attachments";
 import type { MentionPicks } from "../relay/messages";
 import type { RelaySession } from "../relay/session";
 import { composerToken, foreignToken } from "./composer-token";
 import { signMessageTokens } from "./message-tokens";
+import { isTeamMention } from "../relay/team-mentions";
 
 /** A message the composer is about to publish, after its prompts and uploads.
  * Plain JSON, so a send gate can save it and hand it to `publish` later.
  * Gates get a deeply frozen copy, so one gate cannot change what another
- * holds. `attachments`, `picks` and `tokens` are host data to keep unchanged. */
+ * holds. `attachments`, `picks`, `tokens` and `teams` are host data to keep unchanged. */
 export type OutgoingMessage = Readonly<{
   channelId: string;
   /** A thread reply's root, and the reply it answers when not the root. */
   threadRootId?: string;
+  /** Preserve a title request when a send gate holds this post. */
+  threadTitle?: true;
   parentId?: string;
+  /** Also show this direct reply in its channel. */
+  broadcast?: true;
   text: string;
   /** Who it notifies; people sent as references are in `references`. */
   recipients: readonly string[];
@@ -22,6 +32,7 @@ export type OutgoingMessage = Readonly<{
   picks: MentionPicks;
   mediaTarget?: string;
   tokens?: readonly unknown[];
+  teams?: readonly unknown[];
 }>;
 
 const freeze = <T extends object>(item: T) => {
@@ -29,6 +40,53 @@ const freeze = <T extends object>(item: T) => {
     if (nested && typeof nested === "object") freeze(nested);
   return Object.freeze(item);
 };
+
+function titleChannel(session: RelaySession, channelId: string) {
+  const channel = session.channels
+    .list()
+    .channels.find((item) => item.id === channelId);
+  return (
+    (channel?.channelType === "stream" || channel?.channelType === "forum") &&
+    !channel.huddle &&
+    !isHuddleRoom(channel.description)
+  );
+}
+
+/** Ask in contribution order. Undefined means no policy was consulted. */
+export function requestOutgoingTitle(
+  policies: ContributionReader<OutgoingTitlePolicy> | undefined,
+  session: RelaySession,
+  channelId: string,
+  recipients: readonly string[],
+): boolean | undefined {
+  if (!policies) return;
+  const entries = policies.snapshot();
+  const { viewer, scope } = session;
+  if (!entries.length || !viewer || !titleChannel(session, channelId)) return;
+  const context = Object.freeze({
+    channelId,
+    viewer,
+    scope,
+    recipients: Object.freeze([...new Set(recipients)]),
+  });
+  for (const entry of [...entries].sort((a, b) =>
+    a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
+  )) {
+    try {
+      if (!policies.snapshot().includes(entry)) continue;
+      const answer = entry.requestTitle(context);
+      if (answer === true && policies.snapshot().includes(entry))
+        return titleChannel(session, channelId);
+      // A JavaScript plugin can still return a rejected promise. Ignore it
+      // without leaking an unhandled rejection or waiting for an answer.
+      if (typeof answer !== "boolean")
+        void Promise.resolve(answer).catch(() => {});
+    } catch {
+      // A failed policy cannot prevent another policy or the send.
+    }
+  }
+  return false;
+}
 
 /** The first gate answer other than false: true when a gate keeps the
  * message, `{ refuse }` when one refuses it. Gates are asked by contribution
@@ -75,6 +133,11 @@ export async function publishOutgoing(
       if (!valid) throw new Error("This message has an invalid chip.");
       return valid;
     });
+  const teams = (message.teams ?? []).map((team) => {
+    if (!isTeamMention(team))
+      throw new Error("This message has an invalid team.");
+    return team;
+  });
   const publish = () =>
     message.threadRootId
       ? session.messages.reply(
@@ -87,6 +150,7 @@ export async function publishOutgoing(
           message.references,
           message.picks,
           message.mediaTarget,
+          message.broadcast,
         )
       : session.messages.send(
           message.channelId,
@@ -96,6 +160,12 @@ export async function publishOutgoing(
           undefined,
           message.references,
           message.picks,
+          ...(message.threadTitle === true &&
+          titleChannel(session, message.channelId)
+            ? [true]
+            : []),
         );
-  return tokens.length ? signMessageTokens(tokens, publish) : publish();
+  return tokens.length || teams.length
+    ? signMessageTokens(tokens, publish, teams)
+    : publish();
 }

@@ -114,8 +114,9 @@ export function DocSharing({
     administration.status === "ready" ? administration.authority : undefined;
   const change = async (change: MemberChange, signal: AbortSignal) => {
     const role = change.role;
-    if (role === "owner")
+    if (role === "owner" || role === "co-owner")
       throw new Error("Doc ownership cannot be transferred.");
+    if (role === "writer") throw new Error("Docs have no writer access.");
     await run(
       (active) =>
         workspace.setMember(

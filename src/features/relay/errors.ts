@@ -2,6 +2,7 @@ export type ReadErrorKind =
   | "cancelled"
   | "denied"
   | "unavailable"
+  | "invalid-request"
   | "invalid-response";
 export class ReadError extends Error {
   constructor(
@@ -13,6 +14,11 @@ export class ReadError extends Error {
   ) {
     super(message);
     this.name = "ReadError";
+  }
+}
+export class RelayReadTooLarge extends ReadError {
+  constructor() {
+    super("invalid-response", "Relay response exceeds the read budget");
   }
 }
 /** A request the relay or a validator refused as written: sending it again
@@ -55,6 +61,10 @@ const NATIVE_TRANSIENT = new Set([
   "Relay request could not be confirmed",
   "Relay response was interrupted",
   "Community discovery failed",
+  // The same read for NIP-FI (federated_identity/assertion.rs), and a request
+  // stopped before it was sent because a socket opened or closed meanwhile.
+  "Federated community discovery failed",
+  "Federated community discovery changed",
   "Saved sign-in could not be confirmed",
   "network-unavailable",
   "network-timeout",

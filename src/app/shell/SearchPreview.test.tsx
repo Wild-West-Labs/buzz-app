@@ -1,10 +1,19 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
 import { setClockPreference } from "../../shared/clock-preference";
 import { ChatCircleIcon } from "../../shared/design-system/icons";
+import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { RelaySession } from "../../features/relay/session";
 import { type PeekFollow, SearchPreview } from "./SearchPreview";
 
@@ -35,7 +44,9 @@ it("holds room for a message's earlier neighbours, so the hit stays put as they 
     readPage: vi.fn(
       () =>
         new Promise((resolve) => {
-          pages.push((events) => resolve({ events }));
+          pages.push((events) =>
+            resolve({ events, relayCount: events.length }),
+          );
         }),
     ),
     profiles: {
@@ -97,12 +108,25 @@ it("holds room for a message's earlier neighbours, so the hit stays put as they 
   await act(async () => {
     pages[2]?.([event("d", 2000, "later"), event("c", 1010, "after")]);
   });
+  // Then one read for the shown neighbours' edits.
+  await act(async () => {
+    pages[3]?.([
+      {
+        ...event("edit", 3000, "second, edited"),
+        kind: 40003,
+        tags: [
+          ["h", "channel"],
+          ["e", "b"],
+        ],
+      },
+    ]);
+  });
   // The neighbours take the slots' place: the hit is still third.
   expect(document.querySelector("[data-slot]")).toBeNull();
   expect(hitIndex()).toBe(2);
   expect(lines().map((line) => line.textContent)).toEqual([
     expect.stringContaining("first"),
-    expect.stringContaining("second"),
+    expect.stringContaining("second, edited"),
     expect.stringContaining("the hit"),
     expect.stringContaining("after"),
     expect.stringContaining("later"),
@@ -162,7 +186,7 @@ it("shows no later neighbours from a window cut off at a full page", async () =>
   });
   // The hour's page is full, so its earliest replies may not be the next
   // ones: the preview keeps the minute's whole answer instead.
-  expect(session.readPage).toHaveBeenCalledTimes(3);
+  expect(pages).toEqual([]);
   expect(
     [...document.querySelectorAll(".search-peek-line")].map(
       (line) => line.textContent,
@@ -530,4 +554,135 @@ it("shows each line's resolved mentions as chips, keeping the hit's highlight", 
     expect.arrayContaining(["author", tomb]),
     "background",
   );
+});
+
+const ROOT = "a".repeat(64);
+const HIT = "b".repeat(64);
+const REPLY = "c".repeat(64);
+const VIEWER = "d".repeat(64);
+const ORIGIN = "https://relay.example";
+
+function linkSession(events: unknown[]) {
+  return {
+    scope: `${ORIGIN}:${VIEWER}`,
+    viewer: VIEWER,
+    media: () => undefined,
+    readPage: vi.fn(async () => ({ events })),
+    profiles: {
+      subscribe: () => () => {},
+      snapshot: () => noProfiles,
+      ensure: () => Promise.resolve(),
+    },
+    channels: {
+      get: () => ({}),
+      list: () => list,
+      subscribeList: () => () => {},
+    },
+  } as unknown as RelaySession;
+}
+
+function linkPreview(session: RelaySession, threadRootId?: string) {
+  return (
+    <ToastProvider>
+      <SearchPreview
+        session={session}
+        cache={new Map()}
+        row={{
+          key: `m:${HIT}`,
+          label: "the hit",
+          icon: ChatCircleIcon,
+          run: () => {},
+          peek: {
+            kind: "message",
+            channelId: "channel",
+            messageId: HIT,
+            createdAt: 1000,
+            authorId: "author",
+            text: "the hit",
+            mentioned: { content: "the hit", mentions: [] },
+            threadRootId,
+          },
+        }}
+        tone="message"
+        terms={[]}
+        nameOf={() => "Author"}
+        whereOf={() => "#channel"}
+      />
+    </ToastProvider>
+  );
+}
+
+const lineOf = (text: string) =>
+  [...document.querySelectorAll<HTMLElement>(".search-peek-line")].find(
+    (line) => line.textContent?.includes(text),
+  );
+
+it.each([
+  ["a top-level message", undefined, `channel=channel&id=${HIT}`],
+  ["a thread reply", ROOT, `channel=channel&id=${HIT}&thread=${ROOT}`],
+])(
+  "copies the community link to %s from the hit's toolbar",
+  async (_, threadRootId, query) => {
+    const write = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", {
+      ...navigator,
+      clipboard: { writeText: write },
+    });
+    try {
+      render(linkPreview(linkSession([]), threadRootId));
+      const hit = lineOf("the hit");
+      if (!hit) throw new Error("missing hit line");
+      fireEvent.pointerEnter(hit.querySelector("[data-message-id]") ?? hit);
+      const button = await within(hit).findByRole("button", {
+        name: "Copy link",
+      });
+      await act(async () => fireEvent.click(button));
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        `${ORIGIN}/open/message?${query}`,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it("copies a neighbouring thread reply's link from its message menu", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const write = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: write } });
+  try {
+    render(
+      linkPreview(
+        linkSession([
+          {
+            ...event(REPLY, 1010, "a reply"),
+            tags: [
+              ["h", "channel"],
+              ["e", ROOT, "", "root"],
+              ["e", ROOT, "", "reply"],
+            ],
+          },
+        ]),
+      ),
+    );
+    await act(async () => {
+      vi.advanceTimersByTime(150);
+    });
+    const reply = lineOf("a reply");
+    if (!reply) throw new Error("missing reply line");
+    fireEvent.contextMenu(reply.querySelector("[data-message-id]") ?? reply, {
+      clientX: 20,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link" }));
+    await waitFor(() =>
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        `${ORIGIN}/open/message?channel=channel&id=${REPLY}&thread=${ROOT}`,
+      ),
+    );
+    expect(await screen.findByText("Link copied")).toBeInTheDocument();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

@@ -20,16 +20,17 @@ projects first (see below). Add `--project chromium` or `--project webkit` to
 pick one engine. Tests never retry.
 
 Results go to `test-results/browser/`: failure screenshots and traces, plus an
-`evidence.json` per test with versions, the request log, runtime errors and any
-measurements. Each run replaces the last one's output, so copy anything you
-want to compare first.
+`evidence.json` on failures, measurement tests, or when `BUZZ_BROWSER_EVIDENCE=1`
+is set (versions, the request log, runtime errors and any measurements). Each
+run replaces the last one's output, so copy anything you want to compare first.
 
 **WebKit trace screenshots on macOS.** Local WebKit traces leave out the
 screenshot filmstrip, because macOS leaks the surfaces WebKit uses for them and
 crashes the login session after about 1,000 traced WebKit tests.
 `BUZZ_WEBKIT_TRACE_SCREENSHOTS=1` turns them back on for one diagnostic run.
 Never use it in a loop or with `--repeat-each`; the leak lasts until you log
-out. CI keeps the filmstrip.
+out. CI functional journeys skip it too; failure screenshots and DOM snapshots
+remain.
 
 ## Compare Docs index reads
 
@@ -40,7 +41,7 @@ bin/pnpm test:browser tests/browser/docs-artifact-summaries.spec.mjs --no-deps
 The test compares compact and legacy reads for the same 28 signed fixture Docs,
 including 24 large archive documents. It checks that compact browsing and body
 search fetch zero full revisions, and opening the result fetches one. The test
-attaches the response counts and a video.
+attaches the response counts.
 
 For a manual run, start the dev server with the live relay broker disabled:
 
@@ -111,11 +112,16 @@ plain `--repeat-each` doesn't repeat them.
 
 CI runs one serial measurement job, the functional journeys sharded across
 Linux runners per engine, and the `@media-recorder` WebKit cases on macOS.
-Functional journeys use three workers on eight-core PR runners and two on
+`browser_bundles` prebuilds the shared `default` and `pluginFixtures` Vite
+bundles once per revision in parallel with `browser_fixture` and ships them to
+the sharded browser and flake-check runners with `revision` and `SHA256SUMS`
+verification (`BUZZ_BROWSER_BUNDLES_DIR`); tests that need other compile-time
+flags still build on demand. `BUZZ_BROWSER_BUNDLES_DIR` assumes a clean
+checkout of `HEAD`, so leave it unset while editing locally.
+Functional journeys use four workers on eight-core PR runners and two on
 standard runners. Measurements remain serial. To reproduce a denser functional
-run locally, use `BUZZ_BROWSER_WORKERS=3 bin/pnpm test:browser:ci --project chromium --no-deps`
+run locally, use
+`BUZZ_BROWSER_WORKERS=4 bin/pnpm test:browser:ci --project chromium --no-deps`
 (or `--project webkit`).
-`CI required` fails if any of them fails, is skipped or is cancelled. An
-integration test checks that the shards cover every functional test exactly
-once, so update it with the matrix. For slow-test runs, see
-[performance](performance.md).
+`CI required` fails if any of them fails, is skipped or is cancelled. For
+slow-test runs, see [performance](performance.md).

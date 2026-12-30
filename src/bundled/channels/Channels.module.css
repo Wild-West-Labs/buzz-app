@@ -98,11 +98,7 @@
 .workspaceAside[hidden] {
   display: none;
 }
-.conversation
-  :is(
-    [data-tab-pane-toggle],
-    [data-channel-panel-toggle]
-  )[aria-expanded="true"] {
+.conversation [data-channel-panel-toggle][aria-expanded="true"] {
   /* An open pane shares the selected tab fill, rather than a held press. */
   --interaction-pressed: var(--affordance-subtle);
 }
@@ -316,6 +312,39 @@
   padding: var(--space-1) var(--space-2);
   --affordance-panel-hover: var(--affordance-sidebar-hover);
 }
+/* An unpadded card lets its body sit flush against the card's rounded edges.
+   Outer overflow stays visible for drag drop-edge lines; corner clipping lives
+   on the body wrapper. Titled cards keep the host's header inset. */
+[data-sidebar-cards] .channelSection[data-sidebar-card][data-sidebar-unpadded] {
+  padding: 0;
+  border: 0;
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  > [class~="navigation-section-heading"] {
+  padding: var(--space-1) var(--space-2);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  .contributionCardBody {
+  overflow-x: hidden;
+  isolation: isolate;
+  border-end-start-radius: var(--radius-container);
+  border-end-end-radius: var(--radius-container);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  .contributionCardBody {
+  border-radius: var(--radius-container);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  .contributionFeedback
+  + .sectionContent
+  .contributionCardBody {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
 /* Drop lines sit in the middle of the list's gap between cards. */
 [data-sidebar-cards] .channelSection {
   --sidebar-section-gap: var(--sidebar-card-gap);
@@ -385,6 +414,11 @@
 .cardDragOverlay[data-fit] {
   block-size: auto;
 }
+/* An unpadded headerless card's body already spans the card width, so the
+   overlay needs no negative inline margin to reach the card edges. */
+.cardDragOverlay[data-fit][data-unpadded] {
+  margin-inline: 0;
+}
 .cardDragHeader {
   padding: var(--space-1) var(--space-2);
 }
@@ -442,8 +476,17 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.sectionMetadata {
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 /* Collapsed headings stand in for their hidden rows: bold for backlog or for
-   anything that needs you. Muted destinations stay quiet. */
+   anything that needs you. Muted backlog stays quiet, while muted rows that
+   need you (followed threads and direct mentions) still highlight. */
 .channelSection:has(
     > .sectionContent
       :is([data-channel-unread], [data-channel-needs-you]):not(
@@ -454,7 +497,7 @@
   details:not([open])
   .sectionTitle {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .contributionFeedback {
   margin: 0;
@@ -462,6 +505,16 @@
   color: var(--text-danger);
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  > .contributionFeedback {
+  padding: 0 var(--space-4) var(--space-2);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  > .contributionFeedback {
+  padding-block-start: var(--space-2);
 }
 .sectionLabel [data-sidebar-group-icon] {
   width: var(--space-5);
@@ -897,7 +950,7 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 }
 .channelMenuLabel[data-ordinary] {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .channelMenuIndicators {
   display: flex;
@@ -936,6 +989,7 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   white-space: normal;
+  overflow-wrap: anywhere;
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
   letter-spacing: var(--text-body-sm--letter-spacing);
@@ -999,6 +1053,19 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   grid-area: 1 / 1;
 }
 
+/* A row's working pill or temporary clock sits before the unread dot, which
+   keeps the row's end so it stays put as either comes and goes. A tile has
+   room for one, so its indicators stack. */
+.indicatorRow {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+/* Only a drawn dot takes the gap; other unread states are spoken, not seen. */
+.indicatorRow > * + .indicatorLayer > .needsYouDot {
+  margin-inline-start: var(--space-2);
+}
+
 .indicatorLayer {
   display: grid;
   place-items: center;
@@ -1058,6 +1125,12 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   height: 1.375rem;
   flex: 0 0 1.375rem;
   place-items: center;
+}
+
+/* The agents a DM's name leaves out, after the name in its row. */
+.dmAgents {
+  color: var(--text-metadata);
+  font-weight: var(--type-weight-normal);
 }
 
 .dmCount {

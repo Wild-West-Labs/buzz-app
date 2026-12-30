@@ -26,6 +26,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
           "buzz.reminders": false,
           "buzz.workflows": false,
           "buzz.relay-notes": true,
+          "buzz.pairing": true,
         },
       }),
     ],
@@ -98,6 +99,14 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
         .snapshot()
         .configuration.catalog.plugins.some(
           (plugin) => plugin.manifest.id === "buzz.relay-notes",
+        ),
+      false,
+    );
+    assert.equal(
+      services.plugins
+        .snapshot()
+        .configuration.catalog.plugins.some(
+          (plugin) => plugin.manifest.id === "buzz.pairing",
         ),
       false,
     );
@@ -290,7 +299,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
         .map((card) => card.pluginId)
         .sort(),
       // A build without NIP-FI or the development broker has no Builderlab.
-      ["buzz.channels", "buzz.emoji", "buzz.github", "buzz.pairing"],
+      ["buzz.channels", "buzz.emoji", "buzz.github"],
     );
     // The device-local template library remains reachable without a selected community.
     assert.equal(
@@ -328,33 +337,6 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       assert.equal(services.panels.resolve(target)?.pluginId, "buzz.github");
     // Conversation presentation is host-owned in Appearance, not a second plugin page.
     assert.equal(services.settingsCards.has("buzz.channels/messages"), false);
-    const pairingCard = services.settingsCards
-      .snapshot()
-      .find((card) => card.key === "buzz.pairing/mobile");
-    assert.ok(pairingCard);
-    // Pairing collects its own address, so it also belongs in Personal space.
-    assert.equal(pairingCard.personal, true);
-    await services.plugins.change("disable", "buzz.pairing");
-    assert.equal(services.settingsCards.has("buzz.pairing/mobile"), false);
-    await services.plugins.change("enable", "buzz.pairing");
-    await vi.waitFor(() =>
-      assert.ok(services.settingsCards.has("buzz.pairing/mobile")),
-    );
-    assert.notEqual(
-      services.settingsCards
-        .snapshot()
-        .find((card) => card.key === "buzz.pairing/mobile"),
-      pairingCard,
-    );
-    assert.deepEqual(
-      services.settingsCards
-        .snapshot()
-        .map((card) => card.pluginId)
-        .sort(),
-      // A build without NIP-FI or the development broker has no Builderlab.
-      ["buzz.channels", "buzz.emoji", "buzz.github", "buzz.pairing"],
-    );
-
     await vi.waitFor(() =>
       assert.equal(services.conversation.tools.snapshot().length, 4),
     );
@@ -483,7 +465,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       services.pages.snapshot().some((page) => page.pluginId === "buzz.bestie"),
       false,
     );
-    assert.equal(services.pages.snapshot().length, 5);
+    assert.equal(services.pages.snapshot().length, 6);
     await services.plugins.change("enable", "buzz.bestie");
     // Management completion is not activation completion; Cordis still owns import/disposal barriers.
     await vi.waitFor(() =>
@@ -504,7 +486,9 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
         .some((panel) => panel.pluginId === "buzz.bestie"),
       false,
     );
-    const page = services.pages.snapshot()[0];
+    const page = services.pages
+      .snapshot()
+      .find((entry) => entry.pluginId === "buzz.channels");
     assert.match(
       renderToStaticMarkup(createElement(page.component)),
       /Your channels, one conversation/,
@@ -570,7 +554,7 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     const projects = services.pages
       .snapshot()
       .find((page) => page.pluginId === "buzz.repos");
-    assert.equal(services.pages.snapshot().length, 6);
+    assert.equal(services.pages.snapshot().length, 7);
     assert.equal(projects.pluginId, "buzz.repos");
     assert.equal(projects.id, "repos");
     assert.equal(projects.title, "Repository");
@@ -604,6 +588,8 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
     assert.deepEqual(
       services.pages.snapshot().map((page) => page.pluginId),
       [
+        // Groups is on by default.
+        "buzz.groups",
         "buzz.channels",
         // Its page stays registered; only its sidebar row hides.
         "buzz.scheduled",
@@ -620,6 +606,25 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       assert.equal(restored?.pluginId, "buzz.repos");
       assert.notEqual(restored, projects);
     });
+
+    const checkAgentPolicies = (enabled) => {
+      for (const policies of [
+        services.conversation.minimizationPolicies,
+        services.conversation.outgoingTitlePolicies,
+      ]) {
+        assert.equal(
+          policies
+            .snapshot()
+            .some((policy) => policy.pluginId === "buzz.agents"),
+          enabled,
+        );
+      }
+    };
+    checkAgentPolicies(true);
+    await services.plugins.change("disable", "buzz.agents");
+    checkAgentPolicies(false);
+    await services.plugins.change("enable", "buzz.agents");
+    await vi.waitFor(() => checkAgentPolicies(true));
   } finally {
     await services?.dispose();
     await vite.close();

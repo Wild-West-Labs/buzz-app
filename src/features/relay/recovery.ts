@@ -35,8 +35,8 @@ export type RelayRecovery = Readonly<{
   snapshot(): RecoverySnapshot;
   subscribe(listener: () => void): () => void;
   /** Retry failed sources now and restart the delay sequence. `except` skips
-   * a source that already owns its own recovery for the triggering event. */
-  retryNow(except?: RecoverySource): void;
+   * sources that already own their recovery for the triggering event. */
+  retryNow(...except: RecoverySource[]): void;
   /** Credentials changed: retry every source, settled ones included, since a
    * changed credential can clear a refusal recovery deliberately leaves alone.
    * A source busy with a read begun under the old credentials retries again
@@ -47,16 +47,20 @@ export type RelayRecovery = Readonly<{
 
 /** A background read's state as recovery sees it. Only failures a retry can
  * fix enter recovery; a denial or a deterministic failure stays visible on its
- * own surface (see isTransientFailure). */
+ * own surface (see isTransientFailure). A partial read (`ready` with `error`)
+ * still enters recovery when transient, and stays `busy` while revalidating. */
 export const loadState = (
-  state: Readonly<{ status: string; transient?: true | undefined }>,
+  state: Readonly<{
+    status: string;
+    error?: string | undefined;
+    transient?: true | undefined;
+    revalidating?: true | undefined;
+  }>,
 ): RecoveryStatus =>
-  state.status === "error"
-    ? state.transient
+  state.status === "loading" || state.revalidating
+    ? "busy"
+    : (state.status === "error" || !!state.error) && state.transient
       ? "failed"
-      : "settled"
-    : state.status === "loading"
-      ? "busy"
       : "settled";
 /** A refusal that federated sign-in can clear: the relay wanted a token. */
 export const isSignInRefusal = (error: unknown) =>
@@ -185,13 +189,13 @@ export function createRecovery(
       run(undefined, true);
     }, delay);
   }
-  function run(except?: RecoverySource, background = false) {
+  function run(except: readonly RecoverySource[] = [], background = false) {
     if (disposed) return;
     // Retries can publish synchronously; evaluate once after all of them.
     running = true;
     try {
       for (const source of sources)
-        if (source !== except && source.status() === "failed")
+        if (!except.includes(source) && source.status() === "failed")
           source.retry(background || undefined);
     } finally {
       running = false;
@@ -208,7 +212,7 @@ export function createRecovery(
         listeners.delete(listener);
       };
     },
-    retryNow(except?: RecoverySource) {
+    retryNow(...except: RecoverySource[]) {
       if (disposed) return;
       cancel();
       attempt = 0;

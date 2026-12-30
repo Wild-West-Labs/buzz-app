@@ -1,7 +1,7 @@
 import { openCanvasSource } from "./canvas-controls.mjs";
 import { checkDurationConsumer } from "./duration-layout.mjs";
 import { test, expect } from "./fixture.mjs";
-import { openPage } from "./navigation.mjs";
+import { openPage, waitForSidebarSave } from "./navigation.mjs";
 import { openChannelDetails } from "./channel-details.mjs";
 
 const channelId = "11111111-1111-4111-8111-111111111111";
@@ -22,7 +22,7 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
   app,
   browserName,
   context,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -74,9 +74,6 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
     menu.getByRole("menuitem", { name: /Edit details|Review pending changes/ }),
   ).toHaveCount(0);
   expect(app.report.lifecyclePublications ?? []).toHaveLength(0);
-  await menu.screenshot({
-    path: testInfo.outputPath("channel-header-menu.png"),
-  });
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   await expect(trigger).toBeFocused();
@@ -190,7 +187,7 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
   await nameEditor
     .getByRole("radio", { name: "Temporary", exact: true })
     .click();
-  await checkDurationConsumer(page, nameEditor, "edit-duration", testInfo, {
+  await checkDurationConsumer(page, nameEditor, {
     nextControl: nameEditor.getByRole("button", {
       name: "Cancel",
       exact: true,
@@ -219,14 +216,8 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
     );
   }
   await expect(copy).toBeFocused();
-  await settings.screenshot({
-    path: testInfo.outputPath("channel-details-actions.png"),
-  });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(title).toBeVisible();
-  await settings.screenshot({
-    path: testInfo.outputPath("channel-details-title-narrow.png"),
-  });
   await page.setViewportSize({ width: 320, height: 844 });
   await page.evaluate(() => {
     const clipboard = navigator.clipboard;
@@ -277,9 +268,6 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
       fallbackMetrics.clientWidth,
     );
     expect(fallbackMetrics.selected).toBe(channelId);
-    await settings.screenshot({
-      path: testInfo.outputPath("channel-details-copy-fallback-narrow.png"),
-    });
   } finally {
     await page.evaluate(() => {
       if (navigator.clipboard && globalThis.__savedClipboardWrite) {
@@ -356,9 +344,6 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
     menu.getByRole("menuitem", { name: "Delete channel", exact: true }),
   ).toBeVisible();
   await expect(menu).toBeInViewport({ ratio: 1 });
-  await menu.screenshot({
-    path: testInfo.outputPath("channel-header-menu-narrow.png"),
-  });
   await page.keyboard.press("Escape");
   expect(app.report.lifecyclePublications ?? []).toHaveLength(0);
   expect(app.report.unexpected).toEqual([]);
@@ -386,7 +371,7 @@ test.describe("sidebar actions in the header", () => {
     const openMove = async () => {
       await trigger.click();
       const move = menu.getByRole("menuitem", {
-        name: "Move to…",
+        name: "Move to",
         exact: true,
       });
       await move.focus();
@@ -412,7 +397,7 @@ test.describe("sidebar actions in the header", () => {
     await create.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(trigger).toBeFocused();
     move = await openMove();
-    const saved = page.waitForResponse("**/sidebar-star");
+    const saved = waitForSidebarSave(page, "channel-stars");
     await move
       .getByRole("menuitemradio", { name: "Favorites", exact: true })
       .click();
@@ -425,7 +410,7 @@ test.describe("sidebar actions in the header", () => {
     ).toBeVisible();
     await expect(trigger).toBeFocused();
     await trigger.click();
-    const muted = page.waitForResponse("**/sidebar-mute");
+    const muted = waitForSidebarSave(page, "channel-mutes");
     await menu.getByRole("menuitem", { name: "Mute", exact: true }).click();
     await muted;
     await expect(trigger).toBeFocused();
@@ -576,7 +561,7 @@ test.describe("dialog origin retirement", () => {
             .click({ button: "right" });
         if (action === "create") {
           await page
-            .getByRole("menuitem", { name: "Move to…", exact: true })
+            .getByRole("menuitem", { name: "Move to", exact: true })
             .focus();
           await page.keyboard.press("ArrowRight");
           await page

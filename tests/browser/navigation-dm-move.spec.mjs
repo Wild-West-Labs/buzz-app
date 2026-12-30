@@ -1,4 +1,5 @@
 import { expect, test } from "./fixture.mjs";
+import { isSidebarHeadQuery, waitForSidebarSave } from "./navigation.mjs";
 import { open } from "./timeline.mjs";
 
 test.use({
@@ -8,13 +9,12 @@ test.use({
   dmMembers: { "dm-move": [0] },
   historyCounts: { alpha: 1, beta: 1 },
   viewport: { width: 1280, height: 720 },
-  video: "on",
 });
 
 // The browser boundary here is real menu focus/portal interaction plus signed,
 // encrypted sidebar preference persistence across a full page reload. Component
 // tests cover the placement state transitions without app startup.
-test("Move to… saves a DM in a workspace and restores it there after reload", async ({
+test("Move to saves a DM in a workspace and restores it there after reload", async ({
   page,
   app,
 }) => {
@@ -31,11 +31,8 @@ test("Move to… saves a DM in a workspace and restores it there after reload", 
   await expect(
     page.getByRole("menu", { name: "Actions for Alice Fixture" }),
   ).toBeVisible();
-  await page.screenshot({
-    path: test.info().outputPath("dm-move-row-menu.png"),
-  });
   const move = page.getByRole("menuitem", {
-    name: "Move to…",
+    name: "Move to",
     exact: true,
   });
   await move.focus();
@@ -45,24 +42,24 @@ test("Move to… saves a DM in a workspace and restores it there after reload", 
     exact: true,
   });
   await expect(destinations).toBeVisible();
+  // Its home section has no row, so nothing is filled yet.
   await expect(
-    destinations.getByRole("menuitemradio", {
-      name: "Direct messages",
-      exact: true,
-    }),
-  ).toHaveAttribute("aria-checked", "true");
-  await page.screenshot({ path: test.info().outputPath("dm-move-menu.png") });
+    destinations.getByRole("menuitemradio", { name: "Work", exact: true }),
+  ).toHaveAttribute("aria-checked", "false");
+  await expect(
+    destinations.getByRole("menuitemradio", { name: "Direct messages" }),
+  ).toHaveCount(0);
 
-  const starSaved = page.waitForResponse((response) =>
-    new URL(response.url()).pathname.endsWith("/sidebar-star"),
-  );
-  const assignmentSaved = page.waitForResponse((response) =>
-    new URL(response.url()).pathname.endsWith("/sidebar-assignment"),
-  );
+  const waitForStarHead = () =>
+    page.waitForResponse((response) =>
+      isSidebarHeadQuery(response.request(), "channel-stars"),
+    );
+  const starRead = waitForStarHead();
+  const assignmentSaved = waitForSidebarSave(page, "channel-workspaces");
   await destinations
     .getByRole("menuitemradio", { name: "Work", exact: true })
     .click();
-  expect((await starSaved).ok()).toBe(true);
+  expect((await starRead).ok()).toBe(true);
   expect((await assignmentSaved).ok()).toBe(true);
   await expect(work).toBeVisible();
   await expect(directMessages).toHaveCount(0);
@@ -78,23 +75,19 @@ test("Move to… saves a DM in a workspace and restores it there after reload", 
   await expect(directMessages).toHaveCount(0);
 
   await work.click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…" }).focus();
+  await page.getByRole("menuitem", { name: "Move to" }).focus();
   await page.keyboard.press("ArrowRight");
   const returnDestinations = page.getByRole("menu", {
     name: "Move Alice Fixture to workspace",
     exact: true,
   });
   await expect(returnDestinations).toBeVisible();
-  const returnStarSaved = page.waitForResponse((response) =>
-    new URL(response.url()).pathname.endsWith("/sidebar-star"),
-  );
-  const returnAssignmentSaved = page.waitForResponse((response) =>
-    new URL(response.url()).pathname.endsWith("/sidebar-assignment"),
-  );
+  const returnStarRead = waitForStarHead();
+  const returnAssignmentSaved = waitForSidebarSave(page, "channel-workspaces");
   await returnDestinations
-    .getByRole("menuitemradio", { name: "Direct messages", exact: true })
+    .getByRole("menuitem", { name: "Remove from Work", exact: true })
     .click();
-  expect((await returnStarSaved).ok()).toBe(true);
+  expect((await returnStarRead).ok()).toBe(true);
   expect((await returnAssignmentSaved).ok()).toBe(true);
   await expect(directMessages).toBeFocused();
   await expect(work).toHaveCount(0);
@@ -141,10 +134,7 @@ test("dragging a DM files it in a section and back, and Team and Direct messages
     );
   const dropTarget = (section) =>
     page.locator(`[data-sidebar-section="${section}"][data-drop-target]`);
-  const assignmentSaved = () =>
-    page.waitForResponse((response) =>
-      new URL(response.url()).pathname.endsWith("/sidebar-assignment"),
-    );
+  const assignmentSaved = () => waitForSidebarSave(page, "channel-workspaces");
   await expect(dm("dms")).toBeVisible();
 
   await pull(page, dm("dms"), "channels");
