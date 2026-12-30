@@ -1,10 +1,29 @@
 import { expect } from "@playwright/test";
+import { openPluginView } from "./plugin-settings.mjs";
 
 export async function clickSidebarHeadingAction(action) {
   // The heading must reveal its actions before the pointer can enter them.
   const section = action.locator("xpath=ancestor::*[@data-sidebar-section][1]");
   await section.locator("summary").first().hover();
   await action.click();
+}
+
+export async function showAllPlugins(page) {
+  await page
+    .getByRole("navigation", { name: "Pages", exact: true })
+    .getByRole("button", { name: "All plugins", exact: true })
+    .press("Enter");
+  return page.getByRole("dialog", { name: "Your plugins", exact: true });
+}
+
+export async function openExplorePlugins(page) {
+  const picker = await showAllPlugins(page);
+  await picker
+    .getByRole("button", { name: "Explore plugins", exact: true })
+    .click();
+  await expect(
+    page.getByRole("region", { name: "Explore plugins", exact: true }),
+  ).toBeVisible();
 }
 
 export async function pageChoices(page, query = "") {
@@ -174,17 +193,48 @@ export async function openSettings(page) {
   await expect(settingsDialog(page)).toBeVisible();
 }
 
+export function pluginsPage(page) {
+  return page.locator("[data-manage-plugins-page]");
+}
+
+export async function closePluginsPage(page) {
+  const back = page.getByRole("button", { name: "Go back", exact: true });
+  let target;
+  do {
+    const current = page.url();
+    await Promise.all([
+      page.waitForURL((url) => url.href !== current),
+      back.click(),
+    ]);
+    const hash = new URL(page.url()).hash;
+    target = hash.startsWith("#buzz=")
+      ? JSON.parse(decodeURIComponent(hash.slice(6)))
+      : null;
+  } while (target?.kind === "settings" && target.section === "plugins");
+  await expect(pluginsPage(page)).toBeHidden();
+}
+
 export async function closeSettings(page) {
+  if (await pluginsPage(page).isVisible()) {
+    await closePluginsPage(page);
+    if (!(await settingsDialog(page).isVisible())) return;
+  }
   await settingsDialog(page)
     .getByRole("button", { name: "Close Settings", exact: true })
-    .click();
+    .press("Enter");
   await expect(settingsDialog(page)).toHaveCount(0);
 }
 
 export async function selectSettingsSection(page, name, regionName = name) {
+  const managePlugins = regionName === "Manage plugins";
+  if (await pluginsPage(page).isVisible()) {
+    if (managePlugins) return openPluginView(page, "Installed plugins");
+    await openSettings(page);
+  }
   await settingsSections(page)
     .getByRole("button", { name, exact: true })
     .click();
+  if (managePlugins) return openPluginView(page, "Installed plugins");
   await expect(
     page.getByRole("region", { name: regionName, exact: true }),
   ).toBeVisible();
@@ -348,4 +398,61 @@ export async function chooseViewOption(page, title, name, scope = page) {
   const menu = await openSortMenu(page, title, scope);
   await menu.getByRole("menuitemradio", { name, exact: true }).click();
   await closeMenus(page);
+}
+
+/** Whether a broker `/sidebar-sign` request signs `coordinate`. */
+export function isSidebarSign(request, coordinate) {
+  if (!new URL(request.url()).pathname.endsWith("/sidebar-sign")) return false;
+  try {
+    return JSON.parse(request.postData() ?? "null")?.coordinate === coordinate;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a broker `/publish` request publishes sidebar `coordinate`. */
+export function isSidebarPublish(request, coordinate) {
+  if (!new URL(request.url()).pathname.endsWith("/publish")) return false;
+  try {
+    const body = JSON.parse(request.postData() ?? "null");
+    return (
+      body?.kind === 30078 &&
+      body.tags?.some(([key, value]) => key === "d" && value === coordinate)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a broker `/query` request is a strong single-coordinate sidebar head read. */
+export function isSidebarHeadQuery(request, coordinate) {
+  if (!new URL(request.url()).pathname.endsWith("/query")) return false;
+  try {
+    const filters = JSON.parse(request.postData() ?? "null");
+    return (
+      Array.isArray(filters) &&
+      filters.length === 1 &&
+      filters[0]?.consistency === "strong" &&
+      filters[0]?.["#d"]?.[0] === coordinate
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Wait for a sidebar write's `/publish` response for `coordinate`. */
+export function waitForSidebarSave(page, coordinate) {
+  return page.waitForResponse((response) =>
+    isSidebarPublish(response.request(), coordinate),
+  );
+}
+
+/** Route `/sidebar-sign` only for `coordinate`, passing other coordinates on. */
+export async function routeSidebarSign(page, coordinate, handler) {
+  const routed = async (route) => {
+    if (!isSidebarSign(route.request(), coordinate)) return route.fallback();
+    return handler(route);
+  };
+  await page.route("**/sidebar-sign", routed);
+  return () => page.unroute("**/sidebar-sign", routed);
 }

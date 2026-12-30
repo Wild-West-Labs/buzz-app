@@ -12,10 +12,11 @@ import {
   referencedEmoji,
   type CustomEmoji,
 } from "./emoji";
-import { eventDto, newer, type RelayEvent } from "./events";
+import { eventDto, newer, signedAsRequested, type RelayEvent } from "./events";
+import { relayRefusal } from "./outbox";
 import type { Priority, RelayReader } from "./reader";
 import type { RelayWriter } from "./transport";
-import { freezeArray } from "../../shared/freeze-array.ts";
+import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
 
 export type EmojiSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
@@ -114,7 +115,7 @@ export function createEmojiDirectory(
     }
     if (!changed) return;
     publish({
-      entries: freezeArray(
+      entries: publishStable(
         communityEmoji([...sets.values()].map(({ event }) => event)),
       ),
       mine: viewer
@@ -123,8 +124,8 @@ export function createEmojiDirectory(
     });
   }
   /** Passive demand yields to other reads. An explicit retry runs in the
-   * foreground and supersedes a passive load, which can spend its whole deadline
-   * queued behind background profile reads without reaching the relay. */
+   * foreground and supersedes a passive load, which can wait a long time
+   * behind background profile reads before it reaches the relay. */
   function load(priority: Priority): Promise<void> {
     if (closed) return Promise.resolve();
     requested = true;
@@ -255,14 +256,7 @@ export function createEmojiDirectory(
         ],
       };
       const event = eventDto(await writer.sign(template, signal));
-      if (
-        event.pubkey !== viewer ||
-        event.kind !== template.kind ||
-        event.created_at !== template.created_at ||
-        event.content !== template.content ||
-        JSON.stringify(event.tags) !== JSON.stringify(template.tags)
-      )
-        throw new Error(failure);
+      if (!signedAsRequested(event, template, viewer)) throw new Error(failure);
       signal.throwIfAborted();
       await writer.publish(event, signal);
       // An acknowledged write belongs in the open catalog even if its caller times out.
@@ -275,12 +269,15 @@ export function createEmojiDirectory(
     } catch (error) {
       if (error instanceof EmojiNameTaken || error instanceof EmojiClockError)
         throw error;
+      const refusal = relayRefusal(error);
       throw new Error(
         timeout.aborted
           ? url === undefined
             ? "Timed out while removing emoji."
             : "Timed out while adding emoji."
-          : failure,
+          : refusal
+            ? `${failure} ${refusal}`
+            : failure,
       );
     }
   }

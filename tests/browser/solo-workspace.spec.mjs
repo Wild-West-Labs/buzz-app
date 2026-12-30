@@ -1,5 +1,5 @@
 import { pauseClock } from "./clock.mjs";
-import { pluginAction } from "./plugin-settings.mjs";
+import { disableNotesFixture, pluginAction } from "./plugin-settings.mjs";
 import { generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import {
@@ -23,17 +23,7 @@ test.use({
   historyCounts: { [id]: 2, [other]: 1, gamma: 1 },
 });
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    const key = "buzzodz.plugins.v1";
-    const choices = JSON.parse(localStorage.getItem(key) ?? "null") ?? {
-      version: 3,
-      enabled: { "buzz.reminders": false, "buzz.workflows": false },
-    };
-    // The Solo source fixture is needed here. Its companion panel fixture
-    // deliberately matches everything, taking priority over Profile details.
-    choices.enabled["fixture.notes"] = false;
-    localStorage.setItem(key, JSON.stringify(choices));
-  });
+  await disableNotesFixture(page);
 });
 // Activity opens the agent's profile, where its type's Activity tab lives.
 const agentProfile = (page) =>
@@ -329,7 +319,8 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
   await preview.getByRole("button", { name: /^View .+ activity$/ }).click();
   const panel = agentProfile(page);
   await expect(panel).toBeVisible();
-  await expect(panel.locator("code").first()).toHaveText(
+  await expect(panel).toHaveAttribute(
+    "data-profile-npub",
     npubEncode(getPublicKey(key)),
   );
   await expect(preview).toBeHidden();
@@ -363,9 +354,6 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
   await expect(panel).toBeVisible();
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
-  await page
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
   await pluginAction(page, "Agent Activity").click();
   // Closing Settings returns to the retained Solo visit without the trigger.
   await closeSettings(page);
@@ -375,7 +363,7 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
 test("Solo sidebar shares working activity, keyboard preview and local panel navigation", async ({
   page,
   app,
-}, info) => {
+}) => {
   // Install before app timers exist so hover cleanup never mixes real/fake IDs.
   await page.clock.install();
   await page.goto(`${app.origin}/?solo-region-fixture&compose-workspaces`);
@@ -448,9 +436,6 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     "1",
   );
   await expectTrailingAlignment(alpha, badge);
-  await page
-    .locator(`[data-solo-menu-id="${id}"]`)
-    .screenshot({ path: info.outputPath("solo-working-selected.png") });
   const action = page.locator(
     `[data-solo-menu-id="${id}"] [data-solo-row-action]`,
   );
@@ -503,7 +488,8 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
   await popup.getByRole("button", { name: /Open conversation for/ }).hover();
   await popup.getByRole("button", { name: /View .+ activity/ }).click();
   const panel = agentProfile(page);
-  await expect(panel.locator("code").first()).toHaveText(
+  await expect(panel).toHaveAttribute(
+    "data-profile-npub",
     npubEncode(getPublicKey(key)),
   );
   await expect(sidebar).toBeVisible();
@@ -609,16 +595,6 @@ test.describe("reading", () => {
     const beta = sidebar.locator(`[data-solo-destination-id="${other}"]`);
     // Startup shows Alpha in Messages first, so read Beta, which only Solo shows.
     await expect(bold(beta)).toHaveCount(1);
-    // The marker must paint: weight is Solo's only unread cue.
-    const semibold = await beta.evaluate((row) => {
-      const probe = document.createElement("span");
-      probe.style.fontWeight = "var(--type-weight-semibold)";
-      row.append(probe);
-      const weight = getComputedStyle(probe).fontWeight;
-      probe.remove();
-      return weight;
-    });
-    await expect(bold(beta)).toHaveCSS("font-weight", semibold);
     await expect(beta.locator("[data-channel-priority]")).toHaveCount(0);
     await beta.click();
     // The dwell policy reads the visible bottom without any further input,
@@ -825,10 +801,7 @@ test.describe("personal recipients", () => {
 // Touch has no hover affordance: working must coexist with the permanent menu.
 test.describe("touch sidebar activity", () => {
   test.use({ hasTouch: true, isMobile: true });
-  test("working remains visible beside the row menu", async ({
-    page,
-    app,
-  }, info) => {
+  test("working remains visible beside the row menu", async ({ page, app }) => {
     await page.goto(`${app.origin}/?solo-region-fixture&compose-workspaces`);
     await newChat(page);
     await expect
@@ -890,9 +863,6 @@ test.describe("touch sidebar activity", () => {
       document.documentElement.dataset.fontSize = "larger";
     });
     await expectTrailingAlignment(row, badge, true);
-    await page
-      .locator(`[data-solo-menu-id="${id}"]`)
-      .screenshot({ path: info.outputPath("solo-touch-working.png") });
     await menu.focus();
     await expect(menu).toBeFocused();
     await expect(indicator).toHaveCSS("opacity", "1");

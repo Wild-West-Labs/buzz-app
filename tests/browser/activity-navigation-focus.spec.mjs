@@ -141,15 +141,27 @@ for (const destination of ["reply", "off-window root"]) {
       exact: true,
     });
     await expect(panel).toBeVisible();
-    // A repeat activity intent must reveal its retained thread, including when
-    // another tab is selected or the entire pane is collapsed.
+    // An opened reply takes focus once it loads. A control used before then
+    // loses focus to it, and a menu closes under its click.
+    const arrived = async () => {
+      if (destination === "reply")
+        await expect(
+          panel.locator(`[data-message-id="${target.id}"]`),
+        ).toBeFocused();
+    };
+    // A repeat activity intent must reveal its thread when another tab is
+    // selected, and reopen it after the pane's close button closed it.
     const workspace = page.locator("[data-panel-workspace]");
-    for (const hiddenBy of ["settings", "collapsed"]) {
+    for (const hiddenBy of ["closed", "settings"]) {
+      await arrived();
       await openChannelDetails(page);
       await expect(panel).toBeHidden();
-      if (hiddenBy === "collapsed")
+      if (hiddenBy === "closed")
         await workspace
-          .getByRole("button", { name: "Toggle tab pane", exact: true })
+          .getByRole("button", {
+            name: "Close all tabs in side pane",
+            exact: true,
+          })
           .click();
       // This journey tests focus, not activity expiry. A slow runner can spend
       // most of the 30 s activity window above, and the popover only opens and
@@ -172,8 +184,9 @@ for (const destination of ["reply", "off-window root"]) {
       ).toHaveAttribute("aria-selected", "true");
       await expect(
         page.getByRole("tab", { name: "Channel settings", exact: true }),
-      ).toHaveCount(1);
+      ).toHaveCount(hiddenBy === "closed" ? 0 : 1);
     }
+    await arrived();
     await page
       .getByRole("button", { name: "Close Channel settings tab", exact: true })
       .click();

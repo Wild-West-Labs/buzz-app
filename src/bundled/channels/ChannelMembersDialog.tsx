@@ -11,6 +11,7 @@ import { NeedsHistoryChoice } from "../../features/relay/direct-messages";
 import { Button as BaseButton } from "@base-ui/react/button";
 import referenceStyles from "../../shared/InlineReference.module.css";
 import { SEARCH_MIN_CHARS } from "../../shared/search-debounce";
+import { RequestedReceipt } from "../../shared/RequestedReceipt";
 import { npubEncode } from "nostr-tools/nip19";
 import {
   memo,
@@ -26,12 +27,25 @@ import {
   type RefObject,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
+import {
+  agentOwnerLabel,
+  knownOwnerName,
+  OWNER_SUFFIX,
+  ownerProfileButtonLabel,
+  useArrivesLate,
+  YOUR_AGENT,
+} from "../../features/profiles/owner-label";
 import type { Navigation } from "../../features/navigation/controller";
 import type { Agents, Team } from "../../features/agents/service";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import { AgentCommunityScope } from "../../features/agents/AgentCommunityScope";
 import type { CommunityReader } from "../../features/communities/service";
+import { MEMBERSHIP_SECTION } from "../../features/communities/CommunityPickerItem";
+import { communityFromScope } from "../../features/relay/gifs";
+import type { CommunityMembership } from "../moderation/membership";
+import { ChannelInviteSection } from "./ChannelInviteSection";
 import { communityPresentation } from "../../features/communities/community-icon";
+import { buzzOpenUrl } from "../../features/navigation/buzz-links";
 import { splitPartition } from "../../features/relay/partition";
 import { useIdentityNames } from "../../features/identity-names/react";
 import { usePresenceStatus } from "../../features/presence/react";
@@ -127,9 +141,9 @@ import { messagePersonLink } from "../../features/direct-messages/message-person
 
 const INVITATION_GROUP_SIZE = 4;
 const MEMBER_PAGE_SIZE = 50;
-const accessFilterNames = (["owner", "admin", "member", "guest"] as const).map(
-  memberAccessLabel,
-);
+const accessFilterNames = (
+  ["owner", "admin", "member", "guest", "writer"] as const
+).map(memberAccessLabel);
 const accessFilterLabel = (role: MemberRole | undefined) =>
   role === undefined || role === "unknown"
     ? undefined
@@ -147,6 +161,12 @@ const additionRoles = [
     label: "View only",
     action: "Add with view-only access",
     description: "Read messages and threads.",
+  },
+  {
+    role: "writer",
+    label: "Post only",
+    action: "Add with post-only access",
+    description: "Send messages, reply, and react. Can't read the channel.",
   },
   {
     role: "admin",
@@ -223,6 +243,7 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
   busy,
   addDisabled,
   canAddWithRole,
+  canGrantWriter,
   highlightId,
   highlighted,
   onHighlightMove,
@@ -263,11 +284,17 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
   busy: boolean;
   addDisabled: boolean;
   canAddWithRole: boolean;
+  /** Offer writer only where the viewer may grant it in a real channel; rows offer it only to agents. */
+  canGrantWriter: boolean;
   /** Set on rows the search highlight can choose. */
   highlightId?: string | undefined;
   highlighted?: boolean | undefined;
   onHighlightMove?: ((key: string, event: PointerEvent) => void) | undefined;
 }) {
+  const ownAgent = !!verifiedOwner && verifiedOwner === session.viewer;
+  const lateOwner = useArrivesLate(
+    !!verifiedOwner && (ownAgent || !!ownerName),
+  );
   const addButtonProps = {
     variant: "prominent",
     size: "xs",
@@ -342,20 +369,28 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
               </span>
             )}
           </span>
-          {ownerName && (
-            <span className={styles.manager}>
-              {"Managed by "}
+          {verifiedOwner && (ownAgent || ownerName) && (
+            <span
+              className={`${styles.manager}${lateOwner && !ownAgent ? " buzz-arrive" : ""}`}
+            >
               {ownerClickable ? (
                 <BaseButton
                   className={referenceStyles.link}
-                  aria-label={`Open owner profile: ${ownerName}`}
+                  aria-label={ownerProfileButtonLabel(
+                    agentOwnerLabel(verifiedOwner, session.viewer, ownerName),
+                    ownerName,
+                    ownAgent,
+                  )}
                   onClick={() => openProfile(ownerTarget)}
                 >
-                  {ownerName}
+                  {ownAgent ? YOUR_AGENT : ownerName}
                 </BaseButton>
+              ) : ownAgent ? (
+                YOUR_AGENT
               ) : (
                 ownerName
               )}
+              {!ownAgent && OWNER_SUFFIX}
             </span>
           )}
         </span>
@@ -367,6 +402,7 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
       session={session}
       channelId={channelId}
       place={place}
+      canGrantWriter={canGrantWriter && isAgent}
       pubkey={pubkey}
       name={name}
       agent={isAgent}
@@ -405,23 +441,29 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
                 menu={
                   <MenuGroup>
                     <MenuGroupLabel>Add as</MenuGroupLabel>
-                    {additionRoles.map((option) => (
-                      <MenuItem
-                        key={option.role}
-                        onClick={() =>
-                          onChange({
-                            pubkey,
-                            expectedRole: "absent",
-                            role: option.role,
-                          })
-                        }
-                      >
-                        <ChoiceRow
-                          label={option.label}
-                          description={option.description}
-                        />
-                      </MenuItem>
-                    ))}
+                    {additionRoles
+                      .filter(
+                        (option) =>
+                          option.role !== "writer" ||
+                          (canGrantWriter && isAgent),
+                      )
+                      .map((option) => (
+                        <MenuItem
+                          key={option.role}
+                          onClick={() =>
+                            onChange({
+                              pubkey,
+                              expectedRole: "absent",
+                              role: option.role,
+                            })
+                          }
+                        >
+                          <ChoiceRow
+                            label={option.label}
+                            description={option.description}
+                          />
+                        </MenuItem>
+                      ))}
                   </MenuGroup>
                 }
               />
@@ -614,6 +656,8 @@ export type ChannelMembersDialogProps = {
 type HostChannelMembersDialogProps = ChannelMembersDialogProps & {
   agents?: Agents;
   communities?: CommunityReader | undefined;
+  /** The community roster; its owners and admins can invite someone new. */
+  membership?: CommunityMembership | undefined;
   navigator?: Navigation | undefined;
   /** The visit that opened this dialog; leaving it retires late results. */
   signal?: AbortSignal | undefined;
@@ -637,6 +681,7 @@ export function ChannelMembersDialog({
   onOpenMessage,
   agents,
   communities,
+  membership,
   navigator,
   signal,
   visit = false,
@@ -849,6 +894,9 @@ export function ChannelMembersDialog({
       if (item.error) refuse(key, item.error, key);
   }
   const [notice, setNotice] = useState("");
+  // A change the channel's membership authority has yet to decide. Unlike
+  // `notice`, whose result shows in the roster, this is all the person sees.
+  const [requestedReceipt, setRequestedReceipt] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const copyFailure = copyStatus && copyStatus !== "Link copied";
   const [rosterReadError, setRosterReadError] = useState("");
@@ -902,6 +950,31 @@ export function ChannelMembersDialog({
   const solo = channel?.channelType === "solo";
   const dm = channel?.channelType === "dm";
   const place = solo ? "chat" : dm ? "DM" : "channel";
+  const inviteScope = splitPartition(session.scope);
+  const manageInviteLinks =
+    navigator && inviteScope
+      ? () => {
+          // Settings opens over this dialog's visit, which stays in history:
+          // closing Settings returns here. Settings owns focus meanwhile.
+          openingDestination.current = true;
+          void navigator
+            .open({
+              version: 1,
+              kind: "settings",
+              section: MEMBERSHIP_SECTION,
+              route: { version: 1, params: "invite" },
+              scope: inviteScope,
+            })
+            .finally(() => {
+              openingDestination.current = false;
+            });
+        }
+      : undefined;
+  // Only the host's own channel picker offers community invites.
+  const inviteCommunity =
+    channel && !solo && !dm && !memberActions
+      ? communityFromScope(session.scope)
+      : null;
   // The relay's moderation DM carries its notices; no one joins it.
   const moderationDm =
     dm &&
@@ -995,6 +1068,7 @@ export function ChannelMembersDialog({
     messagePending.current = false;
     setOpeningMessage(false);
     setMessageError("");
+    setRequestedReceipt("");
     return () => {
       controller.abort();
       lifetime.current = undefined;
@@ -1048,10 +1122,11 @@ export function ChannelMembersDialog({
     [channel?.members],
   );
   const largeRoster = (channel?.members?.length ?? 0) > MEMBER_PAGE_SIZE;
+  // A General access change also changes who may grant writer.
   const administration = useMemberAdministration(
     session,
     channelId,
-    memberKey,
+    `${memberKey}|${channel?.visibility ?? ""}`,
     !!channel && !channel.cached,
   );
   const canAdd =
@@ -1153,6 +1228,16 @@ export function ChannelMembersDialog({
         formatPublicKey(key) ??
         "Unknown member",
     );
+  // An owner line names a real name, never a key.
+  const ownerLabel = (owner: string) => {
+    const verified = pageLabel(pageVerified(owner));
+    if (verified) return verified;
+    const name =
+      knownOwnerName(profiles.get(owner)) ??
+      knownOwnerName(searchProfiles.get(owner)) ??
+      knownOwnerName(known.get(owner));
+    return name ? resolveName(owner, name) : "";
+  };
   // A whole key or npub, with or without `nostr:`, finds its owner.
   const typedKey = typedPublicKey(text);
   const lowerText = text.toLowerCase();
@@ -1696,23 +1781,28 @@ export function ChannelMembersDialog({
       (changeError?.session === session &&
         changeError.channelId === channelId &&
         changeError.message));
-  // A confirmed change's own error appears above the list and shortens it.
-  // When the change settles, keep its member's Actions in view, unless focus
-  // or the list has moved since the return.
+  // A confirmed change's own error, or the receipt of a requested one, appears
+  // above the list and shortens it. When the change settles and that line has
+  // rendered, keep its member's Actions in view, unless focus or the list has
+  // moved since the return.
   const operationStatus = memberPending
     ? "pending"
     : administration.operation?.status;
   useLayoutEffect(() => {
     const kept = keepInView.current;
     if (!kept || operationStatus === "pending") return;
+    // The receipt renders just after the request settles; its line is what
+    // pushes the row. A host that applies changes itself shows none.
+    if (operationStatus === "requested" && !requestedReceipt && !memberActions)
+      return;
     keepInView.current = undefined;
     if (
-      administrationError &&
+      (administrationError || requestedReceipt) &&
       document.activeElement === kept.button &&
       scrollport.current?.scrollTop === kept.scrollTop
     )
       kept.button.scrollIntoView({ block: "nearest" });
-  }, [administrationError, operationStatus]);
+  }, [administrationError, operationStatus, requestedReceipt, memberActions]);
   const refreshMembers = () => {
     if (refreshing || mutationPending) return;
     setChangeError(undefined);
@@ -1833,6 +1923,9 @@ export function ChannelMembersDialog({
         setChangingMember(true);
       }
       setChangeError(undefined);
+      // The next change retires the last receipt, so it never sits beside a
+      // later failure.
+      setRequestedReceipt("");
       try {
         if (memberActions) {
           if (change.expectedRole === "absent") {
@@ -1846,7 +1939,22 @@ export function ChannelMembersDialog({
             );
           }
           await memberActions.change(change, signal);
-        } else await session.memberAdministration.run(channelId, change);
+        } else {
+          await session.memberAdministration.run(channelId, change);
+          // The channel's membership authority decides; nothing changed yet.
+          if (
+            !signal.aborted &&
+            session.memberAdministration.snapshot(channelId).operation
+              ?.status === "requested"
+          )
+            setRequestedReceipt(
+              change.role === "remove"
+                ? "Removal requested."
+                : change.expectedRole === "absent"
+                  ? "Addition requested."
+                  : "Role change requested.",
+            );
+        }
         return !signal.aborted;
       } catch (error) {
         if (!signal.aborted)
@@ -1871,6 +1979,7 @@ export function ChannelMembersDialog({
       if (!signal || memberPending || (memberActions && !memberActions.canAdd))
         return;
       setNotice("");
+      setRequestedReceipt("");
       if (memberActions) {
         // Plugin writes disable Add. Hand off before the dialog trap can queue
         // a recovery that would overwrite a later deliberate focus move.
@@ -1919,13 +2028,19 @@ export function ChannelMembersDialog({
               signal,
             )
           : channelId;
-        if (!dm && direct)
-          await session.channelWrites.addAgents(
-            channelId,
-            [key],
-            () => !signal.aborted,
-          );
-        else if (!dm) await session.memberAdditions.add(channelId, key);
+        // NIP-MA: the channel's membership authority decides; nothing changed yet.
+        const requested =
+          !dm &&
+          (direct
+            ? (
+                await session.channelWrites.addAgents(
+                  channelId,
+                  [key],
+                  () => !signal.aborted,
+                )
+              ).includes(key)
+            : (await session.memberAdditions.add(channelId, key)) ===
+              "requested");
         if (!signal.aborted) {
           recordChoice(session.scope, typed, personKey(key));
           if (direct) {
@@ -1949,9 +2064,12 @@ export function ChannelMembersDialog({
             }
             openingDestination.current = false;
           }
-          setNotice(
-            `${name}${destination !== channelId ? " is in another DM." : direct ? " added." : ` is in the ${place}.`}`,
-          );
+          // A request leaves the roster as it was: its receipt is the visible one.
+          if (requested) setRequestedReceipt(`Addition requested for ${name}.`);
+          else
+            setNotice(
+              `${name}${destination !== channelId ? " is in another DM." : direct ? " added." : ` is in the ${place}.`}`,
+            );
         }
       } catch (error: unknown) {
         if (error instanceof NeedsHistoryChoice && !signal.aborted) {
@@ -1996,15 +2114,35 @@ export function ChannelMembersDialog({
   // Adds a team or retries a refused group; `done` is announced only once
   // every addition lands. Failed members share one alert and Retry per reason.
   const addAll = useCallback(
-    async (keys: readonly string[], done: string) => {
+    async (
+      keys: readonly string[],
+      done: string,
+      nameOf: (key: string) => string,
+    ) => {
       const signal = lifetime.current?.signal;
       if (!signal || memberActions || memberPending) return;
       setNotice("");
+      setRequestedReceipt("");
       const added = await Promise.allSettled(
         keys.map((key) => session.memberAdditions.add(channelId, key)),
       );
-      if (!signal.aborted && added.every((item) => item.status === "fulfilled"))
-        setNotice(done);
+      if (signal.aborted) return;
+      // NIP-MA: a request stored for the authority shows as its receipt, beside
+      // whatever else in the team was refused.
+      const requested = keys.filter(
+        (_, index) =>
+          added[index]?.status === "fulfilled" &&
+          added[index].value === "requested",
+      );
+      if (requested.length)
+        setRequestedReceipt(
+          `Addition requested for ${requested.map(nameOf).join(", ")}.`,
+        );
+      if (added.every((item) => item.status === "fulfilled")) {
+        const confirmed = added.length - requested.length;
+        if (!requested.length) setNotice(done);
+        else if (confirmed) setNotice(`${confirmed} added.`);
+      }
     },
     [session, channelId, memberActions, memberPending],
   );
@@ -2031,8 +2169,15 @@ export function ChannelMembersDialog({
     (person) => person.pubkey === highlight.active,
   );
 
+  const fallbackLink = soloChatLink(channelId);
   const copyLink =
-    shareLink ?? (memberActions ? undefined : soloChatLink(channelId));
+    shareLink ??
+    (memberActions
+      ? undefined
+      : (buzzOpenUrl(
+          fallbackLink,
+          splitPartition(session.scope)?.communityOrigin,
+        ) ?? fallbackLink));
   const copy = async () => {
     if (!copyLink) return;
     try {
@@ -2158,11 +2303,7 @@ export function ChannelMembersDialog({
         }
         verifiedOwner={owner}
         onChange={chooseChange}
-        ownerName={
-          owner
-            ? `${label(owner)}${owner === session.viewer ? " (you)" : ""}`
-            : ""
-        }
+        ownerName={owner ? ownerLabel(owner) : ""}
         target={target}
         clickable={!!target && !!onOpenLink && !!canOpenLink?.(target)}
         ownerTarget={ownerTarget}
@@ -2201,6 +2342,13 @@ export function ChannelMembersDialog({
           administration.authority.canManage &&
           administration.operation?.status !== "pending" &&
           administration.operation?.status !== "uncertain"
+        }
+        canGrantWriter={
+          !memberActions &&
+          // A writer can't join a Huddle, and people added to its room are there to join it.
+          !channel?.huddle &&
+          administration.status === "ready" &&
+          administration.authority.canGrantWriter
         }
         highlightId={adding ? highlight.rowId(key) : undefined}
         highlighted={adding && highlight.active === key}
@@ -2481,7 +2629,7 @@ export function ChannelMembersDialog({
             {selection.role === "owner"
               ? `${selectedName} becomes the owner of this ${place} and you'll become an admin. They can change your role, remove you or delete the ${place}. Only an owner can make you an owner again.`
               : (selectedAddition?.description ??
-                `Change access from ${memberAccessLabel(selection.expectedRole)} to ${memberAccessLabel(selection.role)}. ${selection.role === "admin" ? `Admins can manage this ${place} and its members.` : `This changes what they can do in this ${place}.`}`)}
+                `Change access from ${memberAccessLabel(selection.expectedRole)} to ${memberAccessLabel(selection.role)}. ${selection.role === "admin" ? `Admins can manage this ${place} and its members.` : selection.role === "writer" ? `They can post in this ${place} but can't read it.` : `This changes what they can do in this ${place}.`}`)}
           </p>
         )
       ) : (
@@ -2515,6 +2663,11 @@ export function ChannelMembersDialog({
               {administrationError}
             </p>
           )}
+          {/* Above the list, not in it: a request leaves the roster as it was,
+              so the result must show wherever the list is scrolled to. */}
+          <RequestedReceipt className="shrink-0">
+            {requestedReceipt}
+          </RequestedReceipt>
           {(refusals.size > 0 ||
             openingMessage ||
             messageError ||
@@ -2539,7 +2692,11 @@ export function ChannelMembersDialog({
                         const [only] = keys;
                         void (only && keys.length === 1
                           ? add(only, label(only))
-                          : addAll(keys, `${names} are in the ${place}.`));
+                          : addAll(
+                              keys,
+                              `${names} are in the ${place}.`,
+                              label,
+                            ));
                       }}
                     >
                       Retry
@@ -2786,6 +2943,7 @@ export function ChannelMembersDialog({
                           void addAll(
                             missing,
                             `${team.name} is in the channel.`,
+                            (key) => label(key, teamNames.get(key)),
                           )
                         }
                       />
@@ -2957,6 +3115,12 @@ export function ChannelMembersDialog({
                   })}
                 </ul>
               </section>
+            )}
+            {inviteCommunity && membership && manageInviteLinks && (
+              <ChannelInviteSection
+                membership={membership}
+                onInvite={manageInviteLinks}
+              />
             )}
             {nameError && (
               <p role="status" className="text-body-sm text-subtle">

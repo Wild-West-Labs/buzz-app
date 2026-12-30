@@ -10,6 +10,7 @@ import {
   type MentionChoice,
 } from "./mention-ranking";
 import { fixtureChoice, mentionConformance } from "./mention-rules.conformance";
+import { spaceMention } from "./use-mention-choices";
 import {
   matchPerson,
   nameStarts,
@@ -305,7 +306,7 @@ it("only another member's longer name keeps a member's exact name from selecting
   );
 });
 it("validates the portable mention fixture version and case lists", () => {
-  expect(mentionConformance.version).toBe(6);
+  expect(mentionConformance.version).toBe(7);
   expect(mentionConformance.matching.length).toBeGreaterThan(0);
   expect(mentionConformance.ranking.length).toBeGreaterThan(0);
   expect(mentionConformance.space.length).toBeGreaterThan(0);
@@ -345,8 +346,21 @@ it.each(mentionConformance.ranking)(
 it.each(mentionConformance.space)(
   "conforms to the portable Space contract: $name",
   (fixture) => {
+    // Step 2 of section 5 over the complete choice set: members, offered
+    // agents and agents from other communities are local; other choices are
+    // directory results.
+    const choices = fixture.choices.map(fixtureChoice);
+    const local = new Set(
+      fixture.choices
+        .filter((c) => c.member || c.offered || c.elsewhere)
+        .map((c) => c.pubkey),
+    );
     expect(
-      exactMention(fixture.choices.map(fixtureChoice), fixture.query) ?? null,
+      spaceMention(choices, local, fixture.query, {
+        pending: false,
+        missingNames: true,
+        complete: true,
+      }) ?? null,
     ).toBe(fixture.expected);
   },
 );

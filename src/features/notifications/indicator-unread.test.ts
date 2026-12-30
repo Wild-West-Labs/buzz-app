@@ -5,6 +5,7 @@ import type { Communities } from "../communities/service";
 import { createRelaySession } from "../relay/session";
 import type { RelayEvent } from "../relay/events";
 import { readJournal, type ReadJournal } from "../relay/read-state-storage";
+import { memoryThreadFollows } from "../relay/thread-follows";
 import type {
   SidebarDecoder,
   SidebarMuteMutator,
@@ -57,6 +58,7 @@ function setup(
     },
     {
       readStateFloor: () => 0,
+      threadFollows: memoryThreadFollows(),
       readStateStorage: {
         capture: async () => structuredClone(journal),
         async update(change) {
@@ -280,11 +282,18 @@ function mutedSetup() {
   });
 }
 
-it("follows the sidebar row for a muted channel: mentions light the Dock, ordinary activity doesn't", async () => {
+it("keeps ordinary muted unread out of the Dock while counting explicit mentions and followed threads", async () => {
+  vi.useFakeTimers();
+  cleanups.push(() => vi.useRealTimers());
   const h = mutedSetup();
+  const activity = vi.fn();
+  const arrive = (events: readonly RelayEvent[]) => {
+    h.emit(events);
+    vi.runOnlyPendingTimers();
+  };
   h.grant();
   await h.session.sidebarPreferences.ensure();
-  h.bind();
+  const stop = h.bind(undefined, activity);
   const row = message(h.peer, "room", "arrival", 11);
   h.emit([row]);
   expect(h.project).toHaveBeenLastCalledWith(true);
@@ -301,19 +310,101 @@ it("follows the sidebar row for a muted channel: mentions light the Dock, ordina
   const mention = message(h.peer, "room", "muted mention", 13, [
     ["p", h.viewer.pubkey],
   ]);
-  h.emit([mention]);
-  expect(h.project).toHaveBeenLastCalledWith(true);
+  arrive([mention]);
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(1);
 
   await h.session.unread.markThrough(target, mention.id);
-  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(0);
 
-  // Manual unread makes a muted row bold, so it lights the Dock too.
   await h.session.unread.markUnreadLocal(target);
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  await h.session.unread.clearUnreadLocal(target);
+
+  // Followed thread replies in a muted channel count in the Dock until unfollowed.
+  const root = message(h.viewer, "room", "my thread", 14);
+  const reply = message(h.peer, "room", "followed reply", 15, [
+    ["e", root.id, "", "reply"],
+  ]);
+  arrive([root, reply]);
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  expect(h.session.unread.attention("room", reply.id).unread).toBe(true);
+
+  // Restoring an existing muted channel keeps its followed thread counted.
+  stop();
+  h.bind(undefined, activity);
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  await h.session.unread.follow("room", root.id, false);
+  expect(activity).toHaveBeenLastCalledWith(0);
+  await h.session.unread.follow("room", root.id, true);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  await h.session.sidebarPreferences.setMute("room", false);
   expect(h.project).toHaveBeenLastCalledWith(true);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  await h.session.sidebarPreferences.setMute("room", true);
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  await h.session.unread.markThrough(
+    { kind: "thread", channelId: "room", rootId: root.id },
+    reply.id,
+  );
+  expect(activity).toHaveBeenLastCalledWith(0);
+
+  h.grant("other");
+  arrive([message(h.peer, "other", "unmuted arrival", 16)]);
+  expect(h.project).toHaveBeenLastCalledWith(true);
+  await h.session.unread.markChannelRead("other");
+  expect(h.project).toHaveBeenLastCalledWith(false);
 });
 
-it("lights the Dock for a muted DM, as its sidebar row shows it", async () => {
+it("caches gate checks per channel while counting each unread followed thread in a muted channel", async () => {
+  vi.useFakeTimers();
+  cleanups.push(() => vi.useRealTimers());
   const h = mutedSetup();
+  const activity = vi.fn();
+  const allows = vi.fn<IndicatorGates["allows"]>(() => true);
+  const gates: IndicatorGates = {
+    allows,
+    subscribe: () => () => {},
+  };
+  h.grant();
+  await h.session.sidebarPreferences.ensure();
+  await h.session.sidebarPreferences.setMute("room", true);
+  const root1 = message(h.viewer, "room", "thread one", 14);
+  const root2 = message(h.viewer, "room", "thread two", 15);
+  h.emit([
+    root1,
+    root2,
+    message(h.peer, "room", "reply one", 16, [["e", root1.id, "", "reply"]]),
+    message(h.peer, "room", "reply two", 17, [["e", root2.id, "", "reply"]]),
+  ]);
+  vi.runOnlyPendingTimers();
+  allows.mockClear();
+  h.bind(gates, activity);
+  expect(activity).toHaveBeenLastCalledWith(2);
+  // `observeCommunityUnread` (1) + `observeCommunityActivity` (1, cached across both threads)
+  const activityGateCalls = allows.mock.calls.filter(
+    ([target]) => target.kind === "conversation" && target.channelId === "room",
+  );
+  expect(activityGateCalls).toHaveLength(2);
+});
+
+it("keeps a restored muted DM out of the Dock unless it mentions you", async () => {
+  vi.useFakeTimers();
+  cleanups.push(() => vi.useRealTimers());
+  let confirm!: () => void;
+  const confirmed = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  const h = setup({
+    decode: async () => {
+      await confirmed;
+      return { sections: [], assignments: {}, starred: [], muted: ["room"] };
+    },
+    write: async ({ channelId, muted }) => (muted ? [channelId] : []),
+  });
   h.emit([
     roster(h.relay, "room", [h.viewer.pubkey, h.peer.pubkey], 10),
     signed(h.relay, {
@@ -327,12 +418,37 @@ it("lights the Dock for a muted DM, as its sidebar row shows it", async () => {
       created_at: 10,
     }),
   ]);
-  await h.session.sidebarPreferences.ensure();
-  await h.session.sidebarPreferences.setMute("room", true);
-  h.bind();
+  const restoring = h.session.sidebarPreferences.ensure();
+  const activity = vi.fn();
+  h.bind(undefined, activity);
   expect(h.project).toHaveBeenLastCalledWith(false);
   h.emit([message(h.peer, "room", "muted DM", 11)]);
+  vi.runOnlyPendingTimers();
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(0);
+  expect(h.session.unread.snapshot(target).observedCount).toBe(1);
+  confirm();
+  await restoring;
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(0);
+
+  await h.session.sidebarPreferences.setMute("room", false);
   expect(h.project).toHaveBeenLastCalledWith(true);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  await h.session.sidebarPreferences.setMute("room", true);
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(0);
+
+  const mention = message(h.peer, "room", "mention", 12, [
+    ["p", h.viewer.pubkey],
+  ]);
+  h.emit([mention]);
+  vi.runOnlyPendingTimers();
+  expect(activity).toHaveBeenLastCalledWith(1);
+  await h.session.unread.markMessageRead("room", mention.id);
+  expect(activity).toHaveBeenLastCalledWith(0);
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(h.session.unread.snapshot(target).observedCount).toBe(1);
 });
 
 it("follows the sidebar row: opening a channel clears the Dock without reading it", () => {

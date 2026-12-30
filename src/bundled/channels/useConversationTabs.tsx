@@ -19,7 +19,6 @@ import {
 import { validSidebarThreadEventId } from "../../features/relay/sidebar-edits";
 import { threadTitleText } from "../../features/messages/thread-title-line";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
-import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { ByteLru } from "../../features/relay/budget";
 import type { ConversationExtensions } from "../../features/conversation/contracts";
 import { MAX_MARKDOWN_LENGTH } from "../../features/relay/message-content";
@@ -51,13 +50,19 @@ import {
   InfoIcon,
 } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
-import { parseBuzzLink } from "../../features/navigation/buzz-links";
+import { useToastNotification } from "../../shared/design-system/ui/Toast";
+import {
+  canonicalBuzzLink,
+  parseBuzzLink,
+} from "../../features/navigation/buzz-links";
+import { splitPartition } from "../../features/relay/partition";
 import { useIdentityNames } from "../../features/identity-names/react";
 import {
   gfmPlainText,
   PREVIEW_SOURCE_LIMIT,
 } from "../../features/markdown/plain-text";
 import { dmLabel } from "../inbox/dm-label";
+import { paneFocusTarget } from "../../app/focus-navigation";
 import { ConversationTab } from "./ConversationTab";
 import { TabSlot, useTabNodes } from "./TabHosts";
 import { createPortal, flushSync } from "react-dom";
@@ -72,7 +77,9 @@ import {
   panelContentTarget,
   profileContentPanel,
   panelTabId,
+  threadLoaded,
   rootOfTab,
+  CONVERSATION_TAB,
   selectedTabId,
   tabPane,
   type ConversationTab as Tab,
@@ -332,6 +339,9 @@ export function useConversationTabs({
   );
   const splitTrigger = useRef<HTMLButtonElement>(null);
   const focusSplit = useRef(false);
+  // Closing the pane's tabs leaves no control to return to, so the main
+  // pane's message box takes focus, or its selected tab without one.
+  const focusMain = useRef(false);
   // An opener under a floating pane is inert until the close commits, so its
   // target resolves then. A pane that still covers it keeps focus instead.
   const focusUncovered =
@@ -344,9 +354,12 @@ export function useConversationTabs({
     const uncovered = resolve?.();
     if (resolve && !uncovered?.isConnected) focusSplit.current = true;
     const target = focusSplit.current
-      ? (splitTrigger.current ?? fallbackFocus?.current)
+      ? ((focusMain.current ? paneFocusTarget("main") : undefined) ??
+        splitTrigger.current ??
+        fallbackFocus?.current)
       : uncovered;
     focusSplit.current = false;
+    focusMain.current = false;
     const cover = target?.closest("[inert]");
     if (cover) focusDock(cover.parentElement);
     else target?.focus({ preventScroll: true });
@@ -365,7 +378,11 @@ export function useConversationTabs({
       fallbackFocus?.current?.focus({ preventScroll: true });
   }, [inlinePanelKey, fallbackFocus]);
   const mounted = useRef(false);
-  const visit = useMemo(() => ({ queries, currentId }), [queries, currentId]);
+  const { storeKey } = tabState;
+  const visit = useMemo(
+    () => ({ queries, currentId, storeKey }),
+    [queries, currentId, storeKey],
+  );
   const liveVisit = useRef(visit);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -397,25 +414,27 @@ export function useConversationTabs({
   );
   const entryList = useRef<Opening[]>(entries);
   const opening = useRef<Opening | undefined>(opened);
-  const renderedChannel = useRef({ currentId, queries });
-  if (
-    renderedChannel.current.currentId !== currentId ||
-    renderedChannel.current.queries !== queries
-  ) {
-    renderedChannel.current = { currentId, queries };
+  // Page workspaces can switch tab stores without changing channels.
+  const renderedVisit = useRef(visit);
+  if (renderedVisit.current !== visit) {
+    renderedVisit.current = visit;
     entryList.current = entries;
     opening.current = opened;
   }
   const selectOpening = useCallback(
     (next: Opening | undefined, pane?: TabPane) => {
-      if (next && (pane ? pane === "main" : inMain(next))) {
+      // Read now, not from the render: pages open tabs from effects that depend
+      // on this, and a tab changing panes must not run them again.
+      const main = (entry: Opening) =>
+        mainPane && entryPane(tabState.getMainEntries(), entry) === "main";
+      if (next && (pane ? pane === "main" : main(next))) {
         tabState.selectMain(panelTabId(next));
         return;
       }
       opening.current = next;
       tabState.select(next ? panelTabId(next) : "thread");
     },
-    [inMain, tabState.select, tabState.selectMain],
+    [mainPane, tabState.getMainEntries, tabState.select, tabState.selectMain],
   );
   const open = useCallback(
     (next: Opening | undefined, append = false, pane?: TabPane) => {
@@ -445,11 +464,19 @@ export function useConversationTabs({
               ((entry.channelContext || entry.panel.keepOpen) &&
                 (!selected || panelTabId(entry) !== panelTabId(selected))),
           );
-      const updated = retarget
-        ? retained.map((entry) => (entry === existing ? retarget : entry))
-        : selected && !existing
-          ? [...retained, selected]
-          : retained;
+      // A version address and its bare profile share a tab. Reopening
+      // from a thread must preserve its position and unrelated tabs.
+      const replace = retarget
+        ? existing
+        : append && selected && !existing
+          ? retained.find((entry) => panelTabId(entry) === panelTabId(selected))
+          : undefined;
+      const updated =
+        replace && selected
+          ? retained.map((entry) => (entry === replace ? selected : entry))
+          : selected && !existing
+            ? [...retained, selected]
+            : retained;
       entryList.current = updated;
       if (selected && historyPanel(selected))
         panelHistory.current.onVisitPanel?.(selected);
@@ -504,13 +531,16 @@ export function useConversationTabs({
       if (!panelActive(entry)) return false;
       const next = panels.resolve(target);
       if (!next) return false;
+      const candidate = { ...entry, panel: next, target };
       const existing = entryList.current.find(
-        (item) => item.panel === next && item.target === target,
+        (item) => panelTabId(item) === panelTabId(candidate),
       );
       // An open tab takes this panel's context, as a link's does in `open`.
-      const wanted = reopening(existing, { ...entry, panel: next, target });
+      const wanted = reopening(existing, candidate);
       const replacement =
-        existing && sameContext(existing, wanted) ? existing : wanted;
+        existing && existing.target === target && sameContext(existing, wanted)
+          ? existing
+          : wanted;
       if (historyPanel(replacement))
         panelHistory.current.onVisitPanel?.(replacement);
       entryList.current = entryList.current
@@ -546,12 +576,7 @@ export function useConversationTabs({
       panelHistory.current.onClosePanel?.(entry, remaining);
       return;
     }
-    // The conversation remains; the neighbouring main tab takes over.
-    const order = mainTabIds();
-    const index = order.indexOf(tabId(entry));
-    const rest = order.filter((id) => id !== tabId(entry));
-    if (tabState.mainSelected === tabId(entry))
-      tabState.selectMain(rest[Math.min(index, rest.length - 1)]);
+    afterMainClose(tabId(entry));
     panelHistory.current.onClosePanel?.(entry, remaining);
   };
   const drawerContext = useMemo(
@@ -576,9 +601,27 @@ export function useConversationTabs({
   );
   const mainThread = (channelId: string) =>
     mainPane && (anyMainThread || channelId === currentId);
-  const sideTabs = tabState.tabs.filter((tab) => tabPane(tab) === "side");
+  // A saved ref can wait out a cached or partial roster without being
+  // exposed by the strip (including a cached title) or discarded by omission.
+  const revoked = (tab: Tab) =>
+    tab.kind === "thread" &&
+    tab.fromLayout &&
+    queries.channels.revoked?.(tab.channelId);
+  const visibleTabs = tabState.tabs.filter(
+    (tab) =>
+      tab.kind !== "thread" ||
+      !tab.fromLayout ||
+      (!revoked(tab) && !!tabChannel(tab)),
+  );
+  useLayoutEffect(() => {
+    // Only the relay's explicit loss is conclusive here: a verified, current
+    // public preview may be readable even though it isn't in the joined list.
+    if (tabState.tabs.some(revoked))
+      tabState.setTabs((tabs) => tabs.filter((tab) => !revoked(tab)));
+  });
+  const sideTabs = visibleTabs.filter((tab) => tabPane(tab) === "side");
   const mainTabs = mainPane
-    ? tabState.tabs.filter((tab) => tabPane(tab) === "main")
+    ? visibleTabs.filter((tab) => tabPane(tab) === "main")
     : [];
   const rootTabIds = [
     ...leadingIds,
@@ -703,15 +746,25 @@ export function useConversationTabs({
       panelHistory.current.onVisitPanel?.(opening.current);
     tabState.select(id);
   };
+  /** The tab a pane shows once `id`, its active one, closes: the last one
+   * viewed there, or its neighbour when none was. */
+  const tabAfterClosing = (id: string, order: readonly string[]) => {
+    const remaining = order.filter((tab) => tab !== id);
+    return (
+      tabState.lastViewed(remaining) ??
+      remaining[Math.min(order.indexOf(id), remaining.length - 1)]
+    );
+  };
+  const afterMainClose = (id: string) => {
+    if (id !== tabState.mainSelected) return;
+    const next = tabAfterClosing(id, [CONVERSATION_TAB, ...mainTabIds()]);
+    tabState.selectMain(next === CONVERSATION_TAB ? undefined : next);
+  };
   const afterClose = (id: string, trigger?: HTMLElement | null) => {
     if (id !== selectedTab) return;
-    const index = rootTabIds.indexOf(id);
-    const remaining = rootTabIds.filter((tab) => tab !== id);
-    selectPanelTab(
-      remaining[Math.min(index, remaining.length - 1)] ?? "",
-      false,
-    );
-    if (!remaining.length) {
+    const next = tabAfterClosing(id, rootTabIds);
+    selectPanelTab(next ?? "", false);
+    if (!next) {
       const resolve = () =>
         trigger?.isConnected ? trigger : fallbackFocus?.current;
       const target = resolve();
@@ -736,13 +789,8 @@ export function useConversationTabs({
       else onCloseThread?.(closing, !!wasActive, last);
     };
     if (closing && tabPane(closing) === "main") {
-      // The conversation remains; neighbours keep their order.
-      const order = mainTabIds();
-      const index = order.indexOf(id);
-      const remaining = order.filter((tabId) => tabId !== id);
-      if (tabState.mainSelected === id)
-        tabState.selectMain(remaining[Math.min(index, remaining.length - 1)]);
-      notify(!remaining.length);
+      afterMainClose(id);
+      notify(mainTabIds().every((tab) => tab === id));
       return;
     }
     afterClose(id);
@@ -754,7 +802,16 @@ export function useConversationTabs({
   // the tab's element blurs it, and a frame-deferred refocus would take focus
   // back from wherever the user has since moved it.
   const placeTab = (id: string, pane: TabPane, index: number) => {
-    flushSync(() => tabState.moveTab(id, pane, index));
+    // The drop/key position counts visible tabs, not saved refs still waiting
+    // for access. Use its visible neighbour to place it in the full order.
+    const shown = pane === "main" ? mainTabs : sideTabs;
+    const before = shown.filter((tab) => tab.id !== id)[index];
+    const all = tabState.tabs.filter(
+      (tab) => tab.id !== id && tabPane(tab) === pane,
+    );
+    flushSync(() =>
+      tabState.moveTab(id, pane, before ? all.indexOf(before) : all.length),
+    );
     document
       .querySelector<HTMLElement>(
         `[role="tab"][data-tab-value="${CSS.escape(id)}"]`,
@@ -823,10 +880,8 @@ export function useConversationTabs({
         if (inMain(entry) !== (pane === "main")) placeEntry(id, pane);
         return;
       }
-      const moving = tabState.tabs.find((tab) => tab.id === id);
-      const order = tabState.tabs.filter((tab) => tabPane(tab) === pane);
-      if (moving && tabPane(moving) === pane && order.indexOf(moving) === index)
-        return;
+      const order = pane === "main" ? mainTabs : sideTabs;
+      if (order[index]?.id === id) return;
       placeTab(id, pane, index);
       setAnnouncement(`Moved to position ${index + 1} in the ${pane} pane.`);
     },
@@ -868,7 +923,8 @@ export function useConversationTabs({
       connection.session !== queries
     )
       return false;
-    const parsed = parseBuzzLink(url);
+    const communityOrigin = splitPartition(scope)?.communityOrigin;
+    const parsed = parseBuzzLink(url, communityOrigin);
     if (
       parsed?.format === "legacy" &&
       !parsed.messageId &&
@@ -879,7 +935,14 @@ export function useConversationTabs({
         )
     )
       return openLink(url);
-    const next = panelOpening(panels, channelId, url, origin?.rootId);
+    // Panels see an HTTPS `/open/` link as its `buzz://` form, so one that
+    // claims web pages can't take over a link Buzz shows as its own.
+    const next = panelOpening(
+      panels,
+      channelId,
+      canonicalBuzzLink(url, communityOrigin) ?? url,
+      origin?.rootId,
+    );
     if (
       next &&
       origin?.view &&
@@ -1159,7 +1222,16 @@ export function useConversationTabs({
       ...(tab.kind === "thread" && {
         attentionRequest: tab.attentionRequest,
         move: (delta: -1 | 1) => moveBy(tab, delta),
-        rename: (name: string) => tabState.renameTab(tab.id, name),
+        // Until its reader loads the thread, a link's tab may show another
+        // thread than its id names, so no tab takes a name before then.
+        ...(threadLoaded(tab) && {
+          rename: (name: string) => {
+            // An unsaved name would be gone after a restart, so the tab
+            // keeps its old one and says so.
+            if (!tabState.renameTab(tab.id, name))
+              notify("Couldn’t save the thread name on this device.", "error");
+          },
+        }),
       }),
       ...(actions.length && { actions }),
       content: (
@@ -1290,21 +1362,56 @@ export function useConversationTabs({
       )
     )
       return false;
+    entryList.current = entryList.current.filter(
+      (entry) => panelTabId(entry) === keep,
+    );
+    opening.current = entryList.current[0];
+    tabState.closeTabs(keep);
+    closedTabs(closing, closingEntries, keep);
+    return true;
+  };
+  const closePane = () => {
+    if (!currentVisit() || navigationSignal?.aborted) return;
+    focusSplit.current = true;
+    tabState.setPaneOpen(false);
+  };
+  // Closes the side pane's tabs, including hidden ones, and leaves tabs
+  // moved to the main pane open.
+  const closeSideTabs = () => {
+    const closing = tabState.tabs.filter((tab) => tabPane(tab) === "side");
+    const closingEntries = tabState.entries.filter((entry) => !inMain(entry));
+    if (
+      !currentVisit() ||
+      navigationSignal?.aborted ||
+      !(
+        closing.length ||
+        closingEntries.length ||
+        tabState.settings ||
+        tabState.thread
+      )
+    )
+      return false;
+    entryList.current = entryList.current.filter(inMain);
+    opening.current = undefined;
+    focusSplit.current = true;
+    focusMain.current = true;
+    tabState.closeSideTabs();
+    closedTabs(closing, closingEntries);
+    return true;
+  };
+  const closedTabs = (
+    closing: readonly Tab[],
+    closingEntries: readonly PanelOpening[],
+    keep?: string,
+  ) => {
+    if (onCloseTabs) return onCloseTabs(closing, closingEntries, keep);
     const addressed = closing.find(
       (tab) =>
         tab.kind === "thread" &&
         routed?.channelId === tab.channelId &&
         routed.messageId === tab.messageId,
     );
-    entryList.current = entryList.current.filter(
-      (entry) => panelTabId(entry) === keep,
-    );
-    opening.current = entryList.current[0];
-    tabState.closeTabs(keep);
-    if (onCloseTabs) onCloseTabs(closing, closingEntries, keep);
-    else if (addressed?.kind === "thread")
-      onCloseThread?.(addressed, false, true);
-    return true;
+    if (addressed?.kind === "thread") onCloseThread?.(addressed, false, true);
   };
 
   /** Whether a tab already shows `entry`'s target. */
@@ -1351,11 +1458,9 @@ export function useConversationTabs({
     selectOpening,
     selectPanelTab,
     afterClose,
-    closePane: () => {
-      if (!currentVisit()) return;
-      focusSplit.current = true;
-      tabState.setPaneOpen(false);
-    },
+    closePane,
+    /** The pane's close button: closes its tabs, or hides a pane without any. */
+    closeSidePane: () => closeSideTabs() || closePane(),
     closeTab,
     closeAllTabs: () => closeTabsExcept(),
     closeOtherTabs: (id: string) => closeTabsExcept(id),
@@ -1383,7 +1488,7 @@ export function useConversationTabs({
     selectedMain:
       mainTabIds().find((id) => id === tabState.mainSelected) ?? "conversation",
     // Thread content renders here once and is attached to whichever pane holds it.
-    hosts: tabState.tabs.flatMap((tab) => {
+    hosts: visibleTabs.flatMap((tab) => {
       if (tab.kind !== "thread") return [];
       if (hostPanes && !hostPanes.includes(tabPane(tab))) return [];
       const node = nodes.get(tab.id);

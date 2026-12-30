@@ -11,7 +11,6 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { motion, useReducedMotion } from "motion/react";
-import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ScrollEdgeMaterial } from "../../shared/design-system/ui/ScrollEdgeMaterial";
 import styles from "./AgentSaveButton.module.css";
@@ -120,41 +119,18 @@ export function useAgentSaveReports() {
       if (state) drafts.current.set(id, state);
       else drafts.current.delete(id);
       const states = [...drafts.current.values()];
-      setDraft({
-        dirty: states.some((state) => state.dirty),
-        saving: states.some((state) => state.saving),
-      });
+      const dirty = states.some((state) => state.dirty);
+      const saving = states.some((state) => state.saving);
+      // An unchanged summary keeps its state, so the page skips a render.
+      setDraft((previous) =>
+        previous.dirty === dirty && previous.saving === saving
+          ? previous
+          : { dirty, saving },
+      );
     },
     [],
   );
   return [draft, report] as const;
-}
-
-/** Asks before leaving would unmount reported unsaved edits. */
-export function DiscardChanges({
-  description,
-  onKeep,
-  onDiscard,
-}: {
-  description: string;
-  onKeep(): void;
-  onDiscard(): void;
-}) {
-  return (
-    <AlertDialog
-      title="Discard changes?"
-      description={description}
-      onClose={onKeep}
-      actions={
-        <>
-          <Button onClick={onKeep}>Keep editing</Button>
-          <Button variant="destructive" onClick={onDiscard}>
-            Discard changes
-          </Button>
-        </>
-      }
-    />
-  );
 }
 
 export function AgentSaveButton({

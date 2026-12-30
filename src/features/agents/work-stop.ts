@@ -3,7 +3,7 @@ import type { Agents } from "./service";
 import type { RequestWork } from "./request-work";
 import type { LocalWork } from "./local-activity";
 import { localWorkMatchesThread, localWorkRoot } from "./local-activity";
-import { activityTranscript } from "./activity-transcript";
+import { activityTranscript, turnScope } from "./activity-transcript";
 import type { TypingEntry } from "../relay/typing";
 
 export type WorkStopAgents = Pick<Agents, "interruptible" | "interrupt"> &
@@ -89,11 +89,10 @@ export function requestStopRoot(
     agent: work.agent,
     channelId,
   });
-  return live.some((turn) =>
-    turns.some(
-      (raw) => raw.turnId === turn.turnId && raw.threadRootId === null,
-    ),
-  )
+  return live.some((turn) => {
+    const raw = turns.find((raw) => raw.turnId === turn.turnId);
+    return turnScope(turn.threadRootId, raw?.threadRootId) === null;
+  })
     ? null
     : root;
 }
@@ -133,29 +132,29 @@ export function conversationWorkStops(
   });
   // Local lifecycle evidence owns this agent's state, including settled work.
   if (local.length) return result;
-  const turns =
-    snapshot.status === "listening"
-      ? activityTranscript(snapshot.records, { agent, channelId }).turns
-      : [];
-  // A turn confirmed at the channel's top level (null) may stop there, as in
-  // a DM; one of unknown scope names nowhere to stop.
-  const roots = new Set(
-    turns.flatMap((turn) =>
-      !turn.endedAt &&
-      (typeof turn.threadRootId === "string"
-        ? !threadRootId || turn.threadRootId === threadRootId
-        : turn.threadRootId === null && !threadRootId) &&
-      snapshot.turns.some(
-        (live) =>
-          live.agent === agent &&
-          live.channelId === channelId &&
-          live.turnId === turn.turnId &&
-          live.state === "working",
+  const roots = new Set<string | null>();
+  if (snapshot.status === "listening") {
+    const { turns } = activityTranscript(snapshot.records, {
+      agent,
+      channelId,
+    });
+    for (const live of snapshot.turns) {
+      if (
+        live.agent !== agent ||
+        live.channelId !== channelId ||
+        live.state !== "working"
       )
-        ? [turn.threadRootId as string | null]
-        : [],
-    ),
-  );
+        continue;
+      const turn = turns.find((turn) => turn.turnId === live.turnId);
+      const root = turnScope(live.threadRootId, turn?.threadRootId);
+      if (
+        !turn?.endedAt &&
+        root !== undefined &&
+        (!threadRootId || root === threadRootId)
+      )
+        roots.add(root);
+    }
+  }
   // An owner's agent on another device: the thread it types in is one it
   // works in, even when its telemetry doesn't reach here. Typing outside a
   // thread names no thread to stop. Hosted agents stop by their telemetry.

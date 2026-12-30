@@ -8,8 +8,14 @@ import {
   setModelRouters,
   withRoutes,
 } from "./model-routes";
-import { useAgent, useMentionModels, AgentsContext } from "./react";
+import {
+  useAgent,
+  useChannelChoices,
+  useMentionModels,
+  AgentsContext,
+} from "./react";
 import type { Agent, Agents, Models } from "./service";
+import type { ChannelList, ChannelQueries } from "../relay/contracts";
 
 // Unmount first: a mounted hook would render again, after its test, when the
 // routers are cleared.
@@ -234,4 +240,40 @@ it("lists models for a mentioned community-hosted agent not owned by the viewer"
       }),
     ]),
   );
+});
+
+it("lists writable channels by name and follows a rename across roster commits", () => {
+  const listeners = new Set<() => void>();
+  const roster = (name: string, asOf: number): ChannelList => ({
+    status: "ready",
+    asOf,
+    channels: [
+      { id: "b", name: "beta" },
+      { id: "a", name },
+      { id: "r", name: "read-only", readOnly: true },
+    ] as unknown as ChannelList["channels"],
+  });
+  let list = roster("alpha", 1);
+  const commit = (next: ChannelList) => {
+    list = next;
+    for (const listener of listeners) listener();
+  };
+  const queries = {
+    ensureList: () => {},
+    list: () => list,
+    subscribeList: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as ChannelQueries;
+  const { result } = renderHook(() => useChannelChoices(queries));
+  expect(result.current).toEqual([
+    { id: "a", name: "alpha" },
+    { id: "b", name: "beta" },
+  ]);
+  act(() => commit(roster("gamma", 2)));
+  expect(result.current).toEqual([
+    { id: "b", name: "beta" },
+    { id: "a", name: "gamma" },
+  ]);
 });

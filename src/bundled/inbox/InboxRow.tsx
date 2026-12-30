@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { memo, useId, useState } from "react";
 import type { LocalActivityItem } from "../../features/activity/service";
 import type { InboxReaction } from "../../features/relay/inbox-reactions";
 import { groupReactions } from "../../features/relay/fold";
@@ -11,6 +11,7 @@ import { channelText } from "../../features/channels/channel-icon";
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 import {
   hasUnread,
+  rowPreviewMentions,
   senderKey,
   type InboxItem,
   type InboxSender,
@@ -18,6 +19,7 @@ import {
 import type { InboxFeedSnapshot } from "../../features/relay/inbox-feed";
 import type { RelaySession } from "../../features/relay/session";
 import { workflowLabel } from "../../features/relay/workflow-attribution";
+import { useMessagePreviewText } from "../../features/conversation/MessagePreviewContent";
 import { messagePreview } from "../../features/notifications/content";
 import { ByteLru } from "../../features/relay/budget";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -31,7 +33,11 @@ import { localActivityContext, localActivityPreview } from "./local-activity";
 import styles from "./Inbox.module.css";
 import rowStyles from "../../features/messages/MessageListRow.module.css";
 import { MessageListRow } from "../../features/messages/MessageListRow";
-import { PreviewText } from "../../features/messages/PreviewText";
+import {
+  type PreviewMentions,
+  PreviewText,
+} from "../../features/messages/PreviewText";
+import type { MessagePreviewSource } from "../../features/conversation/contracts";
 
 type ResolveName = (
   key: string,
@@ -44,14 +50,44 @@ type ResolveName = (
  * rows again, remounting rows a filter hid. The budget counts the source
  * text, which is the key. */
 const previews = new ByteLru<string>(500, 1024 * 1024);
-const rowPreview = (content: string) => {
+// Keep enough of the flattened preview for whole HTTPS `/open/message` thread
+// links (~225-260 chars in UUID channels) to reach `PreviewText` intact so they
+// resolve to channel chips instead of raw truncated URLs.
+const ROW_PREVIEW_LIMIT = 512;
+export const rowPreview = (content: string) => {
   let text = previews.get(content);
   if (text === undefined) {
-    text = messagePreview(content);
+    text = messagePreview(content, { limit: ROW_PREVIEW_LIMIT });
     previews.set(content, text, content.length);
   }
   return text;
 };
+
+/** A row's message text, or a plugin's text for it. A plugin's text is plain:
+ * the message's mentions, teams and emoji don't belong to it. */
+export function RowPreviewText({
+  message,
+  mentions,
+  session,
+}: {
+  message: Omit<MessagePreviewSource, "scope">;
+  mentions: PreviewMentions;
+  session: RelaySession;
+}) {
+  const pluginText = useMessagePreviewText()({
+    ...message,
+    scope: session.scope,
+  });
+  if (pluginText !== undefined) return rowPreview(pluginText);
+  return (
+    <PreviewText
+      text={rowPreview(message.content)}
+      mentions={mentions}
+      session={session}
+      channelId={message.channelId}
+    />
+  );
+}
 
 export { hasUnread };
 
@@ -62,7 +98,7 @@ export const incompletePreview = (
   ids: readonly (string | undefined)[],
 ) =>
   ids.some((id) => id !== undefined && feed.incomplete.includes(id))
-    ? feed.status === "error"
+    ? feed.status === "error" && !feed.transient
       ? "Preview unavailable. Retry activity."
       : "Preview updating…"
     : undefined;
@@ -211,7 +247,7 @@ export const rowProfileIds = (
 ];
 
 /** One Inbox conversation row's button: avatar, sender, source, time, preview and unread mark. */
-export function InboxRowButton({
+export const InboxRowButton = memo(function InboxRowButton({
   item,
   identity: { sender, context, profile, more },
   session,
@@ -302,17 +338,21 @@ export function InboxRowButton({
           item.previewMessageId,
           ...item.messageIds,
         ]) ?? (
-          <PreviewText
-            text={rowPreview(item.preview)}
+          <RowPreviewText
+            message={{
+              messageId: item.previewMessageId ?? item.messageId,
+              channelId: item.channelId,
+              authorId: item.authorId,
+              content: item.preview,
+            }}
             mentions={item.previewMentions}
             session={session}
-            channelId={item.channelId}
           />
         )
       }
     />
   );
-}
+});
 
 /** One RAM-only local plugin Activity row, matching native Activity rows. */
 export function LocalActivityRowButton({
@@ -358,7 +398,7 @@ export function LocalActivityRowButton({
 }
 
 /** Reaction activity is context, never an unread conversation or a read action. */
-export function ReactionRowButton({
+function ReactionRow({
   item,
   session,
   profiles,
@@ -408,7 +448,6 @@ export function ReactionRowButton({
         ? channelText(channel)
         : "Conversation";
   const reactions = groupReactions(item.events);
-  const preview = rowPreview(item.message.content);
   const emojiNames = reactions
     .map((reaction) =>
       reaction.emoji
@@ -474,11 +513,15 @@ export function ReactionRowButton({
             id={previewId}
             className={`text-body text-subtle ${styles.reactionPreview}`}
           >
-            <PreviewText
-              text={preview}
-              mentions={item.message}
+            <RowPreviewText
+              message={{
+                messageId: item.message.id,
+                channelId: item.message.channelId,
+                authorId: item.message.authorId,
+                content: item.message.content,
+              }}
+              mentions={rowPreviewMentions(item.message)}
               session={session}
-              channelId={item.message.channelId}
             />
           </span>
           <span className={`text-caption ${rowStyles.source}`}>
@@ -489,6 +532,28 @@ export function ReactionRowButton({
     />
   );
 }
+// The list rebuilds reaction rows on every render: the same message and
+// events are the same row.
+function sameReactionRow(
+  previous: ComponentProps<typeof ReactionRow>,
+  next: ComponentProps<typeof ReactionRow>,
+) {
+  const { item: a, ...rest } = previous;
+  const { item: b, ...nextRest } = next;
+  return (
+    a.id === b.id &&
+    a.channelId === b.channelId &&
+    a.message === b.message &&
+    a.createdAt === b.createdAt &&
+    a.events.length === b.events.length &&
+    a.events.every((event, index) => event === b.events[index]) &&
+    Object.keys(rest).length === Object.keys(nextRest).length &&
+    Object.entries(nextRest).every(([key, value]) =>
+      Object.is(value, rest[key as keyof typeof rest]),
+    )
+  );
+}
+export const ReactionRowButton = memo(ReactionRow, sameReactionRow);
 function ActivityReactionGlyph({
   reaction,
   session,
@@ -497,7 +562,7 @@ function ActivityReactionGlyph({
   session: RelaySession;
 }) {
   const emoji = useReactionEmoji(reaction, session);
-  const source = emoji ? session.media(emoji.url) : undefined;
+  const source = emoji ? session.media(emoji.url, "emoji") : undefined;
   const [failed, setFailed] = useState<string>();
   if (source && source !== failed)
     return (

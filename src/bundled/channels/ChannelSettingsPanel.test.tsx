@@ -21,6 +21,10 @@ import { PublishNotSent, PublishRejected } from "../../features/relay/outbox";
 import type { Role } from "../../features/communities/roster";
 import type { CommunityMembership } from "../moderation/membership";
 import type { ChannelDetailsCapability } from "../../features/relay/channel-details";
+import { idleJoin } from "../../features/relay/channel-join";
+import type { RelaySession } from "../../features/relay/session";
+import { keypair } from "../../features/relay/testing";
+import { abbreviatedPublicKey } from "../../shared/identity/public-key";
 
 afterEach(() => {
   cleanup();
@@ -419,6 +423,9 @@ function lifecycle(available = true) {
     snapshot: () => ({ status: "ready", hidden: [] }),
     subscribe: () => () => {},
     observeRemoval: () => () => {},
+    joinState: () => idleJoin,
+    join() {},
+    watchJoin: () => () => {},
     refreshVisibility: async () => {},
   } satisfies ChannelLifecycleCapability;
 }
@@ -530,6 +537,13 @@ it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
     false,
     false,
   ],
+  [
+    "a channel with a membership authority",
+    { ...publicStream, membershipAuthority: "a".repeat(64) },
+    "owner",
+    false,
+    false,
+  ],
 ])(
   "shows the auto-join switch for %s: %s",
   (_, channel, role, shown, ensured) => {
@@ -564,6 +578,47 @@ it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
     expect(roster.release).toHaveBeenCalledTimes(ensured ? 1 : 0);
   },
 );
+
+it("names who manages membership in a channel with a membership authority", async () => {
+  const authority = keypair().pubkey;
+  // A directory that loads a profile on demand and tells its subscribers.
+  let directory = new Map<string, { name: string }>();
+  const listeners = new Set<() => void>();
+  const profiles = {
+    snapshot: () => directory,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    ensure: async (ids: readonly string[]) => {
+      await Promise.resolve();
+      directory = new Map([
+        ...directory,
+        ...ids.map((id) => [id, { name: "Roster Desk" }] as const),
+      ]);
+      for (const listener of listeners) listener();
+    },
+  };
+  const view = (channel: ChannelSummary) => (
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={channel}
+      session={{ profiles } as unknown as RelaySession}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>
+  );
+  const { rerender } = render(view(publicStream));
+  expect(screen.queryByText("Membership")).not.toBeInTheDocument();
+  rerender(view({ ...publicStream, membershipAuthority: authority }));
+  expect(screen.getByText("Membership")).toBeVisible();
+  // Until a profile lands, the row names the authority by key.
+  expect(screen.getByText(/^Managed by npub1/)).toBeVisible();
+  // The profile lands without the parent rendering again.
+  expect(await screen.findByText("Managed by Roster Desk")).toBeVisible();
+  expect(screen.getByText(abbreviatedPublicKey(authority) ?? "")).toBeVisible();
+});
 
 it("hides the switch without a membership owner and reflects the signed flag", () => {
   const { rerender } = render(
@@ -614,10 +669,30 @@ it("runs the matching command, stays pending until it settles, then follows the 
 });
 
 it.each([
+  // As the transport shows a refusal: the relay's words without their prefix.
   [
     "the relay's own reason",
-    new PublishRejected("rejected", "invalid: actor not authorized"),
-    "invalid: actor not authorized",
+    new PublishRejected(
+      "Actor not authorized",
+      "invalid: actor not authorized",
+    ),
+    "Actor not authorized",
+  ],
+  [
+    "the relay's forbidden reason",
+    new PublishRejected(
+      "Only owners and admins can change auto-join",
+      "forbidden: only owners and admins can change auto-join",
+    ),
+    "Only owners and admins can change auto-join",
+  ],
+  [
+    "a long relay reason, clipped,",
+    new PublishRejected(
+      `Actor not authorized ${"x".repeat(1000)}`,
+      `invalid: actor not authorized ${"x".repeat(1000)}`,
+    ),
+    `Actor not authorized ${"x".repeat(1000)}`.slice(0, 256),
   ],
   [
     "the default reason",
@@ -625,11 +700,29 @@ it.each([
     "Only community owners and admins can change this.",
   ],
   [
+    "the default reason for text that is not the relay's",
+    new PublishRejected(
+      "Relay rejected the message (403)",
+      "Forbidden by proxy",
+    ),
+    "Only community owners and admins can change this.",
+  ],
+  // `auth-required:` stays prefixed for writers to match on; it refuses the
+  // sign-in, so an owner is not told they lack the role.
+  [
+    "the relay's sign-in refusal",
+    new PublishRejected(
+      "auth-required: authentication required",
+      "auth-required: authentication required",
+    ),
+    "Authentication required",
+  ],
+  [
     "a retry for an unconfirmed outcome",
     // As the lifecycle owner throws it when readback never shows the flag.
     new ChannelLifecycleUnconfirmed(
       new Error(
-        "The relay accepted the request, but the change is not confirmed. Refresh channels before trying again.",
+        "The relay accepted the request, but the change is not confirmed.",
       ),
     ),
     "Saved, but not confirmed yet. Try again to check.",

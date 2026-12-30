@@ -6,7 +6,10 @@ import {
   createAgentActivity,
 } from "./activity";
 import type { LiveSnapshot } from "../relay/live";
+import { currentActivity } from "./current-activity";
+import { conversationWorkStops, requestStopRoot } from "./work-stop";
 import { requestWork } from "./request-work";
+import { createLocalAgentActivity } from "./local-activity";
 import { isStableArray, publishStable } from "../../shared/freeze-array";
 const agent = "a".repeat(64);
 const connected: LiveSnapshot = {
@@ -81,6 +84,98 @@ it("publishes a channel's records and turns as stable arrays in a production bui
   expect(isStableArray(channel.turns)).toBe(true);
   f.activity.dispose();
 });
+it.each([
+  { order: "timely", scope: "channel" },
+  { order: "late", scope: "channel" },
+  { order: "late", scope: "thread" },
+] as const)(
+  "retains Stop and work after $order $scope prompt eviction",
+  checkEviction,
+);
+
+async function checkEviction({
+  order,
+  scope,
+}: {
+  order: "timely" | "late";
+  scope: "channel" | "thread";
+}) {
+  const root = scope === "thread" ? "2".repeat(64) : undefined;
+  const context = root
+    ? `Scope: thread\nThread root: ${root}`
+    : "Scope: channel";
+  const f = fixture();
+  const agents = {
+    interruptible: () => true,
+    interrupt: vi.fn(async () => true),
+  };
+  const bubble = () =>
+    currentActivity(
+      f.snapshot(),
+      [],
+      new Set(),
+      "a",
+      root,
+      false,
+      undefined,
+      true,
+    ).get(agent);
+  const stops = () =>
+    conversationWorkStops(
+      f.snapshot(),
+      agent,
+      "a",
+      root,
+      f.activity.queries,
+      agents,
+    );
+  const request = "1".repeat(64);
+  f.send(
+    f.item("turn_started", "one", {
+      payload: { triggeringEventIds: [request] },
+    }),
+  );
+  expect(bubble()).toBeUndefined();
+  expect(stops()).toHaveLength(0);
+  const prompt = f.item("acp_write", "one", {
+    seq: 2,
+    payload: {
+      method: "session/prompt",
+      params: {
+        prompt: [{ type: "text", text: `<context>\n${context}\n</context>` }],
+      },
+    },
+  });
+  if (order === "timely") f.send(prompt);
+  vi.advanceTimersByTime(1000);
+  const heartbeat = Date.now();
+  f.send(f.item("turn_liveness", "one", { seq: 3 }));
+  vi.advanceTimersByTime(1000);
+  if (order === "late") f.send(prompt);
+  expect(f.snapshot().turns[0]?.timestamp).toBe(heartbeat);
+  expect(bubble()?.roots).toEqual([root ?? null]);
+  expect(stops()).toHaveLength(1);
+  for (let i = 0; i <= ACTIVITY_RECORD_LIMIT; i++)
+    f.send(f.item("turn_liveness", "one", { seq: i + 4 }));
+  expect(
+    f.snapshot().records.every((record) => record.kind === "turn_liveness"),
+  ).toBe(true);
+  expect(bubble()?.roots).toEqual([root ?? null]);
+  expect(stops()).toHaveLength(1);
+  const [work] = requestWork(f.snapshot(), "a", request);
+  if (!work) throw new Error("Missing request work");
+  expect(
+    requestStopRoot(work, work.selected.records, "a", root ?? request),
+  ).toBe(root ?? null);
+  await stops()[0]?.control.interrupt();
+  expect(agents.interrupt).toHaveBeenCalledWith(
+    agent,
+    { channelId: "a", threadRootId: root ?? null },
+    f.activity.queries,
+  );
+  f.activity.dispose();
+}
+
 it("does not settle an aggregate after its other linked lifecycle turn was evicted", () => {
   const f = fixture();
   const request = "1".repeat(64);
@@ -627,8 +722,19 @@ it("associates lifecycle with retained signed triggers and preserves it through 
     }),
   );
   expect(f.snapshot().turns[0]?.requests).toEqual([]);
+  // A late signed message can move the working cue into its thread.
+  const roots: string[] = [];
+  f.activity.queries.subscribe(
+    () => {
+      const known = f.snapshot("a").turns[0]?.requests?.[0];
+      if (known) roots.push(known.threadRootId);
+    },
+    "a",
+    "requests",
+  );
   retained = true;
   f.activity.messagesChanged([message]);
+  expect(roots).toEqual([root]);
   expect(f.snapshot().turns[0]?.requests).toEqual([
     { messageId: request, threadRootId: root },
   ]);
@@ -661,6 +767,78 @@ it("skips the snapshot comparison for channel traffic that changes no typing", (
     stringify.mockRestore();
     f.activity.dispose();
   }
+});
+it("keeps local tool steps live without invalidating history until a reply or outcome", () => {
+  const local = createLocalAgentActivity();
+  const f = fixture(undefined, { source: local.reader, scope: "test" });
+  const work = local.begin({
+    scope: "test",
+    channelId: "a",
+    agent,
+    messageId: "request",
+    threadRootId: "request",
+  });
+  work.started();
+  const snapshots: ReturnType<typeof f.snapshot>[] = [];
+  f.activity.queries.subscribe(
+    () => snapshots.push(f.snapshot("a")),
+    "a",
+    "requests",
+  );
+  work.action("tool-1");
+  work.step("Read", "notes.txt");
+  expect(f.snapshot("a").local?.[0]?.step?.target).toBe("notes.txt");
+  expect(snapshots).toHaveLength(0);
+  work.reply("reply");
+  expect(snapshots.at(-1)?.local?.[0]?.publishedMessageIds).toEqual(["reply"]);
+  work.finish({ ok: false, error: "Connection lost" });
+  expect(snapshots.at(-1)?.local?.[0]?.error).toBe("Connection lost");
+  f.activity.dispose();
+});
+it("keeps request subscribers current through streaming, expiry and uncertain outcomes", () => {
+  const f = fixture();
+  const request = "1".repeat(64);
+  const states: string[] = [];
+  f.activity.queries.subscribe(
+    () => {
+      const work = requestWork(f.snapshot("a"), "a", request);
+      states.push(work[0]?.state ?? "absent");
+    },
+    "a",
+    "requests",
+  );
+  f.send(
+    f.item("turn_started", "one", {
+      payload: { triggeringEventIds: [request] },
+    }),
+  );
+  f.send(f.item("acp_read", "one", { seq: 2 }));
+  f.send(
+    f.item("batch", "batch", {
+      payload: {
+        events: [
+          f.item("acp_write", "one", { seq: 3 }),
+          f.item("turn_completed", "other", { channelId: "b" }),
+        ],
+      },
+    }),
+  );
+  expect(states).toEqual(["working"]);
+  vi.advanceTimersByTime(31_000);
+  expect(states.at(-1)).toBe("unknown");
+  f.send(f.item("turn_liveness", "one", { seq: 4 }));
+  expect(states.at(-1)).toBe("working");
+  f.send(
+    f.item("turn_completed", "one", {
+      seq: 5,
+      payload: { outcome: "cancelled" },
+    }),
+  );
+  expect(states.at(-1)).toBe("stopped");
+  // Even progress can invalidate a displayed outcome by reusing a sequence.
+  f.send(f.item("acp_read", "one", { seq: 3 }));
+  expect(states.at(-1)).toBe("unknown");
+  f.activity.dispose();
 });
 it("adds a steered message to its running turn, so it works and ends with that turn", () => {
   const f = fixture();

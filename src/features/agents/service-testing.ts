@@ -44,6 +44,13 @@ export function fakeRelay(origin = "https://relay.example.test") {
   const live = new Set<LiveListener>();
   /** Listeners that asked for replayed history too. */
   const replays = new Set<LiveListener>();
+  const profilesResumed = new Set<(continuous: boolean) => void>();
+  /** Whether the `profiles` route has settled on this session. */
+  let profilesSettled = false;
+  const settleProfiles = (continuous: boolean) => {
+    profilesSettled = true;
+    for (const listener of [...profilesResumed]) listener(continuous);
+  };
   const changes = new Set<() => void>();
   const rosterChanges = new Set<() => void>();
   const attended = new Set<readonly string[]>();
@@ -113,6 +120,8 @@ export function fakeRelay(origin = "https://relay.example.test") {
     ),
   };
   let status = "connected";
+  /** A wake check's probe the socket has not answered yet. */
+  let checking = false;
   /** Where the viewer's channel discovery is. */
   let listStatus: "loading" | "ready" = "ready";
   /** Channels the session does not know yet, attended or not. */
@@ -227,16 +236,24 @@ export function fakeRelay(origin = "https://relay.example.test") {
       // Each channel of the list is live while connected, unless `unrouted`.
       snapshot: () => ({
         status,
+        ...(checking ? { checking: true } : {}),
         routes:
           status === "connected"
-            ? rows
-                .filter(({ id }) => !unrouted.has(id))
-                .map(({ id }) => ({
-                  id: `channel:${id}`,
-                  channelId: id,
-                  status: "live",
+            ? [
+                {
+                  id: "profiles",
+                  status: profilesSettled ? "live" : "pending",
                   replay: "unknown",
-                }))
+                },
+                ...rows
+                  .filter(({ id }) => !unrouted.has(id))
+                  .map(({ id }) => ({
+                    id: `channel:${id}`,
+                    channelId: id,
+                    status: "live",
+                    replay: "unknown",
+                  })),
+              ]
             : [],
       }),
       subscribe(listener: () => void) {
@@ -244,10 +261,20 @@ export function fakeRelay(origin = "https://relay.example.test") {
         return () => statuses.delete(listener);
       },
     },
+    /** Sends a probe the test answers with `live`. */
+    checkLive: vi.fn(() => {
+      if (status !== "connected" || checking) return;
+      checking = true;
+      for (const listener of statuses) listener();
+    }),
     subscribeLive(listener: LiveListener, options?: { replay?: boolean }) {
       const listeners = options?.replay ? replays : live;
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    subscribeProfilesResumed(listener: (continuous: boolean) => void) {
+      profilesResumed.add(listener);
+      return () => profilesResumed.delete(listener);
     },
     publishAgentPresence: vi.fn(
       async (
@@ -277,8 +304,10 @@ export function fakeRelay(origin = "https://relay.example.test") {
       },
       retry: vi.fn(),
     } as unknown as RelayData,
-    /** Drops the connection, or restores it with a new session. */
-    connect(connected: boolean) {
+    /** Drops the connection, or restores it with a new session, whose
+     * `profiles` route has already settled if `settled`. */
+    connect(connected: boolean, settled = false) {
+      profilesSettled = settled;
       snapshot = connected
         ? {
             ...connected_,
@@ -327,12 +356,30 @@ export function fakeRelay(origin = "https://relay.example.test") {
     readsCommunity(id: string | undefined) {
       communityId = id;
     },
-    /** Drops and restores the socket inside the same session, as live.ts does. */
-    recover() {
+    /** Sets the live socket's state, as a probe answer, a check that timed
+     * out or a reconnect does. */
+    live(next: { status?: string; checking?: boolean }) {
+      status = next.status ?? status;
+      checking = next.checking ?? checking;
+      for (const listener of statuses) listener();
+    },
+    /** Drops and restores the socket inside the same session, as live.ts does.
+     * `profilesContinuous` controls whether the resumed `profiles` route replay
+     * covered the gap (default false). */
+    recover(profilesContinuous = false) {
       for (const next of ["retrying", "connected"]) {
         status = next;
         for (const listener of statuses) listener();
       }
+      settleProfiles(profilesContinuous);
+    },
+    /** Settles the `profiles` route again on the connection already up, as a
+     * route the relay closed and live.ts retried does. */
+    resettleProfiles: settleProfiles,
+    /** Drops or restores the socket inside the same session. */
+    socket(next: "retrying" | "connected") {
+      status = next;
+      for (const listener of statuses) listener();
     },
     emit: (batch: LiveBatch) => {
       for (const listener of batch.replay ? replays : [...live, ...replays])
@@ -343,10 +390,22 @@ export function fakeRelay(origin = "https://relay.example.test") {
       listStatus = next;
       for (const listener of rosterChanges) listener();
     },
+    /** Channel `id` is not listed yet, as before discovery reaches it. */
+    forget(id: string) {
+      const index = rows.findIndex((row) => row.id === id);
+      if (index >= 0) rows.splice(index, 1);
+      for (const listener of rosterChanges) listener();
+    },
+    /** Channel `id`'s roster is known only from disk, as after a reload. */
+    cache(id: string) {
+      const row = rows.find((row) => row.id === id);
+      if (row) row.cached = true;
+      for (const listener of rosterChanges) listener();
+    },
     /** The relay confirms channel `id`'s roster, with these members. */
     confirm(id: string, members: string[]) {
       const index = rows.findIndex((row) => row.id === id);
-      rows[index] = { id, name: id, members };
+      rows[index < 0 ? rows.length : index] = { id, name: id, members };
       for (const listener of rosterChanges) listener();
     },
     archives,

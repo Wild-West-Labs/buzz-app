@@ -7,15 +7,28 @@ import type {
   BindingOverrides,
   ShortcutsService,
 } from "../features/shortcuts/service";
+import type { CommandsService } from "../features/commands/service";
 import type { Appearance } from "../shared/theme/service";
 import { statusShortcut } from "../features/user-status/status-shortcut";
 import {
   activeMessageList,
+  canMoveMessageStep,
+  canOpenSelectedMessageThread,
+  canSelectBoundaryMessage,
+  moveMessageStep,
+  openSelectedMessageActions,
+  openSelectedMessageThread,
+  pageMessageSelection,
   reactionTrigger,
   replyTrigger,
+  selectBoundaryMessage,
   selectedMessage,
   selectNewestMessage,
 } from "../features/messages/message-selection";
+import {
+  adjacentConversation,
+  stepConversation,
+} from "../bundled/channels/conversation-rows";
 import {
   quotableSelection,
   quoteSelection,
@@ -23,7 +36,10 @@ import {
 import {
   composerFocusTarget,
   focusKeyboardTarget,
+  focusSidebarTarget,
   paneFocusTarget,
+  sidebarActiveTarget,
+  sidebarStepTarget,
 } from "./focus-navigation";
 
 /** Host actions use the same binding/dispatch rules as plugins, without fake plugin ownership. */
@@ -63,6 +79,7 @@ export function registerAppShortcuts(
   /** Reloads every community in place, keeping running agents. */
   reload: () => void,
   overrides?: BindingOverrides,
+  commands?: CommandsService,
 ) {
   const apple = isApplePlatform(navigator.platform);
   // macOS Buzz → Settings… owns ⌘, as Close owns ⌘W, so the page leaves the
@@ -113,6 +130,7 @@ export function registerAppShortcuts(
       id: "settings",
       title: "Open Settings",
       binding: { key: ",", mod: true },
+      protectFromScopes: true,
       order: HOST_SHORTCUT_ORDER.settings,
       allowInEditable: true,
       when: () =>
@@ -169,6 +187,7 @@ export function registerAppShortcuts(
       title: "Reload Buzz",
       binding: { key: "r", mod: true },
       order: HOST_SHORTCUT_ORDER.reload,
+      protectFromScopes: true,
       allowInEditable: true,
       allowInModal: true,
       run: () => {
@@ -182,6 +201,7 @@ export function registerAppShortcuts(
       title: "Reload Buzz and restart agents",
       binding: { key: "r", mod: true, shift: true },
       order: HOST_SHORTCUT_ORDER.restart,
+      protectFromScopes: true,
       allowInEditable: true,
       allowInModal: true,
       run: () => window.location.reload(),
@@ -196,6 +216,7 @@ export function registerAppShortcuts(
         title: "Close tab",
         binding: { key: "w", mod: true },
         order: HOST_SHORTCUT_ORDER.close,
+        protectFromScopes: true,
         allowInEditable: true,
         // xterm hands keys to this dispatcher before writing PTY bytes. Keep
         // Ctrl+W as shell word deletion in both the terminal tab and drawer.
@@ -244,9 +265,191 @@ export function registerAppShortcuts(
   };
   window.addEventListener("buzz:open-settings", settings);
   remove.push(() => window.removeEventListener("buzz:open-settings", settings));
+  if (commands) {
+    remove.push(...registerHostCommands(commands, openSettings));
+  }
   return () => {
     for (const dispose of remove) dispose();
   };
+}
+
+/** Public host commands reachable by plugins via `ctx.commands.run(id)`. */
+function registerHostCommands(
+  commands: CommandsService,
+  openSettings: () => void,
+) {
+  return [
+    commands.registerHost({
+      id: "settings.open",
+      title: "Open Settings",
+      forPlugins: true,
+      run: openSettings,
+    }),
+    commands.registerHost({
+      id: "conversation.next",
+      title: "Next conversation",
+      forPlugins: true,
+      when: () => !!adjacentConversation("next", false),
+      run: () => stepConversation("next", false),
+    }),
+    commands.registerHost({
+      id: "conversation.prev",
+      title: "Previous conversation",
+      forPlugins: true,
+      when: () => !!adjacentConversation("previous", false),
+      run: () => stepConversation("previous", false),
+    }),
+    commands.registerHost({
+      id: "conversation.nextUnread",
+      title: "Next unread conversation",
+      forPlugins: true,
+      when: () => !!adjacentConversation("next", true),
+      run: () => stepConversation("next", true),
+    }),
+    commands.registerHost({
+      id: "conversation.prevUnread",
+      title: "Previous unread conversation",
+      forPlugins: true,
+      when: () => !!adjacentConversation("previous", true),
+      run: () => stepConversation("previous", true),
+    }),
+    commands.registerHost({
+      id: "composer.focus",
+      title: "Focus message box",
+      forPlugins: true,
+      when: () =>
+        !document.activeElement?.closest(".xterm") && !!composerFocusTarget(),
+      run: () => focusKeyboardTarget(composerFocusTarget()),
+    }),
+    commands.registerHost({
+      id: "sidebar.focusActive",
+      title: "Focus active sidebar item",
+      forPlugins: true,
+      when: () => !!sidebarActiveTarget(),
+      run: () => focusSidebarTarget(sidebarActiveTarget()),
+    }),
+    commands.registerHost({
+      id: "sidebar.focusNext",
+      title: "Focus next sidebar item",
+      forPlugins: true,
+      when: () => !!sidebarStepTarget(1),
+      run: () => focusSidebarTarget(sidebarStepTarget(1)),
+    }),
+    commands.registerHost({
+      id: "sidebar.focusPrev",
+      title: "Focus previous sidebar item",
+      forPlugins: true,
+      when: () => !!sidebarStepTarget(-1),
+      run: () => focusSidebarTarget(sidebarStepTarget(-1)),
+    }),
+    commands.registerHost({
+      id: "pane.focusNext",
+      title: "Focus next pane",
+      forPlugins: true,
+      when: () => !!paneFocusTarget(undefined, 1),
+      run: () => focusKeyboardTarget(paneFocusTarget(undefined, 1)),
+    }),
+    commands.registerHost({
+      id: "pane.focusPrev",
+      title: "Focus previous pane",
+      forPlugins: true,
+      when: () => !!paneFocusTarget(undefined, -1),
+      run: () => focusKeyboardTarget(paneFocusTarget(undefined, -1)),
+    }),
+    commands.registerHost({
+      id: "pane.close",
+      title: "Close active pane or tab",
+      forPlugins: true,
+      // As the Close tab shortcut: a terminal keeps its own tab.
+      when: () => !document.activeElement?.closest(".xterm"),
+      run: () => {
+        window.dispatchEvent(
+          new Event("buzz:close-active-tab", { cancelable: true }),
+        );
+      },
+    }),
+    commands.registerHost({
+      id: "message.focusNext",
+      title: "Focus next message",
+      forPlugins: true,
+      when: () => canMoveMessageStep("next"),
+      run: () => {
+        moveMessageStep("next");
+      },
+    }),
+    commands.registerHost({
+      id: "message.focusPrev",
+      title: "Focus previous message",
+      forPlugins: true,
+      when: () => canMoveMessageStep("prev"),
+      run: () => {
+        moveMessageStep("prev");
+      },
+    }),
+    commands.registerHost({
+      id: "message.focusFirst",
+      title: "Focus first message",
+      forPlugins: true,
+      when: () => canSelectBoundaryMessage("first"),
+      run: () => {
+        selectBoundaryMessage("first");
+      },
+    }),
+    commands.registerHost({
+      id: "message.focusLast",
+      title: "Focus last message",
+      forPlugins: true,
+      when: () => canSelectBoundaryMessage("last"),
+      run: () => {
+        selectBoundaryMessage("last");
+      },
+    }),
+    commands.registerHost({
+      id: "message.pageUp",
+      title: "Page up in messages",
+      forPlugins: true,
+      when: () => canMoveMessageStep("prev"),
+      run: () => {
+        pageMessageSelection("up");
+      },
+    }),
+    commands.registerHost({
+      id: "message.pageDown",
+      title: "Page down in messages",
+      forPlugins: true,
+      when: () => canMoveMessageStep("next"),
+      run: () => {
+        pageMessageSelection("down");
+      },
+    }),
+    commands.registerHost({
+      id: "message.openActions",
+      title: "Open selected message actions",
+      forPlugins: true,
+      when: () => !!selectedMessage(),
+      run: () => {
+        openSelectedMessageActions();
+      },
+    }),
+    commands.registerHost({
+      id: "message.openThread",
+      title: "Open selected message thread",
+      forPlugins: true,
+      when: () => canOpenSelectedMessageThread(),
+      run: () => {
+        openSelectedMessageThread();
+      },
+    }),
+    ...MESSAGE_ACTIONS.map(({ commandId, title, when, run }) =>
+      commands.registerHost({
+        id: commandId,
+        title,
+        forPlugins: true,
+        when,
+        run,
+      }),
+    ),
+  ];
 }
 
 const nextFrame = () =>
@@ -266,113 +469,145 @@ async function openReactionPicker() {
   }
 }
 
+type MessageAction = Readonly<{
+  shortcutId: string;
+  commandId: string;
+  title: string;
+  binding: Parameters<ShortcutsService["registerHost"]>[0]["binding"];
+  order: number;
+  allowInEditable?: boolean;
+  when: () => boolean;
+  run: () => void | Promise<void>;
+}>;
+
+const MESSAGE_ACTIONS: readonly MessageAction[] = [
+  {
+    shortcutId: "edit-message",
+    commandId: "message.edit",
+    title: "Edit selected message",
+    binding: { key: "e" },
+    order: HOST_SHORTCUT_ORDER.editMessage,
+    when: () => {
+      const selected = selectedMessage();
+      return !!selected && selected.list.canEdit(selected.row);
+    },
+    run: () => {
+      const selected = selectedMessage();
+      if (selected?.list.canEdit(selected.row))
+        selected.list.edit(selected.row);
+    },
+  },
+  {
+    shortcutId: "react-to-message",
+    commandId: "message.react",
+    title: "React to selected message",
+    binding: { key: "r" },
+    order: HOST_SHORTCUT_ORDER.reactToMessage,
+    when: () => {
+      const selected = selectedMessage();
+      return !!selected && !!reactionTrigger(selected.element);
+    },
+    run: openReactionPicker,
+  },
+  {
+    shortcutId: "reply-to-message",
+    commandId: "message.reply",
+    title: "Reply in thread to selected message",
+    binding: [{ key: "t" }, { key: "ArrowRight" }],
+    order: HOST_SHORTCUT_ORDER.replyToMessage,
+    when: () => {
+      const selected = selectedMessage();
+      return !!selected && !!replyTrigger(selected.element);
+    },
+    run: () => {
+      const selected = selectedMessage();
+      if (selected) replyTrigger(selected.element)?.click();
+    },
+  },
+  {
+    shortcutId: "mark-message-unread",
+    commandId: "message.markUnread",
+    title: "Mark as unread from selected message",
+    binding: { key: "u" },
+    order: HOST_SHORTCUT_ORDER.markMessageUnread,
+    when: () => {
+      const selected = selectedMessage();
+      return !!selected && selected.list.canMarkUnread(selected.row);
+    },
+    run: () => {
+      const selected = selectedMessage();
+      if (selected?.list.canMarkUnread(selected.row))
+        selected.list.markUnread(selected.row);
+    },
+  },
+  {
+    shortcutId: "delete-message",
+    commandId: "message.delete",
+    title: "Delete selected message",
+    // Mac keyboards' Delete key reports Backspace.
+    binding: [{ key: "Delete" }, { key: "Backspace" }],
+    order: HOST_SHORTCUT_ORDER.deleteMessage,
+    when: () => {
+      const selected = selectedMessage();
+      return !!selected && selected.list.canDelete(selected.row);
+    },
+    run: () => {
+      const selected = selectedMessage();
+      if (selected?.list.canDelete(selected.row))
+        selected.list.remove(selected.row);
+    },
+  },
+  {
+    shortcutId: "quote-selection",
+    commandId: "message.quoteSelection",
+    title: "Quote selected text",
+    binding: { key: "q" },
+    order: HOST_SHORTCUT_ORDER.quoteSelection,
+    when: () => !!quotableSelection(),
+    run: () => {
+      quoteSelection();
+    },
+  },
+  {
+    shortcutId: "react-to-latest",
+    commandId: "message.reactLatest",
+    title: "React to latest message",
+    // Shift turns Backslash into a bar on common layouts.
+    binding: [
+      { key: "\\", mod: true, shift: true },
+      { key: "|", mod: true, shift: true },
+    ],
+    order: HOST_SHORTCUT_ORDER.reactToLatest,
+    allowInEditable: true,
+    when: () => !!activeMessageList(),
+    run: async () => {
+      // Always the latest, even from another selected message; R reacts to that.
+      if (!selectNewestMessage(activeMessageList())) return;
+      await openReactionPicker();
+    },
+  },
+];
+
 /** Slack's message keys: Up from an empty composer selects, these act on it. */
 function registerMessageShortcuts(shortcuts: ShortcutsService) {
-  return [
-    shortcuts.registerHost({
-      id: "edit-message",
-      title: "Edit selected message",
-      binding: { key: "e" },
-      order: HOST_SHORTCUT_ORDER.editMessage,
-      when: () => {
-        const selected = selectedMessage();
-        return !!selected && selected.list.canEdit(selected.row);
-      },
-      run: () => {
-        const selected = selectedMessage();
-        if (selected?.list.canEdit(selected.row))
-          selected.list.edit(selected.row);
-      },
-    }),
-    shortcuts.registerHost({
-      id: "react-to-message",
-      title: "React to selected message",
-      binding: { key: "r" },
-      order: HOST_SHORTCUT_ORDER.reactToMessage,
-      when: () => {
-        const selected = selectedMessage();
-        return !!selected && !!reactionTrigger(selected.element);
-      },
-      run: openReactionPicker,
-    }),
-    shortcuts.registerHost({
-      id: "reply-to-message",
-      title: "Reply in thread to selected message",
-      binding: [{ key: "t" }, { key: "ArrowRight" }],
-      order: HOST_SHORTCUT_ORDER.replyToMessage,
-      when: () => {
-        const selected = selectedMessage();
-        return !!selected && !!replyTrigger(selected.element);
-      },
-      run: () => {
-        const selected = selectedMessage();
-        if (selected) replyTrigger(selected.element)?.click();
-      },
-    }),
-    shortcuts.registerHost({
-      id: "mark-message-unread",
-      title: "Mark as unread from selected message",
-      binding: { key: "u" },
-      order: HOST_SHORTCUT_ORDER.markMessageUnread,
-      when: () => {
-        const selected = selectedMessage();
-        return !!selected && selected.list.canMarkUnread(selected.row);
-      },
-      run: () => {
-        const selected = selectedMessage();
-        if (selected?.list.canMarkUnread(selected.row))
-          selected.list.markUnread(selected.row);
-      },
-    }),
-    shortcuts.registerHost({
-      id: "delete-message",
-      title: "Delete selected message",
-      // Mac keyboards' Delete key reports Backspace.
-      binding: [{ key: "Delete" }, { key: "Backspace" }],
-      order: HOST_SHORTCUT_ORDER.deleteMessage,
-      when: () => {
-        const selected = selectedMessage();
-        return !!selected && selected.list.canDelete(selected.row);
-      },
-      run: () => {
-        const selected = selectedMessage();
-        if (selected?.list.canDelete(selected.row))
-          selected.list.remove(selected.row);
-      },
-    }),
-    shortcuts.registerHost({
-      id: "quote-selection",
-      title: "Quote selected text",
-      binding: { key: "q" },
-      order: HOST_SHORTCUT_ORDER.quoteSelection,
-      when: () => !!quotableSelection(),
-      run: () => {
-        quoteSelection();
-      },
-    }),
-    shortcuts.registerHost({
-      id: "react-to-latest",
-      title: "React to latest message",
-      // Shift turns Backslash into a bar on common layouts.
-      binding: [
-        { key: "\\", mod: true, shift: true },
-        { key: "|", mod: true, shift: true },
-      ],
-      order: HOST_SHORTCUT_ORDER.reactToLatest,
-      allowInEditable: true,
-      when: () => !!activeMessageList(),
-      run: async () => {
-        // Always the latest, even from another selected message; R reacts to that.
-        if (!selectNewestMessage(activeMessageList())) return;
-        await openReactionPicker();
-      },
-    }),
-  ];
+  return MESSAGE_ACTIONS.map(
+    ({ shortcutId, title, binding, order, allowInEditable, when, run }) =>
+      shortcuts.registerHost({
+        id: shortcutId,
+        title,
+        binding,
+        order,
+        ...(allowInEditable ? { allowInEditable } : {}),
+        when,
+        run,
+      }),
+  );
 }
 
 export function registerNavigationShortcuts(
   shortcuts: ShortcutsService,
   navigation: import("../features/navigation/controller").Navigation,
+  commands?: CommandsService,
 ) {
   const apple = isApplePlatform(navigator.platform);
   const canNavigate = (event: KeyboardEvent) => {
@@ -444,6 +679,42 @@ export function registerNavigationShortcuts(
       run: navigation.forward,
     }),
   ];
+  if (commands) {
+    remove.push(
+      commands.registerHost({
+        id: "navigation.home",
+        title: "Home",
+        forPlugins: true,
+        run: () =>
+          navigation.open({ version: 1, kind: "home" }).then(() => undefined),
+      }),
+      commands.registerHost({
+        id: "shortcuts.help",
+        title: "Show keyboard shortcuts",
+        forPlugins: true,
+        run: () =>
+          navigation
+            .open({ version: 1, kind: "settings", section: "shortcuts" })
+            .then(() => undefined),
+      }),
+      commands.registerHost({
+        id: "navigation.back",
+        title: "Go back",
+        forPlugins: true,
+        allowInVisit: true,
+        when: () => navigation.snapshot().canGoBack,
+        run: navigation.back,
+      }),
+      commands.registerHost({
+        id: "navigation.forward",
+        title: "Go forward",
+        forPlugins: true,
+        allowInVisit: true,
+        when: () => navigation.snapshot().canGoForward,
+        run: navigation.forward,
+      }),
+    );
+  }
   // macOS mouse back/forward a focused browser page left unhandled runs the
   // Back/Forward shortcut, with its own eligibility.
   const history = (id: string) => (event: Event) => {

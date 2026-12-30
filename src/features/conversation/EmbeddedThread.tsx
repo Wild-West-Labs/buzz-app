@@ -1,6 +1,12 @@
-import { useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useContext, useMemo, type ReactNode } from "react";
+import {
+  type ComposerHandle,
+  ComposerScopeProvider,
+  useComposerScope,
+} from "../messages/composer-overlay";
 import type { ThreadPanelProps } from "../messages/ThreadPanel";
 import { messageViewKey } from "../messages/view-key";
+import { useListedChannel } from "../relay/listed-channel";
 import {
   ConversationChannel,
   ConversationThread,
@@ -11,7 +17,7 @@ import type {
   ConversationInteractions,
 } from "./ConversationHost";
 
-/** The host owns conversation behavior; the page owns its task and placement. */
+/** The host owns conversation behavior; the page owns its subject and placement. */
 export type EmbeddedThreadProps = Pick<
   ThreadPanelProps,
   "session" | "scope" | "channelId" | "channelName" | "messageId"
@@ -55,11 +61,33 @@ export function EmbeddedConversation({
   );
 }
 
+// Only ui.Conversation offers its dock to a plugin's ui.Composer. A host
+// channel or a thread nested between them owns its own dock.
+const EmbeddedComposerHandle = createContext<ComposerHandle | undefined>(
+  undefined,
+);
+
+export function PluginComposerScope({ children }: { children: ReactNode }) {
+  const view = useComposerScope();
+  const embeddedHandle = useContext(EmbeddedComposerHandle);
+  if (!view || view.handle === embeddedHandle) return children;
+  return (
+    <ComposerScopeProvider local shown={view.shown}>
+      {children}
+    </ComposerScopeProvider>
+  );
+}
+
 function Interactions({
   children,
 }: Pick<EmbeddedConversationProps, "children">) {
   const { onOpenLink, canOpenLink, onOpenMediaReview } = useConversation();
-  return children({ onOpenLink, canOpenLink, onOpenMediaReview });
+  const handle = useComposerScope()?.handle;
+  return (
+    <EmbeddedComposerHandle.Provider value={handle}>
+      {children({ onOpenLink, canOpenLink, onOpenMediaReview })}
+    </EmbeddedComposerHandle.Provider>
+  );
 }
 
 function HostedChannel({
@@ -74,11 +102,27 @@ function HostedChannel({
   children,
 }: Omit<EmbeddedConversationProps, "children"> &
   Hosted & { active?: false; children: ReactNode }) {
-  const { channels } = useSyncExternalStore(
-    session.channels.subscribeList,
-    session.channels.list,
+  // Every message replaces the channel list; select only the facts shown so
+  // traffic elsewhere leaves the hosted conversation alone.
+  const name = useListedChannel(
+    session.channels,
+    channelId,
+    (item) => channelName ?? item?.name ?? "",
   );
-  const channel = channels.find((item) => item.id === channelId);
+  const channelType = useListedChannel(
+    session.channels,
+    channelId,
+    (item) => item?.channelType,
+  );
+  const creator = useListedChannel(
+    session.channels,
+    channelId,
+    (item) => item?.creator,
+  );
+  const channel = useMemo(
+    () => ({ id: channelId, name, channelType, creator }),
+    [channelId, name, channelType, creator],
+  );
   return (
     <ConversationChannel
       key={messageViewKey(session, scope, channelId)}
@@ -88,12 +132,7 @@ function HostedChannel({
       host={host}
       threadId={threadId}
       active={active}
-      channel={{
-        id: channelId,
-        name: channelName ?? channel?.name ?? "",
-        channelType: channel?.channelType,
-        creator: channel?.creator,
-      }}
+      channel={channel}
     >
       {children}
     </ConversationChannel>

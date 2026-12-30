@@ -3,7 +3,7 @@ import { openPage } from "./navigation.mjs";
 
 // Scheduled is a Plugins-card row while messages are scheduled, and reorders
 // and unpins like the others.
-test.use({ productionBroker: true, scheduledSends: 3, video: "on" });
+test.use({ productionBroker: true, scheduledSends: 3 });
 
 test("the Scheduled row reorders and hides like other plugin rows", async ({
   page,
@@ -42,6 +42,8 @@ test("the Scheduled row reorders and hides like other plugin rows", async ({
   await page.mouse.down();
   await page.mouse.move(to.x + to.width / 2, to.y + 2, { steps: 12 });
   await page.mouse.up();
+  // dnd-kit swallows every click, Enter's too, for 50 ms after a drop.
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 50)));
   await expect.poll(rowNames).toEqual(["Scheduled", ...others]);
   console.log("ROWS after drag", (await rowNames()).join(", "));
   await page.keyboard.press("Escape");

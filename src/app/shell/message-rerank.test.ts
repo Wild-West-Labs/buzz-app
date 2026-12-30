@@ -7,7 +7,7 @@ import type {
   Decisions,
 } from "../../features/decisions/service";
 import { checkRequest } from "../../features/decisions/service";
-import { useMessageRerank } from "./message-rerank";
+import { useCanRerank, useMessageRerank } from "./message-rerank";
 import type { SearchMessage } from "./useSearchMessages";
 
 const message = (id: string) =>
@@ -96,6 +96,50 @@ it("orders by the provider's probability, keeping relay order on ties and gaps",
     "c",
     "d",
   ]);
+});
+
+it("sends the passage a long message matched, with its opening", async () => {
+  vi.useFakeTimers();
+  const decide = vi.fn(async (request: DecisionRequest) =>
+    answered(request, () => 0.5),
+  );
+  const decisions = decisionsOf(decide);
+  const filler = "status update ".repeat(100);
+  const long = (id: string, text: string) => ({ ...message(id), text });
+  const messages = [
+    long(
+      "late",
+      `Deploy notes. ${filler}the rollback plan is ready. ${filler}`,
+    ),
+    long("early", `Deploy rollback plan. ${filler}`),
+    // Matched on the relay by a form that isn't in the text as typed.
+    long("other", `Release notes. ${filler}`),
+  ];
+  renderHook(() =>
+    useMessageRerank({
+      decisions,
+      community: undefined,
+      query: "deploy rollback",
+      messages,
+      enabled: true,
+      facts,
+      held: false,
+    }),
+  );
+  await act(async () => {
+    vi.advanceTimersByTime(500);
+  });
+  const { candidates } = JSON.parse(
+    decide.mock.calls[0]?.[0].state ?? "{}",
+  ) as { candidates: { text: string }[] };
+  const [late = "", early = "", other = ""] = candidates.map(
+    ({ text }) => text,
+  );
+  expect(late).toMatch(/^Deploy notes\..*the rollback plan is ready/);
+  expect(early).toMatch(/^Deploy rollback plan\./);
+  expect(other).toMatch(/^Release notes\./);
+  for (const text of [late, early, other])
+    expect(text.length).toBeLessThanOrEqual(700);
 });
 
 it("sends each candidate's searcher and agent facts only when they hold", async () => {
@@ -296,6 +340,50 @@ it("sends nothing once the person moves during the settle", async () => {
     vi.advanceTimersByTime(500);
   });
   expect(decide).not.toHaveBeenCalled();
+});
+
+it("reranks only where the search's own community's provider answers", async () => {
+  vi.useFakeTimers();
+  const here = "https://here.example";
+  const decide = vi.fn(async (request: DecisionRequest) =>
+    answered(request, (text) => (text === "b" ? 0.9 : 0.1)),
+  );
+  // Ready only in `here`; another community, or none, needs setup.
+  const decisions = {
+    decide,
+    status: (community?: string) =>
+      community === here ? "ready" : "needs-setup",
+  } as unknown as Decisions;
+  const can = (community: string | undefined) =>
+    renderHook(() => useCanRerank(decisions, community)).result.current;
+  expect(can(here)).toBe(true);
+  expect(can("https://elsewhere.example")).toBe(false);
+  expect(can(undefined)).toBe(false);
+  const messages = ["a", "b"].map(message);
+  const { rerender, result } = renderHook(
+    ({ community }) =>
+      useMessageRerank({
+        decisions,
+        community,
+        query: "q",
+        messages,
+        enabled: true,
+        facts,
+        held: false,
+      }),
+    { initialProps: { community: "https://elsewhere.example" } },
+  );
+  await act(async () => {
+    vi.advanceTimersByTime(2_000);
+  });
+  expect(decide).not.toHaveBeenCalled();
+  rerender({ community: here });
+  await act(async () => {
+    vi.advanceTimersByTime(2_000);
+  });
+  expect(decide).toHaveBeenCalledOnce();
+  expect(decide.mock.calls[0]?.[0].community).toBe(here);
+  expect(result.current.messages.map(({ id }) => id)).toEqual(["b", "a"]);
 });
 
 it("asks a provider still checking its setup only once it answers", async () => {

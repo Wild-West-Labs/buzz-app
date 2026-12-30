@@ -10,6 +10,11 @@ import type {
   DecisionRequest,
   Decisions,
 } from "../../features/decisions/service";
+import {
+  searchTerms,
+  snippet,
+  termMatches,
+} from "../../features/search/snippet";
 import { PAGE_SIZE, type SearchMessage } from "./useSearchMessages";
 
 /** Pages of relevance-ranked hits the first read asks for when they can be
@@ -51,15 +56,23 @@ const INSTRUCTIONS = (n: number, authorKind: "people" | "agents" | undefined) =>
   ].join("\n");
 
 const noStatus = () => () => {};
-const useStatus = (decisions: Decisions | undefined) =>
+/** The status of the provider that answers decisions in `community`, the
+ * one the search's requests name. */
+const useStatus = (
+  decisions: Decisions | undefined,
+  community: string | undefined,
+) =>
   useSyncExternalStore(
     decisions?.subscribe ?? noStatus,
-    () => decisions?.status() ?? "unavailable",
+    () => decisions?.status(community) ?? "unavailable",
   );
-/** Whether this device's decision provider may answer: a reranked search
- * reads more hits up front. */
-export function useCanRerank(decisions: Decisions | undefined) {
-  return canRerank(useStatus(decisions));
+/** Whether the decision provider for `community` may answer: a reranked
+ * search reads more hits up front. */
+export function useCanRerank(
+  decisions: Decisions | undefined,
+  community: string | undefined,
+) {
+  return canRerank(useStatus(decisions, community));
 }
 const canRerank = (status: DecisionProviderStatus | "unavailable") =>
   status !== "unavailable" && status !== "needs-setup";
@@ -67,6 +80,25 @@ const canRerank = (status: DecisionProviderStatus | "unavailable") =>
  * request until it knows, then send it even if the search has moved on. */
 const answers = (status: DecisionProviderStatus | "unavailable") =>
   status === "ready" || status === "unconfirmed";
+
+/** The most of a message a candidate carries. */
+const TEXT_LIMIT = 700;
+/** What a candidate keeps of a long message's start when its match is later. */
+const OPENING_LIMIT = 250;
+
+/** What the reranker reads of a message: its start or, when a query word only
+ * appears further on, its opening and the passage around that word. */
+function candidateText(text: string, terms: readonly string[]) {
+  const flat = text.replace(/\s+/g, " ").trim();
+  const start = flat.slice(0, TEXT_LIMIT);
+  if (flat.length <= TEXT_LIMIT) return start;
+  const later = terms.filter((term) => !termMatches(start, [term]).length);
+  const rest = flat.slice(OPENING_LIMIT);
+  if (!later.length || !termMatches(rest, later).length) return start;
+  // Room for the space between them and the passage's two ellipses.
+  const passage = snippet(rest, later, TEXT_LIMIT - OPENING_LIMIT - 3).text;
+  return `${flat.slice(0, OPENING_LIMIT)} ${passage}`;
+}
 
 /** The decision calls that judge the first hits: one yes/no question per
  * candidate, numbered from 1 within each call, in calls of equal size. */
@@ -78,6 +110,7 @@ function rerankRequests(
   authorKind: "people" | "agents" | undefined,
 ): DecisionRequest[] {
   const candidates = messages.slice(0, RERANK_LIMIT);
+  const terms = searchTerms(query);
   const size = Math.ceil(
     candidates.length / Math.ceil(candidates.length / MAX_QUESTIONS),
   );
@@ -105,7 +138,7 @@ function rerankRequests(
             ...(message.mentionsViewer ? { mentions_searcher: true } : {}),
             ...(member ? { searcher_in_conversation: true } : {}),
             date: new Date(message.createdAt * 1000).toISOString().slice(0, 10),
-            text: message.text.replace(/\s+/g, " ").trim().slice(0, 700),
+            text: candidateText(message.text, terms),
           };
         }),
       }),
@@ -173,7 +206,7 @@ export function useMessageRerank({
 }) {
   const hold = useRef(held);
   hold.current = held;
-  const status = useStatus(decisions);
+  const status = useStatus(decisions, community);
   const answering = answers(status);
   // Facts are read when the calls start, so a profile that loads while the
   // results settle still counts.

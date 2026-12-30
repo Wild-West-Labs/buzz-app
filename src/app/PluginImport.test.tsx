@@ -34,6 +34,9 @@ const gitSizeRefusalMessages = {
   scopedFileCountSuffix: " has more than 20,000 files; choose a smaller folder",
 };
 
+const reviewLink = async () =>
+  fireEvent.click(await screen.findByRole("button", { name: "Review plugin" }));
+
 function startReview(updates: ReturnType<typeof createPluginUpdates>) {
   return updates.startNextReview(() => () => {});
 }
@@ -221,6 +224,7 @@ it("does not suggest changing a bound or pinned link source after a size refusal
     />,
   );
   expect(screen.queryByText(gitReferenceDescription)).toBeNull();
+  await reviewLink();
   expect(await screen.findByRole("alert")).toHaveTextContent(error);
   expect(screen.queryByText(gitOutputRecoveryHint)).toBeNull();
   expect(git).toHaveBeenCalledExactlyOnceWith(
@@ -562,7 +566,7 @@ it.each([
     location: "/plugins/example",
   },
 ])(
-  "shows source locations in choices, then only access in review for $source and $path",
+  "shows source locations in choices, then access and any Git source in review for $source and $path",
   async ({ source, path, commit, location }) => {
     const preview: ImportPreview = {
       token: "preview",
@@ -605,8 +609,15 @@ it.each([
     expect(choice).toHaveAccessibleDescription(`${location} · example.plugin`);
     fireEvent.click(choice);
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-    expect(screen.queryByText("Example", { exact: true })).toBeNull();
-    expect(screen.queryByText("example.plugin", { exact: true })).toBeNull();
+    if (commit) {
+      const origin = screen.getByRole("region", { name: "Source" });
+      expect(origin).toHaveTextContent(source.replace("https://", ""));
+      expect(screen.queryByRole("link", { name: /on GitHub$/ })).toBeNull();
+      expect(screen.getByRole("button", { name: commit })).toBeVisible();
+    } else {
+      expect(screen.queryByText("Example", { exact: true })).toBeNull();
+      expect(screen.queryByText("example.plugin", { exact: true })).toBeNull();
+    }
     expect(screen.queryByText(/^Source:/)).toBeNull();
     expect(screen.queryByText(/^Commit:/)).toBeNull();
     expect(
@@ -717,6 +728,16 @@ it("selects multiple plugins with checkboxes and Select all, reviews access toge
                 args: ["status"],
               },
             ],
+            networkOrigins: ["https://api.example.com"],
+            secrets: [
+              {
+                id: "key",
+                label: "Example key",
+                origins: ["https://api.example.com"],
+                header: "Authorization",
+                scheme: "Bearer",
+              },
+            ],
           },
         },
         revision: "rev-one",
@@ -794,9 +815,25 @@ it("selects multiple plugins with checkboxes and Select all, reviews access toge
 
   expect(
     screen.getByRole("dialog", { name: "Review access for 2 plugins" }),
-  ).toHaveAccessibleDescription("Only install code you trust.");
+  ).toHaveAccessibleDescription(/Only install code you trust/);
+  const code = screen.getByRole("link", {
+    name: `View commit ${preview.commit} on GitHub`,
+  });
+  expect(code).toHaveAttribute(
+    "href",
+    `https://github.com/example/buzz-plugins/tree/${preview.commit}`,
+  );
+  expect(code).toHaveAttribute("target", "_blank");
+  expect(screen.getByRole("region", { name: "Source" })).toHaveTextContent(
+    "example/buzz-plugins on GitHub",
+  );
   expect(screen.getByRole("region", { name: "Computer access" })).toBeVisible();
-  expect(screen.getByRole("region", { name: "Plugin One" })).toBeVisible();
+  expect(
+    within(screen.getByRole("region", { name: "Plugin One" })).getByRole(
+      "button",
+      { name: /saved credential for Example key/ },
+    ),
+  ).toBeVisible();
   expect(screen.getByRole("region", { name: "Plugin Three" })).toBeVisible();
   expect(screen.getByRole("switch", { name: "Enable plugins" })).toBeChecked();
 
@@ -3020,7 +3057,7 @@ it.each(["folder", "git"])(
   },
 );
 
-it("previews a linked Git source once and waits for install confirmation", async () => {
+it("reads a linked Git source only on request, then waits to install", async () => {
   const source = {
     repository: "https://github.com/example/plugin",
     reference: "release/stable",
@@ -3045,6 +3082,7 @@ it("previews a linked Git source once and waits for install confirmation", async
   };
   const git = vi.fn(async () => preview);
   const installImport = vi.fn(async () => true);
+  const authorizeGit = vi.fn(async () => null);
   const manager = {
     imports: { git, discard: vi.fn(async () => {}) },
     installImport,
@@ -3054,6 +3092,7 @@ it("previews a linked Git source once and waits for install confirmation", async
     <StrictMode>
       <PluginImport
         initialGit={source}
+        authorizeGit={authorizeGit}
         plugins={manager}
         catalog={{ profile: "test", location: "test", plugins: [] }}
         busy={false}
@@ -3067,7 +3106,10 @@ it("previews a linked Git source once and waits for install confirmation", async
   expect(within(dialog).getByLabelText("Branch or tag (optional)")).toHaveValue(
     source.reference,
   );
-  expect(installImport).not.toHaveBeenCalled();
+  await act(async () => {});
+  expect(git).not.toHaveBeenCalled();
+  expect(authorizeGit).not.toHaveBeenCalled();
+  await reviewLink();
   const install = await screen.findByRole("button", { name: "Install plugin" });
   expect(git).toHaveBeenCalledExactlyOnceWith(
     source.repository,
@@ -3130,13 +3172,13 @@ it.each([true, false])(
         }}
       />,
     );
+    await reviewLink();
     const install = await screen.findByRole("button", {
       name: "Install plugin",
     });
-    if (!enabled)
-      await userEvent.click(
-        screen.getByRole("switch", { name: "Enable plugin" }),
-      );
+    const toggle = screen.getByRole("switch", { name: "Enable plugin" });
+    expect(toggle).not.toBeChecked();
+    if (enabled) await userEvent.click(toggle);
     await userEvent.click(install);
     expect(manager.installImport).toHaveBeenCalledTimes(1);
     view.rerender(
@@ -3195,6 +3237,7 @@ it("keeps a late close bound to the replaced import", async () => {
       }}
     />,
   );
+  await reviewLink();
   const review = await screen.findByRole("dialog", {
     name: /^Review .+ access$/,
   });
@@ -3211,6 +3254,7 @@ it("keeps a late close bound to the replaced import", async () => {
       }}
     />,
   );
+  await reviewLink();
   await screen.findByRole("dialog", { name: /^Review .+ access$/ });
   await act(async () => finish());
   expect(firstClosed).toHaveBeenCalledTimes(1);
@@ -3255,14 +3299,17 @@ it("waits for an occupied native acquisition slot and previews the latest link",
   const view = render(
     <PluginImport key="first" {...props} initialGit={source("first")} />,
   );
+  await reviewLink();
   await waitFor(() => expect(git).toHaveBeenCalledTimes(1));
   view.rerender(
     <PluginImport key="second" {...props} initialGit={source("second")} />,
   );
+  await reviewLink();
   await screen.findByRole("status");
   view.rerender(
     <PluginImport key="latest" {...props} initialGit={source("latest")} />,
   );
+  await reviewLink();
   await act(async () =>
     finish({
       ...rememberedPreview,
@@ -3316,6 +3363,7 @@ it.each(["Escape", "Close"])(
       />,
     );
     try {
+      await reviewLink();
       await waitFor(() => expect(git).toHaveBeenCalledTimes(1));
       const dialog = screen.getByRole("dialog", { name: "Add a plugin" });
       expect(
@@ -3345,6 +3393,9 @@ it.each(["Escape", "Close"])(
           }}
         />,
       );
+      await act(async () => {});
+      expect(git).toHaveBeenCalledTimes(1);
+      await reviewLink();
       await screen.findByRole("dialog", { name: /^Review .+ access$/ });
       expect(git).toHaveBeenCalledTimes(2);
     } finally {
@@ -3353,7 +3404,7 @@ it.each(["Escape", "Close"])(
   },
 );
 
-it("keeps a manual acquisition protected after returning from a linked preview", async () => {
+it("returns from a linked preview to the link, not to a manual search", async () => {
   let finish!: (preview: ImportPreview) => void;
   const gate = new Promise<ImportPreview>((resolve) => {
     finish = resolve;
@@ -3378,20 +3429,20 @@ it("keeps a manual acquisition protected after returning from a linked preview",
     />,
   );
   try {
+    await reviewLink();
     const review = await screen.findByRole("dialog", {
       name: /^Review .+ access$/,
     });
     await userEvent.click(within(review).getByRole("button", { name: "Back" }));
     const dialog = screen.getByRole("dialog", { name: "Add a plugin" });
     await userEvent.click(
-      within(dialog).getByRole("button", { name: "Find plugins" }),
+      within(dialog).getByRole("button", { name: "Review plugin" }),
     );
     await waitFor(() => expect(git).toHaveBeenCalledTimes(2));
     expect(
-      within(dialog).getByRole("button", { name: "Close" }),
-    ).toBeDisabled();
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    expect(dialog).toBeVisible();
+      within(dialog).getByRole("button", { name: "Review plugin" }),
+    ).toHaveAttribute("aria-busy", "true");
+    expect(within(dialog).getByRole("button", { name: "Close" })).toBeEnabled();
   } finally {
     await act(async () => finish(preview));
   }
@@ -3516,7 +3567,7 @@ it("prefills a requested source, reads nothing until Find, and installs only aft
     { commit: pinned },
   );
   expect(screen.getByRole("dialog")).toHaveTextContent(
-    "Commit 0123456789ab (matches the requested commit, verified on v1)",
+    "Branch or tag: v1Commit 01234567",
   );
   expect(installImport).not.toHaveBeenCalled();
   expect(settled).not.toHaveBeenCalled();
@@ -3625,7 +3676,7 @@ it("selects the requested folder directly and refuses a repository without it", 
   const view = render(found.element);
   fireEvent.click(await screen.findByRole("button", { name: "Find plugins" }));
   await screen.findByRole("dialog", { name: /^Review .+ access$/ });
-  expect(screen.getByRole("dialog")).toHaveTextContent("Commit 0123456789ab");
+  expect(screen.getByRole("dialog")).toHaveTextContent("Commit 01234567");
   fireEvent.click(screen.getByRole("button", { name: "Install plugin" }));
   await waitFor(() =>
     expect(found.installImport).toHaveBeenCalledWith(
@@ -3994,9 +4045,6 @@ it("accepts the requested commit however native cases it", async () => {
   render(element);
   fireEvent.click(await screen.findByRole("button", { name: "Find plugins" }));
   await screen.findByRole("dialog", { name: /^Review .+ access$/ });
-  expect(screen.getByRole("dialog")).toHaveTextContent(
-    "matches the requested commit",
-  );
   fireEvent.click(screen.getByRole("button", { name: "Install plugin" }));
   await waitFor(() => expect(installImport).toHaveBeenCalled());
 });
@@ -4036,7 +4084,7 @@ it("cancels a bound request when a plugin link opens the dialog", async () => {
   );
   expect(field).toHaveValue("https://example.com/linked.git");
   expect(field).not.toHaveAttribute("readonly");
-  expect(screen.getByRole("dialog")).not.toHaveTextContent("Opened from");
+  expect(screen.getByRole("dialog")).not.toHaveTextContent("Market");
 });
 
 it("claims the request, holds a review open while it shows, and releases it on close", async () => {
@@ -4088,9 +4136,10 @@ it("carries a pinned commit through the signed community branch", async () => {
 
 function linkedHarness(
   preview: ImportPreview,
-  source: Partial<{ path: string; commit: string }>,
+  source: Partial<{ path: string; commit: string; reference: string }>,
   plugins: Catalog["plugins"] = [],
 ) {
+  const openInstalled = vi.fn();
   const git = vi.fn(async () => preview);
   const discard = vi.fn(async () => {});
   const installImport = vi.fn(async () => true);
@@ -4113,10 +4162,18 @@ function linkedHarness(
       plugins={manager}
       catalog={{ profile: "test", location: "test", plugins }}
       busy={false}
-      onOpenInstalled={vi.fn()}
+      onOpenInstalled={openInstalled}
     />
   );
-  return { git, discard, installImport, change, live, element };
+  return {
+    git,
+    discard,
+    installImport,
+    change,
+    live,
+    openInstalled,
+    element,
+  };
 }
 
 it("pins a linked source to its commit and installs the linked folder", async () => {
@@ -4125,6 +4182,7 @@ it("pins a linked source to its commit and installs the linked folder", async ()
     { commit: pinned, path: "plugins/b" },
   );
   render(element);
+  await reviewLink();
   await screen.findByRole("dialog", { name: /^Review .+ access$/ });
   expect(git).toHaveBeenCalledExactlyOnceWith(
     "https://example.com/plugins.git",
@@ -4133,7 +4191,7 @@ it("pins a linked source to its commit and installs the linked folder", async ()
     { commit: pinned, path: "plugins/b" },
   );
   expect(screen.getByRole("dialog")).toHaveTextContent(
-    "Commit 0123456789ab (matches the requested commit, verified on v1)",
+    "Branch or tag: v1Commit 01234567",
   );
   expect(installImport).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Install plugin" }));
@@ -4151,6 +4209,7 @@ it("refuses a linked source whose fetched commit differs from the pin", async ()
     { commit: pinned },
   );
   render(element);
+  await reviewLink();
   const dialog = await screen.findByRole("dialog", {
     name: /^Review .+ access$/,
   });
@@ -4166,6 +4225,7 @@ it("refuses a linked repository that lacks the linked folder", async () => {
     { path: "plugins/b" },
   );
   render(element);
+  await reviewLink();
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "This repository has no plugin at plugins/b. Nothing was installed.",
   );
@@ -4173,12 +4233,13 @@ it("refuses a linked repository that lacks the linked folder", async () => {
   expect(installImport).not.toHaveBeenCalled();
 });
 
-it("locks a pinned link's source and keeps the pin when Find is retried", async () => {
+it("locks a pinned link's source and keeps the pin when the review is retried", async () => {
   const { git, element } = linkedHarness(requestedPreview(pinned), {
     commit: pinned,
     path: ".",
   });
   render(element);
+  await reviewLink();
   const review = await screen.findByRole("dialog", {
     name: /^Review .+ access$/,
   });
@@ -4190,7 +4251,9 @@ it("locks a pinned link's source and keeps the pin when Find is retried", async 
   expect(dialog).toHaveTextContent(
     "Opened from a link. Pinned to commit 0123456789ab on v1. Nothing is installed unless that commit is verified to be on it.",
   );
-  fireEvent.click(within(dialog).getByRole("button", { name: "Find plugins" }));
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Review plugin" }),
+  );
   await waitFor(() => expect(git).toHaveBeenCalledTimes(2));
   expect(git).toHaveBeenLastCalledWith(
     "https://example.com/plugins.git",
@@ -4203,6 +4266,7 @@ it("locks a pinned link's source and keeps the pin when Find is retried", async 
 it("leaves an unconstrained link editable and unpinned", async () => {
   const { git, element } = linkedHarness(requestedPreview(null), {});
   render(element);
+  await reviewLink();
   await screen.findByRole("dialog", { name: /^Review .+ access$/ });
   expect(git).toHaveBeenCalledExactlyOnceWith(
     "https://example.com/plugins.git",
@@ -4336,6 +4400,7 @@ it("reviews a pinned link to the installed plugin's source as an update instead 
     [installedFromLink()],
   );
   render(element);
+  await reviewLink();
   const dialog = await screen.findByRole("dialog", {
     name: "Update Requested",
   });
@@ -4365,6 +4430,7 @@ it("keeps a disabled plugin disabled when a pinned link updates it", async () =>
     [installedFromLink({ enabled: false })],
   );
   render(element);
+  await reviewLink();
   const dialog = await screen.findByRole("dialog", {
     name: "Update Requested",
   });
@@ -4382,6 +4448,7 @@ it("keeps rejecting an installed plugin as a duplicate when the link is not pinn
       [installedFromLink()],
     );
     const view = render(element);
+    await reviewLink();
     const dialog = await screen.findByRole("dialog", {
       name: "Already installed",
     });
@@ -4416,6 +4483,7 @@ it("refuses a pinned link update from another repository or folder than the inst
       [installedFromLink({ updateSource })],
     );
     const view = render(element);
+    await reviewLink();
     const dialog = await screen.findByRole("dialog", {
       name: "Already installed",
     });
@@ -4450,6 +4518,7 @@ it("reviews a pinned link ref change even when the installed code is identical",
       ],
     );
     const view = render(element);
+    await reviewLink();
     const dialog = await screen.findByRole("dialog", {
       name: "Update Requested",
     });
@@ -4475,6 +4544,7 @@ it("keeps rejecting a pinned link to a bundled plugin as a duplicate", async () 
     [installedFromLink({ source: "bundled", updateSource: null })],
   );
   render(element);
+  await reviewLink();
   const dialog = await screen.findByRole("dialog", {
     name: "Already installed",
   });
@@ -4487,7 +4557,7 @@ it("keeps rejecting a pinned link to a bundled plugin as a duplicate", async () 
 });
 
 it("installs a pinned link as a new plugin when only another plugin ID is installed from that source", async () => {
-  const { installImport, change, element } = linkedHarness(
+  const { installImport, change, openInstalled, element } = linkedHarness(
     requestedPreview(pinned, ["plugins/b"]),
     pinnedLink,
     [
@@ -4497,12 +4567,44 @@ it("installs a pinned link as a new plugin when only another plugin ID is instal
     ],
   );
   render(element);
+  await reviewLink();
   await screen.findByRole("dialog", { name: /^Review .+ access$/ });
   expect(screen.queryByRole("button", { name: "Update" })).toBeNull();
+  expect(screen.getByRole("button", { name: pinned })).toHaveTextContent(
+    pinned.slice(0, 8),
+  );
+  expect(screen.getByRole("region", { name: "Source" })).toHaveTextContent(
+    "example.com/plugins.git",
+  );
+  expect(screen.queryByText(/someone else’s fork/)).toBeNull();
+  expect(screen.queryByRole("link", { name: /on GitHub$/ })).toBeNull();
+  const toggle = screen.getByRole("switch", { name: "Enable plugin" });
+  expect(toggle).not.toBeChecked();
+  fireEvent.click(toggle);
   fireEvent.click(screen.getByRole("button", { name: "Install plugin" }));
   await waitFor(() => expect(installImport).toHaveBeenCalledOnce());
   expect(change).toHaveBeenCalledWith("enable", "example.requested");
+  await waitFor(() =>
+    expect(openInstalled).toHaveBeenCalledExactlyOnceWith("example.requested"),
+  );
 });
+
+it.each(["refs/pull/42/head", "pull/42/head", " refs/pull/42/head", pinned])(
+  "warns that code linked by %j may be from a fork",
+  async (reference) => {
+    const { element } = linkedHarness(
+      {
+        ...requestedPreview(pinned, ["."]),
+        source: "https://github.com/example/plugins",
+      },
+      { commit: pinned, reference },
+    );
+    render(element);
+    await reviewLink();
+    await screen.findByRole("dialog", { name: /^Review .+ access$/ });
+    expect(screen.getByText(/someone else’s fork/)).toBeVisible();
+  },
+);
 
 it("does not offer a pinned link update when the fetched commit differs from the pin", async () => {
   const { installImport, element } = linkedHarness(
@@ -4511,6 +4613,7 @@ it("does not offer a pinned link update when the fetched commit differs from the
     [installedFromLink()],
   );
   render(element);
+  await reviewLink();
   const dialog = await screen.findByRole("dialog", {
     name: "Update Requested",
   });
@@ -4526,6 +4629,7 @@ it("discards a pinned link update review on cancel without installing", async ()
     [installedFromLink()],
   );
   render(element);
+  await reviewLink();
   await screen.findByRole("dialog", { name: "Update Requested" });
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -4547,6 +4651,7 @@ it("refuses a pinned link update when the installed plugin changed after the rev
       [installedFromLink()],
     );
     const view = render(element);
+    await reviewLink();
     await screen.findByRole("dialog", { name: "Update Requested" });
     live.plugins = [changed];
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
@@ -4634,6 +4739,7 @@ it("shows a link's folder as read-only and sends it with the pinned commit", asy
     { commit: pinned, path: "plugins/b" },
   );
   render(element);
+  await reviewLink();
   await screen.findByRole("dialog", { name: /^Review .+ access$/ });
   expect(git).toHaveBeenCalledExactlyOnceWith(
     "https://example.com/plugins.git",
@@ -4648,4 +4754,177 @@ it("shows a link's folder as read-only and sends it with the pinned commit", asy
   expect(screen.getByRole("dialog")).toHaveTextContent(
     "Pinned to commit 0123456789ab on v1. Nothing is installed unless that commit is verified to be on it. Plugin folder: plugins/b. Only this folder is read.",
   );
+});
+
+it("offers review and Update for a same-revision install whose effective agentEnv access increased", async () => {
+  const user = userEvent.setup();
+  const manifestWith = (agentEnv: boolean) => ({
+    id: "example.harness",
+    name: "Example Harness",
+    apiVersion: 1 as const,
+    host: {
+      processes: [{ id: "agent", program: "example-agent", agentEnv }],
+    },
+  });
+  const installed: PluginInfo = {
+    ...rememberedPlugin,
+    manifest: manifestWith(false),
+    revision: "rev-same",
+    updateSource: { root: "/plugins", path: "dist" },
+  };
+  const candidate = {
+    path: "dist",
+    manifest: manifestWith(true),
+    revision: "rev-same",
+  };
+  const preview: ImportPreview = {
+    token: "tok-agent-env",
+    source: "/plugins",
+    commit: null,
+    candidates: [candidate],
+    warnings: [],
+  };
+  const installedCalls: Array<readonly [string, string]> = [];
+  const props = {
+    plugins: {
+      imports: {
+        checkFolder: async () => candidate,
+        previewFolder: async () => preview,
+        discard: async () => {},
+      },
+      installImport: async (token: string, path: string) => {
+        installedCalls.push([token, path]);
+        return true;
+      },
+      change: async () => true,
+    } as unknown as PluginManager,
+    catalog: {
+      profile: "test",
+      location: "test",
+      plugins: [installed],
+    },
+    busy: false,
+    updateId: installed.manifest.id,
+  };
+  const checks = createPluginUpdateChecks(props.plugins.imports);
+  await checks.check(installed);
+
+  render(<PluginImport {...props} updateChecks={checks} />);
+  expect(screen.queryByText("Up to date")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Update" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "Update Example Harness",
+  });
+  const confirm = within(dialog).getByRole("button", { name: "Update" });
+  expect(confirm).toBeVisible();
+  await user.click(confirm);
+  await waitFor(() =>
+    expect(installedCalls).toEqual([["tok-agent-env", "dist"]]),
+  );
+});
+
+it("waits for saved device-wide variable names before enabling approval for a new agentEnv grant and supports Retry", async () => {
+  const user = userEvent.setup();
+  const manifestWith = (agentEnv: boolean) => ({
+    id: "example.harness",
+    name: "Example Harness",
+    apiVersion: 1 as const,
+    host: {
+      processes: [{ id: "agent", program: "example-agent", agentEnv }],
+    },
+  });
+  const installed: PluginInfo = {
+    ...rememberedPlugin,
+    manifest: manifestWith(false),
+    revision: "rev-same",
+    updateSource: { root: "/plugins", path: "dist" },
+  };
+  const candidate = {
+    path: "dist",
+    manifest: manifestWith(true),
+    revision: "rev-same",
+  };
+  const preview: ImportPreview = {
+    token: "tok-agent-env-retry",
+    source: "/plugins",
+    commit: null,
+    candidates: [candidate],
+    warnings: [],
+  };
+  const installedCalls: Array<readonly [string, string]> = [];
+  const props = {
+    plugins: {
+      imports: {
+        checkFolder: async () => candidate,
+        previewFolder: async () => preview,
+        discard: async () => {},
+      },
+      installImport: async (token: string, path: string) => {
+        installedCalls.push([token, path]);
+        return true;
+      },
+      change: async () => true,
+    } as unknown as PluginManager,
+    catalog: {
+      profile: "test",
+      location: "test",
+      plugins: [installed],
+    },
+    busy: false,
+    updateId: installed.manifest.id,
+  };
+  const checks = createPluginUpdateChecks(props.plugins.imports);
+  await checks.check(installed);
+
+  type TauriGlobal = typeof globalThis & {
+    isTauri?: boolean;
+    __TAURI_INTERNALS__?: {
+      invoke: (command: string, args?: unknown) => Promise<unknown>;
+    };
+  };
+  let rejectFirst!: (reason: Error) => void;
+  let attempt = 0;
+  const host = globalThis as TauriGlobal;
+  host.isTauri = true;
+  host.__TAURI_INTERNALS__ = {
+    invoke: (command: string) => {
+      if (command !== "agent_env_status") return Promise.resolve(null);
+      attempt += 1;
+      if (attempt === 1)
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+      return Promise.resolve({ names: ["GEMINI_API_KEY"] });
+    },
+  };
+  try {
+    render(<PluginImport {...props} updateChecks={checks} />);
+    await user.click(screen.getByRole("button", { name: "Update" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Update Example Harness",
+    });
+    const confirm = within(dialog).getByRole("button", { name: "Update" });
+    expect(confirm).toBeDisabled();
+
+    await act(async () => {
+      rejectFirst(new Error("Keychain locked"));
+    });
+    const alert = await within(dialog).findByRole("alert");
+    expect(alert).toHaveTextContent(
+      "Couldn’t load the saved device-wide variable names on this computer.",
+    );
+    expect(confirm).toBeDisabled();
+
+    await user.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(confirm).toBeEnabled());
+    expect(dialog).toHaveTextContent(/\(device-wide: GEMINI_API_KEY\)/);
+
+    await user.click(confirm);
+    await waitFor(() =>
+      expect(installedCalls).toEqual([["tok-agent-env-retry", "dist"]]),
+    );
+  } finally {
+    delete host.isTauri;
+    delete host.__TAURI_INTERNALS__;
+  }
 });

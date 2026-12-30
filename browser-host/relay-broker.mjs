@@ -1,11 +1,4 @@
-import {
-  isSidebarPreferencesBatch,
-  decodeLegacyWorkspaceEnvelope,
-  WORKSPACE_COORDINATE,
-  WORKSPACE_SORT_COORDINATE,
-  WORKSPACE_FILTER_COORDINATE,
-  THREAD_STARS_COORDINATE,
-} from "../src/features/relay/sidebar-preferences.ts";
+import { isSidebarPreferencesBatch } from "../src/features/relay/sidebar-preferences.ts";
 import {
   isCatalogKind,
   MAX_EVENT_BYTES as CATALOG_EVENT_BYTES,
@@ -20,12 +13,6 @@ import { validTypingTemplate } from "../src/features/relay/typing-protocol.ts";
 import { memoryFilter, decodeAgentMemory } from "./agent-memory.mjs";
 import { memoryResponseText } from "../src/features/agents/memory.ts";
 import { prepareMedia } from "./media-preparation.mjs";
-import {
-  assertSidebarSortIntent,
-  mutateWorkspaceSort,
-  assertSidebarFilterIntent,
-  mutateWorkspaceFilter,
-} from "./sidebar-sort.mjs";
 import { readProjectGit } from "./project-git.mjs";
 import {
   communityGitRepository,
@@ -80,14 +67,6 @@ import {
   artifactSyncFilter,
 } from "../src/features/relay/artifact-sync-filter.ts";
 import {
-  assertSidebarStarIntent,
-  mutateSidebarStar,
-  assertSidebarThreadStarIntent,
-  mutateSidebarThreadStar,
-  assertSidebarMuteIntent,
-  mutateSidebarMute,
-} from "./sidebar-toggle.mjs";
-import {
   validateWorkflowEvent,
   WORKFLOW_KINDS,
 } from "../src/features/workflows/protocol.ts";
@@ -109,11 +88,15 @@ import { READ_STATE_TIMESTAMP_REFUSAL } from "../src/features/relay/read-state-h
 import {
   activityApiSupported,
   activityFailure,
+  carryStateSupported,
+  followSyncSupported,
+  readStateSignalSupported,
 } from "../src/features/relay/activity-api.ts";
 import {
   ActivityResponseTooLarge,
   activityIntentBody,
   activityReadPath,
+  followsReadPath,
   readActivityRequest,
   readActivityResponse,
 } from "./activity-api.mjs";
@@ -128,20 +111,15 @@ import { eventDto } from "../src/features/relay/events.ts";
 import { readAgentLibrary } from "./agent-library.mjs";
 import { builderlabResponseStatus, createBuilderlab } from "./builderlab.mjs";
 import {
-  decodeSidebarPreferences,
-  assertSidebarAssignmentIntent,
-  assertSidebarSectionOrderIntent,
-  assertSidebarSectionRemovalIntent,
-  assertSidebarSectionRenameIntent,
-  mutateSidebarSectionOrder,
-  mutateSidebarSectionRemoval,
-  mutateSidebarSectionRename,
-  mutateSidebarAssignment,
+  admitSidebar,
+  decodeSidebar,
+  isSidebarEvent,
+  signSidebar,
+  SIDEBAR_EVENT_BYTES,
   SIDEBAR_REQUEST_BYTES,
-  SIDEBAR_HEAD_BYTES,
   SIDEBAR_UPLOAD_MS,
   SIDEBAR_UPLOAD_SLOTS,
-} from "./sidebar-preferences.mjs";
+} from "./sidebar-signing.mjs";
 import { createSignatureVerifierPool } from "./verify-signatures.mjs";
 import { createHostAdmission } from "../src/features/relay/host-admission.ts";
 import { relayKlipySearchPath } from "../src/features/relay/gif-capability.ts";
@@ -181,13 +159,13 @@ import {
 import {
   admittedApiRequest,
   ApiPaused,
-  ApiCapacity,
   apiFailure,
   presenceFilter,
   presenceText,
   readApiFailure,
   BROKER_REFUSAL_HEADER,
 } from "../src/features/relay/http-admission.ts";
+import { readBoundedText as readBoundedResponseText } from "../src/features/relay/read-bounded-text.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -219,7 +197,6 @@ function validProfilePicture(value) {
 
 const MAX_FILTERS = 4,
   MAX_LIMIT = 500,
-  MAX_INFLIGHT = 10,
   MAX_VERIFY_CLAIMS = 4096,
   MAX_VERIFY_BYTES = 2 * 1024 * 1024,
   UPSTREAM_TIMEOUT_MS = 20000,
@@ -227,25 +204,11 @@ const MAX_FILTERS = 4,
   AUTHORITY_TTL_MS = 30000,
   MAX_NIP11_BYTES = 1024 * 1024;
 
-async function readBoundedText(response, maxBytes, label) {
-  if (!response.body) throw new Error(`${label} response missing`);
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  let bytes = 0,
-    text = "";
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) return text + decoder.decode();
-      bytes += value.byteLength;
-      if (bytes > maxBytes)
-        throw new Error(`${label} response exceeds capacity`);
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
+function readBoundedText(response, maxBytes, label) {
+  return readBoundedResponseText(response, maxBytes, {
+    missing: `${label} response missing`,
+    tooLarge: `${label} response exceeds capacity`,
+  });
 }
 
 async function handleVerifySignatures(req, res, cancel, verifier) {
@@ -458,6 +421,11 @@ async function relayAuthority(fetch, relay, signal) {
     channelIdentity:
       Array.isArray(nip11.supported_extensions) &&
       nip11.supported_extensions.includes("nip-cl"),
+    // NIP-MA: channels may name a membership authority that signs their
+    // kind:39002, and membership requests may be stored as pending.
+    membershipAuthority:
+      Array.isArray(nip11.supported_extensions) &&
+      nip11.supported_extensions.includes("buzz-membership-authority"),
     soloMemberRoleUpdates:
       Array.isArray(nip11.supported_extensions) &&
       nip11.supported_extensions.includes("buzz-solo-member-role"),
@@ -466,6 +434,14 @@ async function relayAuthority(fetch, relay, signal) {
     directMessageAgents:
       Array.isArray(nip11.supported_extensions) &&
       nip11.supported_extensions.includes("buzz-dm-agents"),
+    // The relay keeps groups: open `group` channels of people.
+    groups:
+      Array.isArray(nip11.supported_extensions) &&
+      nip11.supported_extensions.includes("buzz-groups"),
+    // Group owners and admins may set a handle and make the group mentionable.
+    mentionableGroups:
+      Array.isArray(nip11.supported_extensions) &&
+      nip11.supported_extensions.includes("buzz-mentionable-groups"),
     // NIP-AR sync: REQ with `"artifact": "current"` keeps a set current.
     artifactSync: nip11.artifacts?.sync?.version === 1,
     artifactSummaries: nip11.artifacts?.summary?.version === 1,
@@ -489,6 +465,9 @@ async function relayAuthority(fetch, relay, signal) {
       : {}),
     // `/buzz/v1` read state, version 2, at the one prefix the hosts allow.
     activityApi: activityApiSupported(nip11),
+    activityCarryState: carryStateSupported(nip11),
+    activityFollowSync: followSyncSupported(nip11),
+    activityReadStateSignal: readStateSignalSupported(nip11),
     // NIP-IA snapshots require the explicit relay signing identity. The NIP-11
     // contact-key fallback used by older channel reads cannot grant this authority.
     ...(nip11.self === author ? { archiveAuthority: author } : {}),
@@ -497,6 +476,32 @@ async function relayAuthority(fetch, relay, signal) {
     // NIP-SL send later capability, only when NIP-11 advertises a complete v1 descriptor.
     ...(scheduledSends ? { scheduledSends } : {}),
   };
+}
+/** Variants a relay builds on first request, as native `BUILT_VARIANTS`. While
+ * building it answers 503 with `Retry-After: 1`. */
+const BUILT_VARIANTS = ["emoji.webp", "medium.webp", "large.webp"];
+/** Retries, a second apart, of a variant the relay is still building. */
+const BUSY_RETRIES = 10;
+/**
+ * Mirrors native `fallback`: what to load when the relay answers 404 for a
+ * variant. Relays before WebP thumbnails, and images uploaded before them,
+ * have only the `.thumb.jpg` every relay writes. Relays before the other
+ * variants, and variants that can't be built, leave the original, which
+ * `/media/<sha256>` serves without its extension.
+ */
+function builtVariant(path) {
+  return BUILT_VARIANTS.find((name) => path.endsWith(`.${name}`));
+}
+function variantFallback(target) {
+  const path = target.pathname;
+  const built = builtVariant(path);
+  const stem = path.endsWith(".thumb.webp")
+    ? path.replace(/\.webp$/, ".jpg")
+    : built && path.slice(0, -built.length - 1);
+  if (!stem) return undefined;
+  const fallback = new URL(target.href);
+  fallback.pathname = stem;
+  return fallback;
 }
 /**
  * Mirrors native `media_url` (src-tauri/src/relay.rs): an absolute URL on this
@@ -527,6 +532,7 @@ function relayMediaTarget(raw, relay) {
     (extension === "" ||
       extension === "thumb.jpg" ||
       extension === "thumb.webp" ||
+      BUILT_VARIANTS.includes(extension) ||
       /^[a-z0-9]{1,8}$/.test(extension))
     ? target
     : undefined;
@@ -982,7 +988,6 @@ const NETWORK_FAILURES = new Set([
 ]);
 const isTransientAuthorityError = (error) =>
   error instanceof ApiPaused ||
-  error instanceof ApiCapacity ||
   error?.status === 429 ||
   error?.name === "TimeoutError" ||
   NETWORK_FAILURES.has(error?.code) ||
@@ -1028,15 +1033,11 @@ async function refusalOf(response) {
 }
 /** The browser response whose route is making a relay request. */
 const refusalTarget = new AsyncLocalStorage();
-/** `admittedApiRequest`, but a queued request keeps its own route's response:
- * the shared lane starts a waiting request from whichever one finished, so
- * left unbound it would mark that one's response with this one's refusal. */
-const admittedRelayRequest = (lane, request, ...rest) =>
-  admittedApiRequest(lane, AsyncLocalStorage.bind(request), ...rest);
 /** The broker's `/buzz/v1` routes and the one method each accepts. */
 const ACTIVITY_ROUTES = Object.freeze({
   __proto__: null,
   "/api/relay/activity": "GET",
+  "/api/relay/follows": "GET",
   "/api/relay/read-state-intents": "POST",
 });
 const json = (res, code, body) => {
@@ -1138,14 +1139,6 @@ export function relayBrokerPlugin({
         }
         return response;
       };
-      const readSidebarHead = async (response, label = "preference") =>
-        JSON.parse(
-          await readBoundedText(
-            response,
-            SIDEBAR_HEAD_BYTES,
-            `Sidebar ${label}`,
-          ),
-        );
 
       /** Signs one `/buzz/v1` request as the viewer (NIP-98, with the payload
        * hash for a write) and relays status, Retry-After and body back. */
@@ -1166,7 +1159,7 @@ export function relayBrokerPlugin({
           body === undefined
             ? []
             : [["payload", createHash("sha256").update(body).digest("hex")]];
-        const response = await admittedRelayRequest(
+        const response = await admittedApiRequest(
           admissions(relay, viewer).api,
           () => {
             cancel.signal.throwIfAborted();
@@ -1198,7 +1191,6 @@ export function relayBrokerPlugin({
             });
           },
           admitted,
-          "background",
           activityFailure,
         );
         let text;
@@ -1226,21 +1218,17 @@ export function relayBrokerPlugin({
         requestSignal?.throwIfAborted();
         let flight = authorityRefreshes.get(relay);
         if (!flight || flight.controller.signal.aborted) {
-          if ((inflight.get(relay) ?? 0) >= MAX_INFLIGHT)
-            return Promise.reject(new ApiCapacity());
           const controller = new AbortController();
           const flightSignal = AbortSignal.any([
             controller.signal,
             AbortSignal.timeout(10000),
           ]);
           const admittedFetch = (input, init) =>
-            admittedRelayRequest(
+            admittedApiRequest(
               admissions(relay, viewer).api,
               () => fetchUpstream(input, init),
               flightSignal,
-              "foreground",
             );
-          inflight.set(relay, (inflight.get(relay) ?? 0) + 1);
           const promise = Promise.resolve()
             .then(() => authority(admittedFetch, relay, flightSignal))
             .then((fresh) => {
@@ -1250,9 +1238,6 @@ export function relayBrokerPlugin({
             .finally(() => {
               if (authorityRefreshes.get(relay)?.promise === promise)
                 authorityRefreshes.delete(relay);
-              const left = (inflight.get(relay) ?? 1) - 1;
-              if (left > 0) inflight.set(relay, left);
-              else inflight.delete(relay);
             });
           // Avoid unhandled rejection if every waiter disconnects before settlement.
           promise.catch(() => {});
@@ -1325,9 +1310,6 @@ export function relayBrokerPlugin({
         return gifSearchPaths.get(relay);
       };
       const stats = { queries: 0, errors: 0, media: 0, connects: 0 };
-      // Queries in flight per community: one community's load must not refuse
-      // another's, as natively each has its own socket.
-      const inflight = new Map();
       let gitReads = 0;
       let presenceFlight = false;
       let sidebarUploads = 0;
@@ -1338,7 +1320,6 @@ export function relayBrokerPlugin({
       const sidebarUploadQueue = [];
       let attachmentUploads = 0;
       const libraryReads = new Map();
-      const sidebarMutations = new Map();
       const streams = new Map();
       const admissions = createHostAdmission();
       const verifier = createSignatureVerifierPool();
@@ -1629,11 +1610,7 @@ export function relayBrokerPlugin({
                 limits: fresh.scheduledSends ?? null,
               });
             } catch (error) {
-              if (
-                cancel.signal.aborted ||
-                error instanceof ApiPaused ||
-                error instanceof ApiCapacity
-              )
+              if (cancel.signal.aborted || error instanceof ApiPaused)
                 throw error;
               return json(res, 502, {
                 error: "Send later discovery failed",
@@ -1673,6 +1650,13 @@ export function relayBrokerPlugin({
                     ? info.name
                     : undefined,
                 icon: info?.icon,
+                supported_extensions:
+                  Array.isArray(info?.supported_extensions) &&
+                  info.supported_extensions.includes(
+                    "buzz-community-maintainers",
+                  )
+                    ? ["buzz-community-maintainers"]
+                    : undefined,
               });
             const gifSearchPath = relayKlipySearchPath(info);
             if (gifSearchPath)
@@ -1710,7 +1694,9 @@ export function relayBrokerPlugin({
               return json(res, 404, { error: "Relay read state is off" });
             const read = req.method === "GET";
             const path = read
-              ? activityReadPath(url.search)
+              ? route === "/api/relay/follows"
+                ? followsReadPath(url.search)
+                : activityReadPath(url.search)
               : "/buzz/v1/me/read-state";
             if (!path) return json(res, 400, { error: "Invalid read" });
             let body;
@@ -1735,13 +1721,15 @@ export function relayBrokerPlugin({
           }
           if (
             [
-              "/api/relay/sidebar-preferences",
+              "/api/relay/sidebar-decode",
+              "/api/relay/sidebar-sign",
               "/api/relay/read-state-decode",
               "/api/relay/thread-follows-decode",
               "/api/relay/channel-kit-decode",
             ].includes(route) &&
             req.method === "POST"
           ) {
+            const sidebarSign = route === "/api/relay/sidebar-sign";
             const followsDecode = route === "/api/relay/thread-follows-decode";
             const readStateDecode =
               followsDecode || route === "/api/relay/read-state-decode";
@@ -1754,39 +1742,46 @@ export function relayBrokerPlugin({
             try {
               const chunks = [];
               let bytes = 0;
+              const limit = sidebarSign
+                ? SIDEBAR_EVENT_BYTES
+                : readStateDecode || kitDecode
+                  ? READ_STATE_DECODE_BYTES
+                  : SIDEBAR_REQUEST_BYTES;
               for await (const part of req) {
                 bytes += Buffer.byteLength(part);
-                if (
-                  bytes >
-                  (readStateDecode || kitDecode
-                    ? READ_STATE_DECODE_BYTES
-                    : SIDEBAR_REQUEST_BYTES)
-                )
+                if (bytes > limit)
                   return json(res, 413, {
-                    error: "Sidebar records exceed the decode budget",
+                    error: sidebarSign
+                      ? "Sidebar signing request exceeds the budget"
+                      : "Sidebar records exceed the decode budget",
                   });
                 chunks.push(part);
               }
-              const events = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+              cancel.signal.throwIfAborted();
+              const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
               return json(
                 res,
                 200,
-                kitDecode
-                  ? decodeChannelKit(events, key, relay)
-                  : followsDecode
-                    ? decodeThreadFollows(events, key)
-                    : readStateDecode
-                      ? decodeReadState(events, key)
-                      : decodeSidebarPreferences(events, key),
+                sidebarSign
+                  ? signSidebar(body, key)
+                  : kitDecode
+                    ? decodeChannelKit(body, key, relay)
+                    : followsDecode
+                      ? decodeThreadFollows(body, key)
+                      : readStateDecode
+                        ? decodeReadState(body, key)
+                        : decodeSidebar(body, key),
               );
             } catch {
               if (!res.destroyed)
                 return json(res, 400, {
-                  error: followsDecode
-                    ? "Thread follows could not be decoded"
-                    : readStateDecode
-                      ? "Read state could not be decoded"
-                      : "Sidebar preferences could not be decoded",
+                  error: sidebarSign
+                    ? "Sidebar preferences could not be signed"
+                    : followsDecode
+                      ? "Thread follows could not be decoded"
+                      : readStateDecode
+                        ? "Read state could not be decoded"
+                        : "Sidebar preferences could not be decoded",
                 });
             } finally {
               clearTimeout(deadline);
@@ -1794,255 +1789,6 @@ export function relayBrokerPlugin({
               const next = sidebarUploadQueue.shift();
               if (next) next();
               else sidebarUploads--;
-            }
-          }
-          if (
-            [
-              "/api/relay/sidebar-assignment",
-              "/api/relay/sidebar-section-removal",
-              "/api/relay/sidebar-section-order",
-              "/api/relay/sidebar-section-rename",
-              "/api/relay/sidebar-star",
-              "/api/relay/sidebar-thread-star",
-              "/api/relay/sidebar-sort",
-              "/api/relay/sidebar-filter",
-              "/api/relay/sidebar-mute",
-            ].includes(route) &&
-            req.method === "POST"
-          ) {
-            const [coordinate, assertIntent, mutate] = {
-              "/api/relay/sidebar-section-removal": [
-                WORKSPACE_COORDINATE,
-                assertSidebarSectionRemovalIntent,
-                mutateSidebarSectionRemoval,
-              ],
-              "/api/relay/sidebar-section-rename": [
-                WORKSPACE_COORDINATE,
-                assertSidebarSectionRenameIntent,
-                mutateSidebarSectionRename,
-              ],
-              "/api/relay/sidebar-section-order": [
-                WORKSPACE_COORDINATE,
-                assertSidebarSectionOrderIntent,
-                mutateSidebarSectionOrder,
-              ],
-              "/api/relay/sidebar-assignment": [
-                WORKSPACE_COORDINATE,
-                assertSidebarAssignmentIntent,
-                mutateSidebarAssignment,
-              ],
-              "/api/relay/sidebar-star": [
-                "channel-stars",
-                assertSidebarStarIntent,
-                mutateSidebarStar,
-              ],
-              "/api/relay/sidebar-thread-star": [
-                THREAD_STARS_COORDINATE,
-                assertSidebarThreadStarIntent,
-                mutateSidebarThreadStar,
-              ],
-              "/api/relay/sidebar-filter": [
-                WORKSPACE_FILTER_COORDINATE,
-                assertSidebarFilterIntent,
-                mutateWorkspaceFilter,
-              ],
-              "/api/relay/sidebar-sort": [
-                WORKSPACE_SORT_COORDINATE,
-                assertSidebarSortIntent,
-                mutateWorkspaceSort,
-              ],
-              "/api/relay/sidebar-mute": [
-                "channel-mutes",
-                assertSidebarMuteIntent,
-                mutateSidebarMute,
-              ],
-            }[route];
-            const sorting =
-              coordinate === WORKSPACE_SORT_COORDINATE ||
-              coordinate === WORKSPACE_FILTER_COORDINATE;
-            const muting = coordinate === "channel-mutes";
-            // Sort, filter and order intents carry the workspace roster.
-            const listing =
-              sorting || route === "/api/relay/sidebar-section-order";
-            const workspace = coordinate === WORKSPACE_COORDINATE;
-            const limit = workspace ? 192 * 1024 : listing ? 64 * 1024 : 2048;
-            const chunks = [];
-            let bytes = 0;
-            for await (const part of req) {
-              bytes += part.length;
-              if (bytes > limit)
-                return json(res, 413, {
-                  error: `Sidebar preference intent is too large`,
-                });
-              chunks.push(part);
-            }
-            let intent;
-            let legacy;
-            try {
-              intent = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-              if (workspace && intent && Object.hasOwn(intent, "legacy")) {
-                if (
-                  Object.keys(intent).some(
-                    (key) => key !== "intent" && key !== "legacy",
-                  )
-                )
-                  throw new Error("Invalid workspace intent envelope");
-                ({ intent, legacy } = intent);
-                legacy = decodeLegacyWorkspaceEnvelope(legacy);
-              }
-              if (
-                workspace &&
-                Buffer.byteLength(JSON.stringify(intent) ?? "") >
-                  (listing ? 64 * 1024 : 2048)
-              )
-                return json(res, 413, {
-                  error: "Sidebar preference intent is too large",
-                });
-              assertIntent(intent);
-            } catch {
-              return json(res, 400, {
-                error: `Invalid sidebar preference intent`,
-              });
-            }
-            // Mute belongs to this requesting live session; never fall back to HTTP.
-            const stream = muting
-              ? streams.get(req.headers["x-buzz-live-id"])
-              : undefined;
-            if (muting && (!stream || stream.relay !== relay))
-              return json(res, 503, {
-                error: "Publication socket unavailable",
-                sent: false,
-              });
-            const request = new AbortController();
-            const close = () => request.abort();
-            res.once("close", close);
-            const previous = sidebarMutations.get(relay) ?? Promise.resolve();
-            const mutation = previous
-              .catch(() => {})
-              .then(async () => {
-                request.signal.throwIfAborted();
-                const filter = [
-                  {
-                    kinds: [30078],
-                    authors: [viewer],
-                    "#d": [coordinate],
-                    limit: 1,
-                    consistency: "strong",
-                  },
-                ];
-                const lane = admissions(relay, viewer).api;
-                const requestSignal = AbortSignal.any([
-                  request.signal,
-                  AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-                ]);
-                const dispatch = (path, body) =>
-                  admittedRelayRequest(
-                    lane,
-                    () => {
-                      requestSignal.throwIfAborted();
-                      const value = JSON.stringify(body);
-                      const auth = finalizeEvent(
-                        {
-                          kind: 27235,
-                          created_at: Math.floor(Date.now() / 1000),
-                          content: "",
-                          tags: [
-                            ["u", `${relay}${path}`],
-                            ["method", "POST"],
-                            [
-                              "payload",
-                              createHash("sha256").update(value).digest("hex"),
-                            ],
-                            ["nonce", randomBytes(16).toString("hex")],
-                          ],
-                        },
-                        key,
-                      );
-                      return fetchUpstream(`${relay}${path}`, {
-                        method: "POST",
-                        headers: {
-                          "Content-Type": "application/json",
-                          Authorization:
-                            "Nostr " +
-                            Buffer.from(JSON.stringify(auth)).toString(
-                              "base64",
-                            ),
-                        },
-                        body: value,
-                        redirect: "error",
-                        signal: requestSignal,
-                      });
-                    },
-                    requestSignal,
-                  );
-                const readHead = async (target = coordinate) => {
-                  const response = await dispatch(
-                    "/query",
-                    filter.map((entry) => ({ ...entry, "#d": [target] })),
-                  );
-                  if (!response.ok)
-                    throw new Error(
-                      `Sidebar preference query failed (${response.status})`,
-                    );
-                  return readSidebarHead(response);
-                };
-                const publishEvent = async (event) => {
-                  if (muting)
-                    return stream.traffic.publish(event, requestSignal);
-                  const response = await dispatch("/events", event);
-                  if (!response.ok)
-                    throw new Error(
-                      `Sidebar preference publish failed (${response.status})`,
-                    );
-                  const receipt = await readSidebarHead(
-                    response,
-                    "publication",
-                  );
-                  if (
-                    receipt.event_id !== event.id ||
-                    receipt.accepted !== true
-                  )
-                    throw new Error(
-                      "Sidebar preference publication was not accepted",
-                    );
-                };
-                const result = await mutate(
-                  intent,
-                  key,
-                  readHead,
-                  publishEvent,
-                  legacy,
-                );
-                return coordinate === WORKSPACE_FILTER_COORDINATE
-                  ? {
-                      groups: result.filters,
-                      activeWindowSeconds: result.activeWindowSeconds,
-                    }
-                  : sorting
-                    ? { groups: result }
-                    : result;
-              });
-            sidebarMutations.set(relay, mutation);
-            try {
-              return json(res, 200, await mutation);
-            } catch (error) {
-              if (error instanceof ApiPaused)
-                return json(res, 429, {
-                  error: error.message,
-                  sent: false,
-                  paused: true,
-                  retryAfterMs: error.retryAfterMs,
-                });
-              return json(res, 502, {
-                error:
-                  error instanceof Error
-                    ? error.message
-                    : `Sidebar preference failed`,
-              });
-            } finally {
-              res.off("close", close);
-              if (sidebarMutations.get(relay) === mutation)
-                sidebarMutations.delete(relay);
             }
           }
           if (route === "/api/relay/archive" && req.method === "POST") {
@@ -2154,21 +1900,19 @@ export function relayBrokerPlugin({
               projectGit: true,
               attachmentUploads: true,
               sidebarPreferences: true,
-              sidebarWorkspaceMigration: true,
-              sidebarSortWrites: true,
-              sidebarFilterWrites: true,
               channelActivity: true,
-              sidebarMuteWrites: true,
               channelKit: true,
               channelIdentity: currentAuthority.channelIdentity,
+              membershipAuthority: currentAuthority.membershipAuthority,
               directMessageAgents: currentAuthority.directMessageAgents,
+              groups: currentAuthority.groups,
+              mentionableGroups: currentAuthority.mentionableGroups,
               readState: true,
               activityApi: currentAuthority.activityApi === true,
-              sidebarPreferenceWrites: true,
-              sidebarSectionRemoval: true,
-              sidebarSectionOrder: true,
-              sidebarSectionRename: true,
-              sidebarStarWrites: true,
+              activityCarryState: currentAuthority.activityCarryState === true,
+              activityFollowSync: currentAuthority.activityFollowSync === true,
+              activityReadStateSignal:
+                currentAuthority.activityReadStateSignal === true,
               agentLibrary: true,
               agentLogProof: true,
               gitAuthorization: true,
@@ -2927,17 +2671,25 @@ export function relayBrokerPlugin({
               signal: mediaDeadline,
             };
             let upstream = await fetchUpstream(target, init);
-            // Relays before WebP thumbnails, and images uploaded before them,
-            // have only the `.thumb.jpg` that every relay writes.
-            if (
-              upstream.status === 404 &&
-              target.pathname.endsWith(".thumb.webp")
+            // A ranged read is of a video, which has no built variant. Only a
+            // build sends Retry-After; other 503s (auth or storage outages)
+            // answer at once.
+            const variant = !range && builtVariant(target.pathname);
+            const building = () =>
+              upstream.status === 503 && upstream.headers.has("retry-after");
+            for (
+              let retry = 0;
+              variant && building() && retry < BUSY_RETRIES;
+              retry++
             ) {
               await upstream.body?.cancel();
-              upstream = await fetchUpstream(
-                new URL(target.href.replace(/\.thumb\.webp$/, ".thumb.jpg")),
-                init,
-              );
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+              upstream = await fetchUpstream(target, init);
+            }
+            const fallback = upstream.status === 404 && variantFallback(target);
+            if (fallback) {
+              await upstream.body?.cancel();
+              upstream = await fetchUpstream(fallback, init);
             }
             stats.media++;
             if (!upstream.ok) {
@@ -3070,6 +2822,7 @@ export function relayBrokerPlugin({
                   CANVAS_MAX_EVENT_BYTES,
                   ARTIFACT_MAX_FRAME_BYTES,
                   SCHEDULE_MAX_EVENT_BYTES,
+                  SIDEBAR_EVENT_BYTES,
                 )
               : 65536;
           const uploadDeadline = memory
@@ -3113,7 +2866,10 @@ export function relayBrokerPlugin({
                       ? ARTIFACT_MAX_FRAME_BYTES
                       : filters?.kind === SCHEDULE_KIND
                         ? SCHEDULE_MAX_EVENT_BYTES
-                        : 0)
+                        : route === "/api/relay/publish" &&
+                            isSidebarEvent(filters)
+                          ? SIDEBAR_EVENT_BYTES
+                          : 0)
             )
           )
             return json(res, 413, { error: "Filter body too large" });
@@ -3597,6 +3353,7 @@ export function relayBrokerPlugin({
             route === "/api/relay/identity-archive-sign" ||
             route === "/api/relay/identity-archive-publish";
           let artifactFrameBytes;
+          let sidebarHttpPublish = false;
           const signing =
             route === "/api/relay/sign" ||
             route === "/api/relay/channel-details-sign" ||
@@ -3690,21 +3447,30 @@ export function relayBrokerPlugin({
                 });
             } else if (filters?.kind === 30078 || filters?.kind === 40100) {
               try {
-                if (
-                  !Number.isInteger(filters.created_at) ||
-                  Math.abs(filters.created_at - Date.now() / 1000) > 15 * 60
-                )
-                  throw new Error("Expired operation");
-                if (filters.kind === 30078)
-                  admitChannelKit(filters, key, relay);
-                else if (
-                  !validCanvas(filters) ||
-                  (!signing && !canvasEventFits(filters))
-                )
-                  throw new Error("Invalid Canvas");
+                if (filters.kind === 30078 && isSidebarEvent(filters)) {
+                  if (signing) throw new Error("Use sidebar-sign");
+                  sidebarHttpPublish =
+                    admitSidebar(filters, key) !== "channel-mutes";
+                } else {
+                  if (
+                    !Number.isInteger(filters.created_at) ||
+                    Math.abs(filters.created_at - Date.now() / 1000) > 15 * 60
+                  )
+                    throw new Error("Expired operation");
+                  if (filters.kind === 30078)
+                    admitChannelKit(filters, key, relay);
+                  else if (
+                    !validCanvas(filters) ||
+                    (!signing && !canvasEventFits(filters))
+                  )
+                    throw new Error("Invalid Canvas");
+                }
               } catch {
                 return json(res, 400, {
-                  error: "Channel recipe or Canvas rejected",
+                  error:
+                    filters?.kind === 30078 && isSidebarEvent(filters)
+                      ? "Sidebar preference rejected"
+                      : "Channel recipe or Canvas rejected",
                   sent: false,
                 });
               }
@@ -3764,11 +3530,7 @@ export function relayBrokerPlugin({
               try {
                 currentAuthority = await refreshAuthority(relay, cancel.signal);
               } catch (error) {
-                if (
-                  cancel.signal.aborted ||
-                  error instanceof ApiPaused ||
-                  error instanceof ApiCapacity
-                )
+                if (cancel.signal.aborted || error instanceof ApiPaused)
                   throw error;
                 return json(res, 502, {
                   error: "Send later discovery failed",
@@ -3889,7 +3651,7 @@ export function relayBrokerPlugin({
             )
           )
             return json(res, 400, { error: "Read filter rejected" });
-          if (publishing || readPublishing) {
+          if ((publishing && !sidebarHttpPublish) || readPublishing) {
             const stream = streams.get(req.headers["x-buzz-live-id"]);
             // This route has already validated the signed event. Do not log its
             // content, tags, signature, or the browser's private stream handle.
@@ -3959,10 +3721,7 @@ export function relayBrokerPlugin({
             }
           }
           if (route === "/api/relay/query")
-            if (log.level >= 5)
-              log.debug(
-                `query ${req.headers["x-buzz-read-priority"] === "background" ? "background" : "foreground"} ${filterSummary(filters)}`,
-              );
+            if (log.level >= 5) log.debug(`query ${filterSummary(filters)}`);
           const gifSearchPath = gifs ? await getGifSearchPath(relay) : null;
           if (gifs && !gifSearchPath)
             return json(res, 404, { error: "GIF search is unavailable" });
@@ -3973,7 +3732,11 @@ export function relayBrokerPlugin({
               ? gifSearchPath
               : profileSearch
                 ? "/profiles/search"
-                : profile || directMessage || member || leave
+                : profile ||
+                    directMessage ||
+                    member ||
+                    leave ||
+                    sidebarHttpPublish
                   ? "/events"
                   : claim
                     ? "/api/invites/claim"
@@ -3995,12 +3758,6 @@ export function relayBrokerPlugin({
             }
             presenceFlight = true;
           }
-          if (!presence && (inflight.get(relay) ?? 0) >= MAX_INFLIGHT)
-            return json(res, 429, {
-              error: "Query concurrency limit",
-              sent: false,
-            });
-          if (!presence) inflight.set(relay, (inflight.get(relay) ?? 0) + 1);
           try {
             const body =
               workflowPath || invitePath ? undefined : JSON.stringify(filters);
@@ -4064,19 +3821,12 @@ export function relayBrokerPlugin({
                 return response;
               });
             };
-            response = presence
-              ? await request()
-              : await admittedRelayRequest(
-                  lane,
-                  request,
-                  requestSignal,
-                  channelActivity ||
-                    ((route === "/api/relay/query" || profileSearch) &&
-                      req.headers["x-buzz-read-priority"] === "background")
-                    ? "background"
-                    : "foreground",
-                  refusal,
-                );
+            response = await admittedApiRequest(
+              lane,
+              request,
+              requestSignal,
+              refusal,
+            );
             const text = memory
               ? await memoryResponseText(response)
               : presence
@@ -4116,8 +3866,6 @@ export function relayBrokerPlugin({
               // Admission already bounded the body and kept only an allowed refusal.
               const reason = refusal?.(body);
               if (reason) failure = { ...failure, error: reason };
-              if (presence && failure.quota === "api")
-                lane.pause(failure.retryAfterMs);
               return json(res, response.status, failure);
             }
             if (directMessage) {
@@ -4169,10 +3917,6 @@ export function relayBrokerPlugin({
             if (presence) {
               presenceFlight = false;
               releasePresence();
-            } else {
-              const left = inflight.get(relay) - 1;
-              if (left) inflight.set(relay, left);
-              else inflight.delete(relay);
             }
           }
         } catch (error) {
@@ -4184,11 +3928,6 @@ export function relayBrokerPlugin({
               sent: false,
               paused: true,
               retryAfterMs: error.retryAfterMs,
-            });
-          if (error instanceof ApiCapacity && !res.headersSent)
-            return json(res, 429, {
-              error: "Query concurrency limit",
-              sent: false,
             });
           log.error(
             `Request failed: ${req.method} ${httpLabel(url.pathname)}: ${failureSummary(error)}`,

@@ -1,10 +1,15 @@
 import { openChannelDetails } from "./channel-details.mjs";
 import {
   closeMenus,
+  isSidebarHeadQuery,
+  isSidebarPublish,
+  isSidebarSign,
   moreActionsButton,
   openMenu,
   openPage,
+  routeSidebarSign,
   selectCommunity,
+  waitForSidebarSave,
 } from "./navigation.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
@@ -22,7 +27,7 @@ async function openMove(page, row, channelName = "Beta") {
   await row.focus();
   await page.keyboard.press("Shift+F10");
   const parent = page.getByRole("menuitem", {
-    name: "Move to…",
+    name: "Move to",
     exact: true,
   });
   await expect(parent).toBeVisible();
@@ -82,27 +87,37 @@ async function pull(page, row, section) {
     current.y + current.height / 2,
   );
 }
-// No saving UI is a completion signal: wait for the final confirmed Star command
-// of each move (including no-op Star writes), not merely relay publication.
+// No saving UI is a completion signal: wait for the final confirmed Star step
+// of each move (including no-op Star reads), not merely relay publication.
+// A no-op Star write issues 1 strong single-coordinate `channel-stars` query;
+// a published Star write issues 2 (head + confirmation) plus 1 publish;
+// a failed Star sign issues 1 query plus 1 non-ok `/sidebar-sign`.
 const confirmations = new WeakMap();
 test.beforeEach(async ({ page }) => {
-  const state = { completed: 0, expected: 0 };
+  const state = { queries: 0, published: 0, failedSigns: 0, expected: 0 };
   confirmations.set(page, state);
   page.on("requestfinished", async (request) => {
-    if (
-      new URL(request.url()).pathname.endsWith("/sidebar-star") &&
-      (await request.response())?.ok()
-    )
-      state.completed++;
+    const starQuery = isSidebarHeadQuery(request, "channel-stars");
+    const starPublish =
+      !starQuery && isSidebarPublish(request, "channel-stars");
+    const starSign =
+      !starQuery && !starPublish && isSidebarSign(request, "channel-stars");
+    if (!starQuery && !starPublish && !starSign) return;
+    const response = await request.response().catch(() => null);
+    if (starQuery && response?.ok()) state.queries++;
+    else if (starPublish && response?.ok()) state.published++;
+    else if (starSign && !response?.ok()) state.failedSigns++;
   });
 });
 async function saved(page, app, publications, moves = 1) {
   const state = confirmations.get(page);
   state.expected += moves;
-  await expect.poll(() => state.completed).toBe(state.expected);
   await expect
     .poll(() => app.report.sidebarPublications?.length ?? 0)
     .toBe(publications);
+  await expect
+    .poll(() => state.queries - state.published - state.failedSigns)
+    .toBe(state.expected);
   await expect(
     page.getByText("Saving sidebar changes…", { exact: true }),
   ).toHaveCount(0);
@@ -121,7 +136,9 @@ test("an existing unified layout remains writable during a legacy read failure",
 }) => {
   await open(page, app);
   await openMove(page, rowIn(page, "group:work"));
-  await page.getByRole("menuitemradio", { name: "Team", exact: true }).click();
+  await page
+    .getByRole("menuitem", { name: "Remove from Work", exact: true })
+    .click();
   await saved(page, app, 1);
   let rejected = 0;
   await page.route("**/api/relay/primary/query", (route) => {
@@ -177,7 +194,7 @@ test("a failed first legacy read keeps verified preferences and disables only wo
   await expect(rowIn(page, "group:work")).toBeVisible();
   const move = await openMove(page, rowIn(page, "group:work"));
   await expect(
-    move.getByRole("menuitemradio", { name: "Team", exact: true }),
+    move.getByRole("menuitem", { name: "Remove from Work", exact: true }),
   ).toBeDisabled();
   await move
     .getByRole("menuitemradio", { name: "Favorites", exact: true })
@@ -197,7 +214,9 @@ test("a failed first legacy read keeps verified preferences and disables only wo
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(page.getByText("Some workspaces couldn’t load")).toHaveCount(0);
   await openMove(page, rowIn(page, "group:work"));
-  await page.getByRole("menuitemradio", { name: "Team", exact: true }).click();
+  await page
+    .getByRole("menuitem", { name: "Remove from Work", exact: true })
+    .click();
   await saved(page, app, 3);
   await expect(rowIn(page, "channels")).toBeVisible();
 });
@@ -214,12 +233,12 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   await beta.click({ button: "right" });
   const actions = page.getByRole("menu", { name: "Actions for Beta" });
   await expect(
-    actions.getByRole("menuitem", { name: "Move to…", exact: true }),
+    actions.getByRole("menuitem", { name: "Move to", exact: true }),
   ).toBeVisible();
   await expect(
     actions.getByRole("menuitem", { name: "Mute", exact: true }),
   ).toBeVisible();
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).focus();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).focus();
   await page.keyboard.press("ArrowRight");
   const menu = page.getByRole("menu", {
     name: "Move Beta to workspace",
@@ -231,7 +250,7 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   ).toBeFocused();
   await page.keyboard.press("ArrowLeft");
   await expect(
-    page.getByRole("menuitem", { name: "Move to…", exact: true }),
+    page.getByRole("menuitem", { name: "Move to", exact: true }),
   ).toBeFocused();
   await expect(menu).toHaveCount(0);
   await page.keyboard.press("ArrowRight");
@@ -255,10 +274,6 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   await expect(menu.getByRole("menuitemradio", { name: "Work" })).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(
-    menu.getByRole("menuitemradio", { name: "Team", exact: true }),
-  ).toBeFocused();
-  await page.keyboard.press("ArrowDown");
-  await expect(
     menu.getByRole("menuitem", { name: "Create new…" }),
   ).toBeFocused();
   await page.keyboard.press("ArrowDown");
@@ -280,26 +295,32 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   await page.reload();
   await expect(beta).toBeVisible();
 
-  // Clicking the checked group is the same remove intent, including rollback.
+  // Remove from rolls back a failed save and keeps retry available.
   await openMove(page, beta);
-  const selected = menu.getByRole("menuitemradio", {
-    name: "Work",
+  await expect(
+    menu.getByRole("menuitemradio", { name: "Work", exact: true }),
+  ).toHaveAttribute("aria-checked", "true");
+  const selected = menu.getByRole("menuitem", {
+    name: "Remove from Work",
     exact: true,
   });
-  await expect(selected).toHaveAttribute("aria-checked", "true");
   const held = gate(),
     started = gate();
-  await page.route("**/sidebar-assignment", async (route) => {
-    started.resolve();
-    await held.promise;
-    app.report.sidebarAssignmentFailures ??= [];
-    app.report.sidebarAssignmentFailures.push(route.request().url());
-    await route.fulfill({
-      status: 502,
-      contentType: "application/json",
-      body: JSON.stringify({ error: "Group removal failed; retry" }),
-    });
-  });
+  const stopAssignment = await routeSidebarSign(
+    page,
+    "channel-workspaces",
+    async (route) => {
+      started.resolve();
+      await held.promise;
+      app.report.sidebarAssignmentFailures ??= [];
+      app.report.sidebarAssignmentFailures.push(route.request().url());
+      await route.fulfill({
+        status: 502,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Group removal failed; retry" }),
+      });
+    },
+  );
   try {
     await selected.click();
     await expect(rowIn(page, "channels")).toBeFocused();
@@ -319,7 +340,7 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   await expect(error).toContainText("Relay request failed (502)");
   await expect(beta).toBeVisible();
   await expect(rowIn(page, "channels")).toHaveCount(0);
-  await page.unroute("**/sidebar-assignment");
+  await stopAssignment();
   await error.getByRole("button", { name: "Retry move" }).click();
   await expect(rowIn(page, "channels")).toBeFocused();
   await expect(error).toHaveCount(0);
@@ -347,11 +368,15 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   };
   const sortHeld = gate(),
     sortStarted = gate();
-  await page.route("**/sidebar-sort", async (route) => {
-    sortStarted.resolve();
-    await sortHeld.promise;
-    await route.continue();
-  });
+  const stopSort = await routeSidebarSign(
+    page,
+    "channel-workspace-sort",
+    async (route) => {
+      sortStarted.resolve();
+      await sortHeld.promise;
+      await route.continue();
+    },
+  );
   let sorted, moved;
   try {
     const sortMenu = await openSort();
@@ -373,8 +398,8 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
   } finally {
     // Both writes are held behind the sort gate. Start their response waits
     // immediately before release, not before the pending UI interactions.
-    sorted = page.waitForResponse("**/sidebar-sort");
-    moved = page.waitForResponse("**/sidebar-star");
+    sorted = waitForSidebarSave(page, "channel-workspace-sort");
+    moved = waitForSidebarSave(page, "channel-workspaces");
     sortHeld.resolve();
   }
   for (const response of [await sorted, await moved]) {
@@ -386,7 +411,7 @@ test("row menu moves and removes a channel optimistically, retaining keyboard na
       ({ coordinate }) => coordinate === "channel-workspace-sort",
     ).blob.groups,
   ).toEqual({ channels: "recent" });
-  await page.unroute("**/sidebar-sort");
+  await stopSort();
   await page.reload();
   await expect(beta).toBeVisible();
   const restoredSort = await openSort();
@@ -442,15 +467,19 @@ test("dragging a channel between a group and Channels saves, reloads, and rolls 
   await expect(beta).toBeVisible();
   expect(app.report.sidebarPublications).toHaveLength(2);
 
-  await page.route("**/sidebar-assignment", async (route) => {
-    app.report.sidebarAssignmentFailures ??= [];
-    app.report.sidebarAssignmentFailures.push(route.request().url());
-    await route.fulfill({
-      status: 502,
-      contentType: "application/json",
-      body: JSON.stringify({ error: "Group removal failed; retry" }),
-    });
-  });
+  const stopDragFailure = await routeSidebarSign(
+    page,
+    "channel-workspaces",
+    async (route) => {
+      app.report.sidebarAssignmentFailures ??= [];
+      app.report.sidebarAssignmentFailures.push(route.request().url());
+      await route.fulfill({
+        status: 502,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Group removal failed; retry" }),
+      });
+    },
+  );
   await drag(beta, "channels");
   const error = page
     .getByRole("alert")
@@ -458,7 +487,7 @@ test("dragging a channel between a group and Channels saves, reloads, and rolls 
   await expect(error).toContainText("Relay request failed (502)");
   await expect(beta).toBeVisible();
   await expect(ungrouped).toHaveCount(0);
-  await page.unroute("**/sidebar-assignment");
+  await stopDragFailure();
   await error.getByRole("button", { name: "Retry move" }).click();
   await expect(ungrouped).toBeFocused();
   await saved(page, app, 3);
@@ -573,17 +602,21 @@ test("a rejected drag into collapsed Starred rolls back and retries the same mov
   await page.locator('[data-sidebar-section="starred"] summary').click();
   const held = gate(),
     started = gate();
-  await page.route("**/sidebar-star", async (route) => {
-    started.resolve();
-    await held.promise;
-    app.report.sidebarStarFailures ??= [];
-    app.report.sidebarStarFailures.push(route.request().url());
-    await route.fulfill({
-      status: 502,
-      contentType: "application/json",
-      body: JSON.stringify({ error: "Star save failed; retry" }),
-    });
-  });
+  const stopStar = await routeSidebarSign(
+    page,
+    "channel-stars",
+    async (route) => {
+      started.resolve();
+      await held.promise;
+      app.report.sidebarStarFailures ??= [];
+      app.report.sidebarStarFailures.push(route.request().url());
+      await route.fulfill({
+        status: 502,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Star save failed; retry" }),
+      });
+    },
+  );
   try {
     await pull(page, beta, "starred");
     await expect(
@@ -603,7 +636,7 @@ test("a rejected drag into collapsed Starred rolls back and retries the same mov
   await expect(beta).toBeVisible();
   await expect(starred).toHaveCount(0);
   expect(app.report.sidebarPublications ?? []).toHaveLength(0);
-  await page.unroute("**/sidebar-star");
+  await stopStar();
   await error.getByRole("button", { name: "Retry move" }).click();
   await expect(starred).toBeFocused();
   await saved(page, app, 1);
@@ -612,10 +645,10 @@ test("a rejected drag into collapsed Starred rolls back and retries the same mov
   await expect(beta).toHaveCount(0);
 });
 
-test("optimistic Star moves close the menu before the write, roll back with visible retry, and remove to Channels after reload", async ({
+test("optimistic Star moves close the menu before the write, roll back with visible retry, and return to their workspace after reload", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -635,32 +668,32 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   expect(bounds.y).toBeGreaterThanOrEqual(0);
   expect(bounds.x + bounds.width).toBeLessThanOrEqual(viewport.width);
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(viewport.height);
-  await page.screenshot({
-    path: testInfo.outputPath("move-channel-menu.png"),
-    clip: { x: 10, y: 50, width: 470, height: 470 },
-  });
   await page.keyboard.press("ArrowLeft");
   await expect(
-    page.getByRole("menuitem", { name: "Move to…", exact: true }),
+    page.getByRole("menuitem", { name: "Move to", exact: true }),
   ).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(beta).toBeFocused();
   await page.keyboard.press("ContextMenu");
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).focus();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).focus();
   await page.keyboard.press("ArrowRight");
   const held = gate(),
     started = gate();
-  await page.route("**/sidebar-star", async (route) => {
-    started.resolve();
-    await held.promise;
-    app.report.sidebarStarFailures ??= [];
-    app.report.sidebarStarFailures.push(route.request().url());
-    await route.fulfill({
-      status: 502,
-      contentType: "application/json",
-      body: JSON.stringify({ error: "Star save failed; retry" }),
-    });
-  });
+  const stopStar = await routeSidebarSign(
+    page,
+    "channel-stars",
+    async (route) => {
+      started.resolve();
+      await held.promise;
+      app.report.sidebarStarFailures ??= [];
+      app.report.sidebarStarFailures.push(route.request().url());
+      await route.fulfill({
+        status: 502,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Star save failed; retry" }),
+      });
+    },
+  );
   try {
     await menu
       .getByRole("menuitemradio", { name: "Favorites", exact: true })
@@ -680,7 +713,7 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   await expect(error).toContainText("Relay request failed (502)");
   await expect(beta).toBeVisible();
   await expect(starred).toHaveCount(0);
-  await page.unroute("**/sidebar-star");
+  await stopStar();
   // Failures live in the session, not in a menu or mounted Messages page.
   await openPage(page, "Workflows");
   await openPage(page, "Messages");
@@ -689,44 +722,30 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   await expect(error).toHaveCount(0);
   await saved(page, app, 1);
   await openMove(page, starred);
+  // Leaving Favorites returns Beta to the workspace it was filed in.
   await menu
     .getByRole("menuitem", { name: "Remove from Favorites", exact: true })
     .click();
-  await expect(rowIn(page, "channels")).toBeFocused();
-  await saved(page, app, 3);
-  expect(
-    app.report.sidebarPublications.slice(1).map(({ coordinate }) => coordinate),
-  ).toEqual(["channel-workspaces", "channel-stars"]);
-  await page.reload();
-  await expect(
-    page.locator('[data-sidebar-section="starred"] [data-channel-id="alpha"]'),
-  ).toBeVisible();
-  await expect(rowIn(page, "channels")).toBeVisible();
-  await expect(beta).toHaveCount(0);
-  await openMove(page, rowIn(page, "channels"));
-  await menu
-    .getByRole("menuitemradio", { name: "Favorites", exact: true })
-    .click();
-  await expect(starred).toBeFocused();
-  await saved(page, app, 4);
-  await openMove(page, starred);
-  await menu.getByRole("menuitemradio", { name: "Work", exact: true }).click();
   await expect(beta).toBeFocused();
-  await saved(page, app, 6);
-  expect(app.report.sidebarPublications.at(-2)).toMatchObject({
-    coordinate: "channel-workspaces",
-    blob: { assignments: { beta: "work" } },
-  });
+  // Beta is still filed in Work, so only the star changes.
+  await saved(page, app, 2);
   expect(app.report.sidebarPublications.at(-1)).toMatchObject({
     coordinate: "channel-stars",
     blob: { channels: { beta: { starred: false } } },
   });
+  await page.reload();
+  await expect(
+    page.locator('[data-sidebar-section="starred"] [data-channel-id="alpha"]'),
+  ).toBeVisible();
+  await expect(beta).toBeVisible();
+  await expect(starred).toHaveCount(0);
   await openMove(page, beta);
   await menu
     .getByRole("menuitemradio", { name: "Favorites", exact: true })
     .click();
   await expect(starred).toBeFocused();
-  await saved(page, app, 7);
+  await saved(page, app, 3);
+  // Choosing the place a chat already is changes nothing.
   await openMove(page, starred);
   const selected = menu.getByRole("menuitemradio", {
     name: "Favorites",
@@ -735,24 +754,9 @@ test("optimistic Star moves close the menu before the write, roll back with visi
   await expect(selected).toHaveAttribute("aria-checked", "true");
   await selected.focus();
   await page.keyboard.press("Enter");
-  await expect(rowIn(page, "channels")).toBeFocused();
-  await expect(menu).toHaveCount(0);
-  await expect(starred).toHaveCount(0);
-  await saved(page, app, 9);
-  expect(app.report.sidebarPublications.at(-2)).toMatchObject({
-    coordinate: "channel-workspaces",
-    blob: { assignments: {} },
-  });
-  expect(app.report.sidebarPublications.at(-1)).toMatchObject({
-    coordinate: "channel-stars",
-    blob: { channels: { beta: { starred: false } } },
-  });
-  await page.reload();
-  await expect(rowIn(page, "channels")).toBeVisible();
-  await expect(sidebar(page).locator('[data-channel-id="beta"]')).toHaveCount(
-    1,
-  );
-  await expect(beta).toHaveCount(0); // Never restore the remembered Work assignment.
+  await page.keyboard.press("Escape");
+  await expect(starred).toBeVisible();
+  expect(app.report.sidebarPublications).toHaveLength(3);
 });
 
 // Native keyboard activation and focus after disclosure/roster changes need a browser.
@@ -765,7 +769,7 @@ test("dismissing a failed move restores keyboard focus to its placement or a sur
   const error = page
     .getByRole("alert")
     .filter({ hasText: "Couldn’t save the move" });
-  await page.route("**/sidebar-star", async (route) => {
+  await routeSidebarSign(page, "channel-stars", async (route) => {
     app.report.sidebarStarFailures ??= [];
     app.report.sidebarStarFailures.push(route.request().url());
     await route.fulfill({
@@ -824,7 +828,7 @@ test("dismissing a failed move restores keyboard focus to its placement or a sur
 test("Create new supports cancel, moves before publication, and retries the same section after partial failure", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -866,23 +870,30 @@ test("Create new supports cancel, moves before publication, and retries the same
   await page.getByRole("menuitem", { name: "Create new…" }).click();
   await expect(field).toBeFocused();
   await field.fill("Launch");
-  await dialog.screenshot({ path: testInfo.outputPath("create-section.png") });
   const held = gate(),
     started = gate();
-  await page.route("**/sidebar-assignment", async (route) => {
-    started.resolve();
-    await held.promise;
-    await route.continue();
-  });
-  await page.route("**/sidebar-star", async (route) => {
-    app.report.sidebarStarFailures ??= [];
-    app.report.sidebarStarFailures.push(route.request().url());
-    await route.fulfill({
-      status: 502,
-      contentType: "application/json",
-      body: JSON.stringify({ error: "Star save failed; retry" }),
-    });
-  });
+  const stopAssignment = await routeSidebarSign(
+    page,
+    "channel-workspaces",
+    async (route) => {
+      started.resolve();
+      await held.promise;
+      await route.continue();
+    },
+  );
+  const stopStar = await routeSidebarSign(
+    page,
+    "channel-stars",
+    async (route) => {
+      app.report.sidebarStarFailures ??= [];
+      app.report.sidebarStarFailures.push(route.request().url());
+      await route.fulfill({
+        status: 502,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Star save failed; retry" }),
+      });
+    },
+  );
   let sectionId;
   try {
     await dialog.getByRole("button", { name: "Create and move" }).click();
@@ -910,8 +921,8 @@ test("Create new supports cancel, moves before publication, and retries the same
   await expect(field).toHaveAttribute("readonly", "");
   await expect(rowIn(page, "starred")).toBeVisible();
   await expect(rowIn(page, `group:${sectionId}`)).toHaveCount(0);
-  await page.unroute("**/sidebar-star");
-  await page.unroute("**/sidebar-assignment");
+  await stopStar();
+  await stopAssignment();
   await dialog.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   const destination = rowIn(page, `group:${sectionId}`);
@@ -927,19 +938,20 @@ test("Create new supports cancel, moves before publication, and retries the same
   await expect(sidebar(page).locator('[data-channel-id="beta"]')).toHaveCount(
     1,
   );
-  await sidebar(page).screenshot({
-    path: testInfo.outputPath("created-section-reloaded.png"),
-  });
 
   // A saved workspace row can create another workspace directly. Its
   // optimistic move appears while the modal waits for confirmation.
   const nextHeld = gate(),
     nextStarted = gate();
-  await page.route("**/sidebar-assignment", async (route) => {
-    nextStarted.resolve();
-    await nextHeld.promise;
-    await route.continue();
-  });
+  const stopNextAssignment = await routeSidebarSign(
+    page,
+    "channel-workspaces",
+    async (route) => {
+      nextStarted.resolve();
+      await nextHeld.promise;
+      await route.continue();
+    },
+  );
   let followup;
   try {
     await openMove(page, destination);
@@ -965,7 +977,7 @@ test("Create new supports cancel, moves before publication, and retries the same
   await expect(dialog).toHaveCount(0);
   await expect(followup).toBeFocused();
   await saved(page, app, 4);
-  await page.unroute("**/sidebar-assignment");
+  await stopNextAssignment();
   const back = await openMove(page, followup);
   await back.getByRole("menuitemradio", { name: "Work", exact: true }).click();
   await expect(beta).toBeFocused();
@@ -1020,7 +1032,7 @@ test("Create new retains its draft when preferences fail before submission and r
       body: JSON.stringify({ error: "Preferences unavailable" }),
     });
   };
-  await page.route("**/sidebar-preferences", failLegacy);
+  await page.route("**/sidebar-decode", failLegacy);
   try {
     await page
       .getByRole("button", { name: "Refresh groups and stars", exact: true })
@@ -1037,7 +1049,7 @@ test("Create new retains its draft when preferences fail before submission and r
     await expect(field).toHaveValue("Retained launch");
     const failed = page.waitForResponse(
       (r) =>
-        new URL(r.url()).pathname.endsWith("/sidebar-preferences") &&
+        new URL(r.url()).pathname.endsWith("/sidebar-decode") &&
         r.status() === 502,
     );
     held.resolve();
@@ -1066,7 +1078,7 @@ test("Create new retains its draft when preferences fail before submission and r
     status = 403;
     const retryFailed = page.waitForResponse(
       (response) =>
-        new URL(response.url()).pathname.endsWith("/sidebar-preferences") &&
+        new URL(response.url()).pathname.endsWith("/sidebar-decode") &&
         response.status() === 403,
     );
     await dialog
@@ -1077,7 +1089,7 @@ test("Create new retains its draft when preferences fail before submission and r
       dialog.getByRole("button", { name: "Retry preferences", exact: true }),
     ).toBeEnabled();
     await expect(field).toHaveValue("Retained launch");
-    await page.unroute("**/sidebar-preferences", failLegacy);
+    await page.unroute("**/sidebar-decode", failLegacy);
     // The modal covers the recovery notice, so it keeps its own Retry.
     await dialog
       .getByRole("button", { name: "Retry preferences", exact: true })
@@ -1111,7 +1123,7 @@ test("Create new retains its draft when preferences fail before submission and r
     ).toEqual([]);
   } finally {
     held.resolve();
-    await page.unroute("**/sidebar-preferences", failLegacy);
+    await page.unroute("**/sidebar-decode", failLegacy);
   }
 });
 
@@ -1131,7 +1143,7 @@ scrollTest(
     // the same predicate, so a changed decoder URL fails here instead of
     // leaving the hold matching nothing.
     const primaryDecoder = (url) =>
-      url.pathname.endsWith("/primary/sidebar-preferences");
+      url.pathname.endsWith("/primary/sidebar-decode");
     let startupDecodes = 0;
     const countStartup = (request) => {
       if (primaryDecoder(new URL(request.url()))) startupDecodes++;

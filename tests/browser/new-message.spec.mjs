@@ -28,6 +28,7 @@ const test = base.extend({
   diagnostics: [false, { scope: "worker" }],
   installOnlyRecommendations: [[], { scope: "worker" }],
   relayPolicy: [undefined, { scope: "worker" }],
+  publisherCatalog: [null, { scope: "worker" }],
   compiledApp: [buildApp, { scope: "worker" }],
   directorySize: [35, { option: true }],
   app: async ({ compiledApp, page, context, directorySize }, use) => {
@@ -350,7 +351,7 @@ async function open(page, app) {
 test("empty compose, keyboard selection, pagination, removal effects, retry, then confirmed normal timeline", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   app.holdPeople();
   app.holdBackground();
@@ -378,7 +379,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
       ),
     )
     .toContain("peopleShimmer");
-  await page.screenshot({ path: info.outputPath("new-message-loading.png") });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await expect
     .poll(() =>
@@ -455,7 +455,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
     await expect(tool).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   }
   await expect(page.locator("[data-message-id]")).toHaveCount(0);
-  await page.screenshot({ path: info.outputPath("new-message-empty.png") });
   const loadedPeople = await page
     .getByRole("option")
     .evaluateAll((rows) =>
@@ -548,9 +547,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   await expect
     .poll(() => picker.evaluate((element) => element.scrollHeight))
     .toBe(336);
-  await page.screenshot({
-    path: info.outputPath("new-message-short-results.png"),
-  });
   await input.fill("Person");
   await expect(page.getByRole("option").first()).toHaveAttribute(
     "aria-setsize",
@@ -574,9 +570,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   await expect
     .poll(() => picker.evaluate((element) => element.clientHeight))
     .toBe(48);
-  await page.screenshot({
-    path: info.outputPath("new-message-one-result.png"),
-  });
   // The reopened picker searches the relay again behind the local match.
   await expect
     .poll(() => app.reads.filter((filter) => filter.search).length)
@@ -591,9 +584,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
     page.getByRole("button", { name: "Remove Avery Chen" }),
   ).toBeVisible();
   await page.getByRole("option", { name: "Person 03", exact: true }).click();
-  await page.screenshot({
-    path: info.outputPath("new-message-recipients.png"),
-  });
   // Record the short-lived effect before input. The browser can complete its
   // entire animation while Playwright is waiting for the audio assertion.
   const removal = await page.evaluateHandle(() => {
@@ -738,7 +728,6 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   await expect(
     page.getByRole("textbox", { name: "Message #Avery Chen" }),
   ).toBeVisible();
-  await page.screenshot({ path: info.outputPath("new-message-delivered.png") });
   // Give this DM a real above-bottom reading position. A short timeline masks
   // a lost setSent -> select handoff when New message resolves the selected DM.
   const dmInput = page.getByRole("textbox", { name: "Message #Avery Chen" });
@@ -1110,4 +1099,46 @@ test.describe("large recipient directory", () => {
       page.getByRole("button", { name: "Remove Person 500", exact: true }),
     ).toBeVisible();
   });
+});
+
+test("a To chip previews its person on hover and opens their profile over the page", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  await page.getByRole("option", { name: "Avery Chen", exact: true }).click();
+  const recipients = page.getByRole("combobox", { name: "Message recipients" });
+  // Choosing keeps the list open for the next person; resting on the new chip
+  // still shows who they are.
+  await expect(recipients).toHaveAttribute("aria-expanded", "true");
+  const chip = page.getByRole("button", { name: "Avery Chen", exact: true });
+  await chip.hover();
+  const preview = page.getByRole("dialog", {
+    name: "Avery Chen profile preview",
+  });
+  await expect(preview).toBeVisible();
+  await expect(recipients).toHaveAttribute("aria-expanded", "true");
+  // Below the chip, clear of the chips after it.
+  const chipBox = await chip.boundingBox();
+  const previewBox = await preview.boundingBox();
+  expect(previewBox.y).toBeGreaterThanOrEqual(chipBox.y + chipBox.height);
+  await chip.click();
+  const profile = page.getByRole("dialog", { name: "Profile", exact: true });
+  await expect(profile).toBeVisible();
+  await profile.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(profile).toHaveCount(0);
+  // The keyboard reaches the same profile from the To field.
+  await recipients.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(chip).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(profile).toBeVisible();
+  await profile.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(profile).toHaveCount(0);
+  // Still addressed to Avery: opening the profile chose nobody else.
+  await expect(
+    page.getByRole("textbox", { name: "Message Avery Chen", exact: true }),
+  ).toBeVisible();
+  expect(app.commands).toHaveLength(0);
+  expect(app.errors.unexplained()).toEqual([]);
 });

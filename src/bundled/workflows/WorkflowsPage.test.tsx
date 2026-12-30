@@ -16,6 +16,7 @@ import type { ChannelList } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import { createProfileDirectory } from "../../features/relay/profile-directory";
+import { createEmojiDirectory } from "../../features/relay/emoji-directory";
 import { keypair, profile, signed } from "../../features/relay/testing";
 import type { RelayEvent } from "../../features/relay/events";
 import { createAgentLibrary } from "../../features/agents/library";
@@ -44,7 +45,9 @@ function mount(
   initialYaml = fixtureYaml,
   owner = fixtureViewer,
   save = true,
-  identity: Partial<Pick<RelaySession, "profiles" | "names" | "media">> = {},
+  identity: Partial<
+    Pick<RelaySession, "profiles" | "names" | "media" | "emoji">
+  > = {},
 ) {
   const fixture = createWorkflowFixture(identity.profiles);
   fixture.definitions.update({
@@ -255,6 +258,74 @@ it("loads a remote owner picture through the session's media path, never the raw
     profiles.dispose();
   }
 });
+
+it.each([
+  [":stamp:", true],
+  [":Stamp:", false],
+  [":missing:", false],
+])(
+  "draws a custom reaction trigger %s as community emoji, never shortcode text",
+  async (emoji, drawn) => {
+    // Failed images are remembered by URL, so each case needs its own.
+    const url = `https://relay.test/${emoji}.png`;
+    const src = drawn ? `media:emoji:${url}` : undefined;
+    const emojiDirectory = createEmojiDirectory({
+      read: async () => [
+        signed(keypair(), {
+          kind: 30030,
+          created_at: 1,
+          content: "",
+          tags: [
+            ["d", "buzz:custom-emoji"],
+            ["emoji", "stamp", url],
+          ],
+        }),
+      ],
+    });
+    try {
+      mount(
+        fixtureYaml.replace(
+          "on: message_posted",
+          `on: reaction_added\n  emoji: "${emoji}"`,
+        ),
+        fixtureViewer,
+        true,
+        {
+          emoji: emojiDirectory.queries,
+          media: (url, size) => `media:${size}:${url}`,
+        },
+      );
+      const card = await screen.findByRole("button", {
+        name: /^Open Message helper:/,
+      });
+      await waitFor(() =>
+        expect(emojiDirectory.queries.snapshot().status).toBe("ready"),
+      );
+      expect(card.querySelector("img[alt^=':']")?.getAttribute("src")).toBe(
+        src,
+      );
+      fireEvent.click(card);
+      const detail = screen.getByRole("region", { name: "Workflow details" });
+      expect(detail.querySelector("img[alt^=':']")?.getAttribute("src")).toBe(
+        src,
+      );
+      // Hovering names the reaction, with or without artwork.
+      const namedOnHoverOnly = () => {
+        expect(screen.queryByText(emoji, { exact: false })).toBeNull();
+        for (const view of [card, detail])
+          expect(within(view).getByTitle(emoji)).toBeInTheDocument();
+      };
+      namedOnHoverOnly();
+      for (const image of screen.queryAllByAltText(emoji))
+        fireEvent.error(image);
+      expect(screen.queryByAltText(emoji)).toBeNull();
+      namedOnHoverOnly();
+    } finally {
+      cleanup();
+      emojiDirectory.dispose();
+    }
+  },
+);
 
 it.each(["{}", "malformed JSON"])(
   "uses an abbreviated public key for a nameless profile: %s",
@@ -602,6 +673,53 @@ it("keeps the editor mounted through exact readback beneath the one-time secret"
   expect(screen.getByRole("textbox", { name: "Workflow YAML" })).toHaveValue(
     fixtureYaml.replace("message_posted", "webhook"),
   );
+});
+
+it("shows the saved URL after Webhook ready closes, with the secret nowhere on the page", async () => {
+  const secret = "DISPOSABLE-ADDRESS-SECRET";
+  const hookUrl = `https://relay.example.test/hooks/${fixtureDefinition.id}`;
+  const fixture = mount();
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^Open Message helper:/ }),
+  );
+  fireEvent.click(detailPane().getByRole("button", { name: "Edit workflow" }));
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Workflow YAML" }), {
+    target: { value: fixtureYaml.replace("message_posted", "webhook") },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await act(async () => {
+    fixture.finish("succeeded", true, secret);
+  });
+  const ready = screen.getByRole("dialog", { name: "Webhook ready" });
+  // The YAML tab beneath already shows the address under its own test id.
+  expect(screen.getAllByTestId("webhook-url")).toEqual([
+    within(ready).getByTestId("webhook-url"),
+  ]);
+  expect(screen.getByTestId("webhook-address-url")).toHaveTextContent(hookUrl);
+  fireEvent.click(
+    within(ready).getByRole("button", { name: "Reveal webhook secret" }),
+  );
+  expect(within(ready).getByTestId("webhook-secret")).toHaveTextContent(secret);
+  fireEvent.click(within(ready).getByRole("button", { name: "Continue" }));
+  expect(screen.queryByRole("dialog", { name: "Webhook ready" })).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "Form" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Edit trigger: Webhook" }),
+  );
+  const settings = screen.getByRole("complementary", {
+    name: "Trigger settings",
+  });
+  expect(within(settings).getByTestId("webhook-address-url")).toHaveTextContent(
+    hookUrl,
+  );
+  expect(
+    within(settings).getByRole("button", { name: "Copy URL" }),
+  ).toBeEnabled();
+  expect(document.body.textContent).not.toContain(secret);
+  expect(screen.queryByTestId("webhook-secret")).toBeNull();
+  expect(fixture.calls.take).toBe(1);
 });
 
 it.each(["discard", "remove"])(

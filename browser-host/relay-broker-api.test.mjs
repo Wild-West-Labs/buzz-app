@@ -23,7 +23,7 @@ import {
   generateSecretKey,
 } from "nostr-tools";
 import { relayBrokerPlugin } from "./relay-broker.mjs";
-import { SIDEBAR_UPLOAD_SLOTS } from "./sidebar-preferences.mjs";
+import { SIDEBAR_UPLOAD_SLOTS } from "./sidebar-signing.mjs";
 import {
   createSignatureVerifierPool,
   verifySignatureClaims,
@@ -35,6 +35,7 @@ import {
 import { connectBrokerTransport } from "../src/features/relay/transport.ts";
 import { createOutbox, PublishRejected } from "../src/features/relay/outbox.ts";
 import { createRelaySession } from "../src/features/relay/session.ts";
+import { isRetryableRead } from "../src/features/relay/read-retry.ts";
 import { feedbackEvent } from "../src/features/relay/product-feedback.ts";
 import { archiveRequestTemplate } from "../src/features/relay/identity-archive-protocol.ts";
 import { docTemplate } from "../src/bundled/docs/model.ts";
@@ -136,13 +137,12 @@ async function harness(
     get(route, signal) {
       return fetch(`${base}/api/relay/${route}`, { signal });
     },
-    post(route, body, signal, priority) {
+    post(route, body, signal) {
       return fetch(`${base}/api/relay/${route}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           ...(live ? { "X-Buzz-Live-ID": live.identity() } : {}),
-          ...(priority ? { "X-Buzz-Read-Priority": priority } : {}),
         },
         body: JSON.stringify(body),
         signal,
@@ -158,9 +158,6 @@ async function harness(
 /** Native media URLs name one sha256 blob; the broker enforces the same shape. */
 const blob = "c".repeat(64);
 const filters = [{ kinds: [0], limit: 1 }];
-// Mirrors MAX_INFLIGHT in relay-broker.mjs (not exported).
-const MAX_INFLIGHT = 10;
-const QUEUED_LIMIT = 99;
 
 test("signs compact artifact reads as the viewer and returns summary data", async () => {
   const row = {
@@ -508,6 +505,33 @@ test("saved community presentation survives join-policy failure without changing
     await h.close();
   }
 });
+
+test.each([
+  ["legacy", {}],
+  ["grants-only", { supported_extensions: ["buzz-community-maintainers"] }],
+  [
+    "policy-serving",
+    {
+      channel_creation: "maintainers",
+      supported_extensions: ["buzz-community-maintainers"],
+    },
+  ],
+])(
+  "saved-community discovery forwards only the grants signal for a %s relay",
+  async (_name, discovery) => {
+    const h = await harness(() => Response.json(discovery));
+    try {
+      const response = await h.get("icon-info");
+      expect(response.status).toBe(200);
+      const { supported_extensions } = discovery;
+      expect(await response.json()).toEqual(
+        supported_extensions ? { supported_extensions } : {},
+      );
+    } finally {
+      await h.close();
+    }
+  },
+);
 
 test("GIF discovery retries unsupported relays and caches confirmed support", async () => {
   let supported = false;
@@ -1004,6 +1028,82 @@ test("media proxy falls back to the JPEG thumbnail an older relay has", async ()
   }
 });
 
+test("media proxy falls back to the original for a variant the relay lacks", async () => {
+  const medium = `${fixtureRelayUrl}/media/${blob}.medium.webp`;
+  const original = `${fixtureRelayUrl}/media/${blob}`;
+  const h = await harness((call) =>
+    call.url === medium
+      ? new Response("missing", { status: 404 })
+      : new Response("jpeg", { headers: { "Content-Type": "image/jpeg" } }),
+  );
+  try {
+    const response = await fetch(
+      `${h.base}/api/relay/media?url=${encodeURIComponent(medium)}`,
+    );
+    expect(await response.text()).toBe("jpeg");
+    expect(h.calls.map((call) => call.url)).toEqual([medium, original]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("media proxy reads a variant again while the relay builds it", async () => {
+  const emoji = `${fixtureRelayUrl}/media/${blob}.emoji.webp`;
+  let reads = 0;
+  const h = await harness(() =>
+    reads++ === 0
+      ? new Response("busy", { status: 503, headers: { "Retry-After": "1" } })
+      : new Response("webp", { headers: { "Content-Type": "image/webp" } }),
+  );
+  try {
+    const response = await fetch(
+      `${h.base}/api/relay/media?url=${encodeURIComponent(emoji)}`,
+    );
+    expect(await response.text()).toBe("webp");
+    expect(h.calls.map((call) => call.url)).toEqual([emoji, emoji]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("media proxy reads other unavailable media once", async () => {
+  const reads = [
+    [`${fixtureRelayUrl}/media/${blob}.png`, {}],
+    [`${fixtureRelayUrl}/media/${blob}.thumb.webp`, {}],
+    [`${fixtureRelayUrl}/media/${blob}.emoji.webp`, { Range: "bytes=0-" }],
+  ];
+  const h = await harness(
+    () =>
+      new Response("busy", { status: 503, headers: { "Retry-After": "1" } }),
+  );
+  try {
+    for (const [url, headers] of reads) {
+      const response = await fetch(
+        `${h.base}/api/relay/media?url=${encodeURIComponent(url)}`,
+        { headers },
+      );
+      expect(response.status).toBe(503);
+    }
+    expect(h.calls.map((call) => call.url)).toEqual(reads.map(([url]) => url));
+  } finally {
+    await h.close();
+  }
+});
+
+test("media proxy reads a variant once when the relay is unavailable", async () => {
+  const emoji = `${fixtureRelayUrl}/media/${blob}.emoji.webp`;
+  const h = await harness(() => new Response("unavailable", { status: 503 }));
+  try {
+    const response = await fetch(
+      `${h.base}/api/relay/media?url=${encodeURIComponent(emoji)}`,
+    );
+    expect(response.status).toBe(503);
+    expect(h.calls.map((call) => call.url)).toEqual([emoji]);
+  } finally {
+    await h.close();
+  }
+});
+
 test("media proxy accepts only the media URLs the native proxy accepts", async () => {
   const relayHost = new URL(fixtureRelayUrl).host;
   const scheme = new URL(fixtureRelayUrl).protocol;
@@ -1023,6 +1123,7 @@ test("media proxy accepts only the media URLs the native proxy accepts", async (
     `${fixtureRelayUrl}/media/${blob}.toolongext`,
     `${fixtureRelayUrl}/media/${blob}.tar.gz`,
     `${fixtureRelayUrl}/media/${blob}.thumb.png`,
+    `${fixtureRelayUrl}/media/${blob}.medium.png`,
     `${fixtureRelayUrl}/media/${blob}/nested.png`,
     `${fixtureRelayUrl}/other/${blob}.png`,
   ];
@@ -1031,6 +1132,8 @@ test("media proxy accepts only the media URLs the native proxy accepts", async (
     still,
     `${fixtureRelayUrl}/media/${blob}.thumb.jpg`,
     `${fixtureRelayUrl}/media/${blob}.thumb.webp`,
+    `${fixtureRelayUrl}/media/${blob}.emoji.webp`,
+    `${fixtureRelayUrl}/media/${blob}.large.webp`,
   ];
   const h = await harness(
     () => new Response("ok", { headers: { "Content-Type": "image/png" } }),
@@ -1050,6 +1153,30 @@ test("media proxy accepts only the media URLs the native proxy accepts", async (
       expect(response.status, target).toBe(200);
     }
     expect(h.calls.map((call) => call.url)).toEqual(accepted);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a broker query with a shared-admission outage pauses profile writes", async () => {
+  const h = await harness(() =>
+    Response.json(
+      { error: "rate-limited: shared admission unavailable" },
+      {
+        status: 503,
+        headers: { "Retry-After": "3" },
+      },
+    ),
+  );
+  try {
+    const transport = await connectBrokerTransport(h.base);
+    await expect(transport.query(filters)).rejects.toMatchObject({
+      status: 503,
+    });
+    const response = await h.post("profile", { name: "Fixture", picture: "" });
+    expect(response.status).toBe(429);
+    expect(await response.json()).toMatchObject({ paused: true, sent: false });
+    expect(h.calls).toHaveLength(1);
   } finally {
     await h.close();
   }
@@ -1106,6 +1233,24 @@ test("upstream quota survives browser recreation, gates reads/profile and leaves
   }
 });
 
+test("keeps a filter refusal without its details through the broker", async () => {
+  const h = await harness(() =>
+    Response.json(
+      { error: "invalid filters: unsupported combination" },
+      { status: 400 },
+    ),
+  );
+  try {
+    const transport = await connectBrokerTransport(h.base);
+    const failure = await transport.query(filters).catch((error) => error);
+    expect(failure).toMatchObject({ status: 400, message: "invalid filters" });
+    expect(isRetryableRead(failure)).toBe(false);
+    expect(h.calls).toHaveLength(1);
+  } finally {
+    await h.close();
+  }
+});
+
 test("foreground profile publication starts while background I/O is outstanding; cancellation does not replay", async () => {
   let release;
   const held = new Promise((resolve) => {
@@ -1117,7 +1262,7 @@ test("foreground profile publication starts while background I/O is outstanding;
   });
   const cancel = new AbortController();
   try {
-    const background = h.post("query", filters, cancel.signal, "background");
+    const background = h.post("query", filters, cancel.signal);
     const rejection = expect(background).rejects.toMatchObject({
       name: "AbortError",
     });
@@ -1312,76 +1457,7 @@ test.each(["sign", "publish"])(
   },
 );
 
-test("each community has its own query capacity", async () => {
-  let release;
-  const held = new Promise((resolve) => {
-    release = resolve;
-  });
-  const h = await harness(async (call, count, event) => {
-    await held;
-    return success(call, count, event);
-  });
-  const controllers = [];
-  const post = (route) => {
-    const controller = new AbortController();
-    controllers.push(controller);
-    return h.post(route, filters, controller.signal);
-  };
-  try {
-    const primary = Array.from({ length: MAX_INFLIGHT }, () =>
-      post("primary/query"),
-    );
-    await vi.waitFor(() => expect(h.calls).toHaveLength(MAX_INFLIGHT));
-    expect((await h.post("primary/query", filters)).status).toBe(429);
-    const secondary = post("secondary/query");
-    await vi.waitFor(() => expect(h.calls).toHaveLength(MAX_INFLIGHT + 1));
-    release();
-    for (const response of [...primary, secondary])
-      expect((await response).status).toBe(200);
-  } finally {
-    release();
-    for (const c of controllers) c.abort();
-    await h.close();
-  }
-});
-
-test("local capacity is explicitly unsent, not relay quota; unknown upstream publication is never resent", async () => {
-  let release;
-  const held = new Promise((resolve) => {
-    release = resolve;
-  });
-  const h = await harness(async (call, count, event) => {
-    await held;
-    return success(call, count, event);
-  });
-  const controllers = [];
-  try {
-    const requests = Array.from({ length: MAX_INFLIGHT }, () => {
-      const controller = new AbortController();
-      controllers.push(controller);
-      return h.post("query", filters, controller.signal);
-    });
-    await vi.waitFor(() => expect(h.calls).toHaveLength(MAX_INFLIGHT));
-    const refused = await h.post("profile", { name: "Fixture", picture: "" });
-    expect(refused.status).toBe(429);
-    expect(await refused.json()).toEqual({
-      error: "Query concurrency limit",
-      sent: false,
-    });
-    release();
-    await Promise.all(
-      requests.map(async (response) => (await response).text()),
-    );
-    expect(h.calls).toHaveLength(MAX_INFLIGHT);
-    const transport = await connectBrokerTransport(h.base);
-    // Generic upstream 503 is not proof of non-delivery (separate fixture below).
-    await transport.query(filters);
-    expect(h.calls).toHaveLength(MAX_INFLIGHT + 1); // Local capacity did not introduce a relay cooldown.
-  } finally {
-    release();
-    for (const c of controllers) c.abort();
-    await h.close();
-  }
+test("unknown upstream publication is never resent", async () => {
   const uncertain = await harness(
     () => new Response("private upstream detail", { status: 503 }),
   );
@@ -1487,63 +1563,6 @@ test("query keeps relay 403 refusals but turns an edge 403 page into a gateway f
     expect(page.status).toBe(502);
     expect(await page.json()).toEqual({ error: "Relay request failed (502)" });
   } finally {
-    await h.close();
-  }
-});
-
-test("a queued request's community refusal marks its own response", async () => {
-  // A held sidebar write and nine held queries fill the community's ten-slot
-  // lane. The next query waits and starts from whichever finishes first, so
-  // its refusal must mark its own response, not that one's.
-  const releases = new Map();
-  let holding = true;
-  const h = await harness(async (call, count, event) => {
-    const filter = call.body?.[0];
-    const sidebar = filter?.kinds?.[0] === 30078;
-    if (filter?.limit === QUEUED_LIMIT)
-      return new Response("authorization denied\n", { status: 403 });
-    if (holding && call.url.endsWith("/query"))
-      await new Promise((resolve) =>
-        releases.set(sidebar ? "sidebar" : filter.limit, resolve),
-      );
-    if (sidebar) return Response.json([]);
-    if (call.url.endsWith("/events"))
-      return Response.json({ accepted: true, event_id: call.body.id });
-    return success(call, count, event);
-  });
-  const releaseAll = () => {
-    holding = false;
-    for (const release of releases.values()) release();
-  };
-  try {
-    const sidebar = h.post("sidebar-sort", {
-      group: "forums",
-      mode: "recent",
-      sectionIds: [],
-    });
-    await vi.waitFor(() => expect(releases.has("sidebar")).toBe(true));
-    const held = Array.from({ length: MAX_INFLIGHT - 1 }, (_, i) =>
-      h.post("query", [{ kinds: [0], limit: i + 1 }]),
-    );
-    await vi.waitFor(() => expect(releases.size).toBe(MAX_INFLIGHT));
-    const queued = h.post("query", [{ kinds: [0], limit: QUEUED_LIMIT }]);
-    await delay(20);
-    expect(h.calls).toHaveLength(MAX_INFLIGHT);
-    releases.get(1)();
-    const first = await held[0];
-    const refused = await queued;
-    expect(refused.status).toBe(403);
-    expect(refused.headers.get("x-buzz-refusal")).toBe("access");
-    expect(first.headers.get("x-buzz-refusal")).toBeNull();
-    await Promise.all([first.text(), refused.text()]);
-    releaseAll();
-    await Promise.all(
-      [sidebar, ...held.slice(1)].map(async (response) =>
-        (await response).text(),
-      ),
-    );
-  } finally {
-    releaseAll();
     await h.close();
   }
 });
@@ -1797,7 +1816,7 @@ test("presence snapshot progresses while an ordinary response body is held", asy
   });
   let ordinary;
   try {
-    ordinary = h.post("query", filters, undefined, "background");
+    ordinary = h.post("query", filters);
     await vi.waitFor(() => expect(release).toBeTypeOf("function"));
     const snapshot = await h.post("presence-snapshot", [
       { kinds: [20001], authors: [h.event.pubkey], limit: 1 },
@@ -2359,7 +2378,7 @@ test("agent profile saves publish owner-signed listings through the broker outbo
     expect(published).toMatchObject({
       kind: 30177,
       pubkey: transport.viewer,
-      content: JSON.stringify(record.content),
+      content: JSON.stringify(record.prior.content),
     });
     expect(JSON.parse(published.content)).toEqual({
       name: entry.name,
@@ -3284,6 +3303,7 @@ test("member changes sign exact NIP-43 admin kinds and reject malformed changes 
     Response.json({ accepted: true, event_id: call.body.id, message: "" }),
   );
   const target = "a".repeat(64);
+  const nonce = ["client_nonce", expect.stringMatching(/^[0-9a-f-]{36}$/)];
   try {
     for (const [change, kind, tags] of [
       [
@@ -3310,6 +3330,11 @@ test("member changes sign exact NIP-43 admin kinds and reject malformed changes 
           ["p", target],
           ["role", "admin"],
         ],
+      ],
+      [
+        { action: "grant", pubkey: target, grant: "maintainer", enabled: true },
+        9034,
+        [["p", target], ["grant", "maintainer", "true"], nonce],
       ],
     ]) {
       const response = await post("member", change);
@@ -3338,12 +3363,28 @@ test("member changes sign exact NIP-43 admin kinds and reject malformed changes 
       { action: "add", pubkey: "A".repeat(64), role: "member" },
       { action: "add", pubkey: "a".repeat(63), role: "member" },
       { kind: 9030, tags: [["p", target]] },
+      { action: "grant", pubkey: target, grant: "maintainer" },
+      { action: "grant", pubkey: target, grant: "owner", enabled: true },
+      // The merged relay defines only the Maintainer grant.
+      { action: "grant", pubkey: target, grant: "moderator", enabled: true },
+      {
+        action: "grant",
+        pubkey: target,
+        role: "member",
+        grant: "maintainer",
+        enabled: true,
+      },
+      { channel_creation: "maintainers" },
     ])
       expect((await post("member", change)).status).toBe(400);
+    // Channel creation policy has no route until the relay change lands.
+    expect(
+      (await post("settings", { channel_creation: "members" })).status,
+    ).toBe(404);
     expect(
       (await h.post("member", { action: "remove", pubkey: target })).status,
     ).toBe(400);
-    expect(h.calls).toHaveLength(4);
+    expect(h.calls).toHaveLength(5);
   } finally {
     await h.close();
   }
@@ -4392,14 +4433,6 @@ test("member administration uses isolated shape-limited routes and the current c
         tags: [
           ["h", id],
           ["p", target],
-          ["role", "owner"],
-        ],
-      },
-      {
-        ...template,
-        tags: [
-          ["h", id],
-          ["p", target],
           ["role", "bot"],
         ],
       },
@@ -5334,63 +5367,6 @@ test("a session past the authority TTL answers from the cached authority when di
     const cached = await h.get("session");
     expect(cached.status).toBe(200);
     expect((await cached.json()).activityApi).toBe(true);
-  } finally {
-    await h.close();
-  }
-});
-
-test("a read state write the browser drops while queued is never sent", async () => {
-  const held = [];
-  let hold = true;
-  const h = await harness(
-    (call) =>
-      call.method !== "GET"
-        ? Response.json({ outcomes: ["applied"] })
-        : hold
-          ? new Promise((resolve) => held.push(resolve))
-          : Response.json({ rows: [] }),
-    { activityApi: true },
-  );
-  // The broker has read the whole write once its request ends, and sees the
-  // browser leave when its response closes.
-  let closed;
-  const uploaded = new Promise((resolve) =>
-    h.server.on("request", (req, res) => {
-      if (req.method !== "POST") return;
-      closed = new Promise((done) => res.once("close", done));
-      req.once("end", resolve);
-    }),
-  );
-  try {
-    // Fill the lane's ten slots with reads the relay has not answered.
-    const reads = Array.from({ length: MAX_INFLIGHT }, () =>
-      h.get("activity?limit=500"),
-    );
-    await vi.waitFor(() => expect(held).toHaveLength(MAX_INFLIGHT));
-    const browser = new AbortController();
-    const intent = {
-      type: "mark_unread",
-      target: { channel_id: "c" },
-    };
-    const write = h.post(
-      "read-state-intents",
-      { intents: [intent] },
-      browser.signal,
-    );
-    write.catch(() => {});
-    await uploaded;
-    // Let the route check the body and queue the write behind the reads.
-    await delay(20);
-    browser.abort();
-    await expect(write).rejects.toThrow();
-    await closed;
-    hold = false;
-    for (const resolve of held) resolve(Response.json({ rows: [] }));
-    await Promise.all(reads);
-    // The lane starts queued requests in order, so a later read answering
-    // means the write would have been sent by now.
-    expect((await h.get("activity?limit=500")).status).toBe(200);
-    expect(h.calls.filter((call) => call.method === "POST")).toHaveLength(0);
   } finally {
     await h.close();
   }

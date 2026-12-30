@@ -116,6 +116,7 @@ it("updates a mounted profile from the shared name view without replacing its id
       />,
     );
     expect(await screen.findByRole("heading", { name })).toBeTruthy();
+    expect(screen.queryByText(`@${name}`)).toBeNull();
     expect(screen.queryByRole("img", { name: /^Presence:/ })).toBeNull();
     expect(screen.getByText("Online", { exact: true })).toBeVisible();
     expect(
@@ -131,7 +132,7 @@ it("updates a mounted profile from the shared name view without replacing its id
       screen.getByRole("img", { name: `${name} avatar, online` }),
     ).toBeTruthy();
     expect(screen.queryByRole("img", { name: /^Presence:/ })).toBeNull();
-    expect(screen.getByText("Online", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
     await user.click(screen.getByRole("tab", { name: "Info" }));
     expect(screen.queryByRole("img", { name: /^Presence:/ })).toBeNull();
     expect(screen.getByText("Online", { exact: true })).toBeVisible();
@@ -305,7 +306,16 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     ],
   });
   await owner.session.profiles.ensure([agent.pubkey]);
-  vi.spyOn(owner.session.presence, "status").mockReturnValue("online");
+  const status = vi
+    .spyOn(owner.session.presence, "status")
+    .mockReturnValue("online");
+  const presenceListeners = new Set<() => void>();
+  vi.spyOn(owner.session.presence, "subscribe").mockImplementation(
+    (_key, listener) => {
+      presenceListeners.add(listener);
+      return () => presenceListeners.delete(listener);
+    },
+  );
   let activity = owner.session.agentActivity.snapshot();
   const listeners = new Set<() => void>();
   const session = {
@@ -365,7 +375,7 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     expect(
       screen.getByRole("img", { name: "Thinking agent avatar, thinking" }),
     ).toBeVisible();
-    expect(screen.getByText("Online", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
     await userEvent
       .setup()
       .click(screen.getByRole("tab", { name: "Channels" }));
@@ -375,7 +385,7 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     expect(
       screen.getByRole("img", { name: "Thinking agent avatar, thinking" }),
     ).toBeVisible();
-    expect(screen.getByText("Online", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
     act(() => {
       activity = { ...activity, turns: [] };
       for (const listener of listeners) listener();
@@ -384,6 +394,23 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     expect(
       screen.getByRole("img", { name: "Thinking agent avatar, available" }),
     ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Enlarge profile photo" }),
+    ).toBeDisabled();
+    act(() => {
+      status.mockReturnValue("offline");
+      for (const listener of presenceListeners) listener();
+    });
+    expect(screen.queryByText("Offline", { exact: true })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Enlarge profile photo" }),
+    ).toHaveAccessibleDescription("Thinking agent, offline");
+    await userEvent.setup().click(screen.getByRole("tab", { name: "Info" }));
+    const about = screen.getByRole("region", { name: "About" });
+    expect(
+      within(about).getByRole("button", { name: "Copy npub" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
   } finally {
     cleanup();
     owner.dispose();
@@ -746,6 +773,29 @@ it.each([
   },
 );
 
+it("gives the Activity tab no conversation when opened outside one, as from a new message", () => {
+  const dispose = renderAgentActivity(
+    [{ title: "Activity", role: "activity" }],
+    undefined,
+    false,
+    undefined,
+    undefined,
+    false,
+    {
+      body: "",
+      context: { channelId: "", canOpen: () => true, open: () => true },
+      dirty: false,
+      saving: false,
+    },
+  );
+  try {
+    expect(screen.getByText("Echo activity")).toBeVisible();
+    expect(screen.queryByText(/^Opened from/)).toBeNull();
+  } finally {
+    dispose();
+  }
+});
+
 it("lets the Activity tab open a turn's channel or thread in this community, only with navigation", () => {
   const navigate = vi.fn(async () => ({ status: "opened" as const }));
   const tabs = [{ title: "Activity", role: "activity" }];
@@ -1070,13 +1120,18 @@ it.each([
       memory,
     );
     const user = userEvent.setup();
-    try {
+    // Discard resets the profile's editors, so the memory is opened again.
+    const openMemory = async () => {
       await user.click(screen.getByRole("tab", { name: "Memory" }));
       await user.click(await screen.findByRole("button", { name: "core" }));
       memory.dirty = dirty;
       memory.saving = saving;
       dispose.refresh();
+    };
+    try {
+      await openMemory();
       for (const name of ["Source", "Repository"]) {
+        if (!screen.queryByRole("link", { name })) await openMemory();
         navigate.mockClear();
         push.mockClear();
         await user.click(screen.getByRole("link", { name }));
@@ -1102,6 +1157,8 @@ it.each([
               name: "Discard changes",
             }),
           );
+          // A host may keep this profile open: its edits are gone.
+          expect(screen.queryByRole("link", { name })).toBeNull();
         }
         if (name === "Source") {
           expect(navigate).toHaveBeenCalledExactlyOnceWith({
@@ -1224,7 +1281,7 @@ it("links an owned agent whose type's plugin is off to Manage plugins", async ()
   }
 });
 
-it("shows historical verification time and issuer, discloses cache, and hides disabled marks", async () => {
+it("keeps the key through retries and drops the username when verification ends", async () => {
   const { eventDto } = await import("../../features/relay/events");
   const person = keypair();
   const relayKey = keypair();
@@ -1308,12 +1365,11 @@ it("shows historical verification time and issuer, discloses cache, and hides di
       );
       sink?.eose();
     });
-    expect(await screen.findByRole("heading", { name: "Alice" })).toBeVisible();
-    expect(screen.getByText(/Name verified by Example.*@alice/)).toBeVisible();
-    expect(screen.getByText("Alice Example")).toBeVisible();
     expect(
-      screen.getByText("Alice Example").closest("p")?.querySelector("svg"),
-    ).not.toBeNull();
+      await screen.findByRole("heading", { name: "Alice Example" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Alice", { exact: true })).toBeNull();
+    expect(screen.queryByText(/Name verified by/)).toBeNull();
     const user = userEvent.setup();
     await user.click(screen.getByRole("tab", { name: "Info" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
@@ -1344,21 +1400,19 @@ it("shows historical verification time and issuer, discloses cache, and hides di
     expect(
       screen.getByRole("region", { name: "Profile details" }),
     ).toHaveFocus();
-    expect(screen.getByText("Name verified by Example")).toBeVisible();
-    expect(screen.getByText(/Last verified/)).toHaveTextContent(/1970/);
-    expect(screen.getByText(/current issuer endorsement/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy npub" })).toBeVisible();
+    const username = screen.getByRole("button", { name: "Copy username" });
+    expect(username).toBeVisible();
     act(() => live.state({ status: "connecting", routes: [] }));
-    expect(await screen.findByText(/Cached verification/)).toBeVisible();
-    expect(
-      screen.getByText("Alice Example").closest("p")?.querySelector("svg"),
-    ).toBeNull();
-    expect(screen.getByText(/Cached evidence/)).toBeVisible();
+    expect(username).toBeVisible();
+    expect(screen.queryByText(/Cached verification/)).toBeNull();
     await act(async () => live.state({ status: "connected", routes: [] }));
     await waitFor(() =>
-      expect(screen.queryByText("Name verified by Example")).toBeNull(),
+      expect(
+        screen.queryByRole("button", { name: "Copy username" }),
+      ).toBeNull(),
     );
-    expect(screen.queryByText("Alice Example")).toBeNull();
-    expect(screen.queryByText(/Cached verification/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy npub" })).toBeVisible();
   } finally {
     for (const read of profileReads) read.resolve();
     cleanup();
@@ -1488,6 +1542,90 @@ it("marks an agent's name with the robot icon, and not a person's", () => {
       screen.getByRole("heading", { level: 2 }).querySelector("svg"),
     ).toBeNull();
   } finally {
+    owner.dispose();
+  }
+});
+it("preserves scroll and restores interaction after dismissing an enlarged photo", async () => {
+  let live!: LiveCallbacks;
+  const person = keypair();
+  const event = profile(person, {
+    name: "Photo person",
+    picture: "https://example.org/photo.png",
+  });
+  const owner = createRelaySession({
+    viewer: person.pubkey,
+    relayAuthor: keypair().pubkey,
+    scope: "wss://relay.example.test",
+    query: async (filters) =>
+      filters.some((filter) => filter.kinds?.includes(0)) ? [event] : [],
+    media: (url) => url,
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  const snapshot = {
+    status: "ready" as const,
+    generation: 1,
+    session: owner.session,
+  };
+  const relay: RelayData = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+    retry() {},
+    tryAgain() {},
+    disconnect() {},
+    clearCache: async () => {},
+  };
+  try {
+    render(
+      <div>
+        <div data-testid="profile-scroll" style={{ overflowY: "auto" }}>
+          <ProfilePanel
+            relay={relay}
+            target={profileTarget(person.pubkey) ?? ""}
+            close={() => {}}
+          />
+        </div>
+      </div>,
+    );
+    const scroller = screen.getByTestId("profile-scroll");
+    scroller.scrollTop = 240;
+    const trigger = await screen.findByRole("button", {
+      name: "Enlarge profile photo",
+    });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    const user = userEvent.setup();
+    await user.click(trigger);
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "Photo person" })).toBeVisible(),
+    );
+    expect(scroller.scrollTop).toBe(240);
+    expect(screen.getByRole("button", { name: "Close photo" })).toHaveFocus();
+    await user.click(screen.getByRole("img", { name: "Photo person" }));
+    expect(screen.getByRole("button", { name: "Close photo" })).toBeVisible();
+    await user.click(document.body);
+    await waitFor(() => expect(trigger.closest("[inert]")).toBeNull());
+    expect(scroller.scrollTop).toBe(240);
+    await user.click(trigger);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(scroller.scrollTop).toBe(240);
+    expect(screen.getByRole("heading", { name: "Photo person" })).toBeVisible();
+    await user.click(trigger);
+    await screen.findByRole("button", { name: "Close photo" });
+    act(() =>
+      live.receive([
+        profile(person, { name: "Photo person" }, event.created_at + 1),
+      ]),
+    );
+    await waitFor(() => expect(trigger).toBeDisabled());
+    expect(
+      screen.getByRole("region", { name: "Profile details" }),
+    ).toHaveFocus();
+    expect(scroller.scrollTop).toBe(240);
+  } finally {
+    cleanup();
     owner.dispose();
   }
 });

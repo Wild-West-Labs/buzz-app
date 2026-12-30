@@ -1,5 +1,7 @@
+import { heldAnimations, trackAnimations } from "./animations.mjs";
 import { test, expect } from "./fixture.mjs";
 import { hoverMessage } from "./message-actions.mjs";
+import { markAllRead } from "./reading.mjs";
 import { anchor, clickRow, expectAnchor, open, settle } from "./timeline.mjs";
 
 // Browser-only: the inline thread and details are dialogs on the conversation
@@ -59,6 +61,14 @@ const showMore = (scope, text) =>
     .getByRole("button", { name: "Show more", exact: true });
 const close = (scope) =>
   scope.getByRole("button", { name: "Close", exact: true }).first();
+/** How many script animations moved a sheet, open or closed. */
+const sheetMotions = (page) =>
+  page.evaluate(
+    () =>
+      window.scriptAnimations.filter((animation) =>
+        animation.effect?.target?.matches("[data-details-sheet-surface]"),
+      ).length,
+  );
 /** In a thread, Show more expands the details in place: no sheet or dialog
  * opens over the view, so its reply box stays in reach, and Show less folds
  * them back. `dialogs` counts the dialogs the view itself is drawn in. */
@@ -192,10 +202,53 @@ test.describe("Inline", () => {
     ).toBeVisible();
     await expect(sheet(page)).toHaveCount(0);
     // Opening another thread replaces the inline one; Escape closes it.
-    await clickRow(page, viewThread(page, roots(app)[1]));
+    const second = roots(app)[1];
+    await clickRow(page, viewThread(page, second));
     await expect(sheet(page).getByText("Unread reply 1")).toBeVisible();
+    await expect(reply(sheet(page))).toBeFocused();
+    await page.keyboard.type("Draft before closing");
     await page.keyboard.press("Escape");
     await expect(sheet(page)).toHaveCount(0);
+    await clickRow(page, viewThread(page, second));
+    await expect(reply(sheet(page))).toBeFocused();
+    await expect(reply(sheet(page))).toHaveText("Draft before closing");
+    await page.keyboard.press("End");
+    await page.keyboard.type(" and after reopening");
+    await expect(reply(sheet(page))).toHaveText(
+      "Draft before closing and after reopening",
+    );
+  });
+
+  test("a closed sheet lets go of its motion, also when closed mid-entrance", async ({
+    page,
+    app,
+  }) => {
+    await trackAnimations(page);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await open(page, app);
+    const [first, second] = roots(app);
+    // The entrance finishes before the sheet closes.
+    await clickRow(page, viewThread(page, first));
+    await expect(sheet(page).getByText("Unread reply 0")).toBeVisible();
+    await close(sheet(page)).click();
+    await expect(sheet(page)).toHaveCount(0);
+    // The sheet closes while its entrance still runs: hold it at its start.
+    await page.evaluate(() => {
+      const animate = Element.prototype.animate;
+      Element.prototype.animate = function (...options) {
+        const animation = animate.apply(this, options);
+        if (this.matches("[data-details-sheet-surface]")) {
+          animation.pause();
+          Element.prototype.animate = animate;
+        }
+        return animation;
+      };
+    });
+    await clickRow(page, viewThread(page, second));
+    await close(sheet(page)).click();
+    await expect(sheet(page)).toHaveCount(0);
+    expect(await sheetMotions(page)).toBe(2);
+    expect(await heldAnimations(page)).toBe(0);
   });
 
   test("the conversation's jump control hides under the sheet, not the sheet's own", async ({
@@ -229,8 +282,60 @@ test.describe("Inline", () => {
     const [root] = roots(app);
     await clickRow(page, viewThread(page, root));
     await expect(sheet(page)).toBeVisible();
-    details(app, "Nested findings", root);
-    await expandsInPlace(page, sheet(page), "Nested findings", 1);
+    const findings = details(app, "Nested findings", root);
+    const following = app.append(
+      "primary",
+      "alpha",
+      "Reply below findings",
+      true,
+      false,
+      root.id,
+    );
+    const findingsRow = sheet(page).locator(
+      `[data-message-id="${findings.id}"]`,
+    );
+    const followingRow = sheet(page).locator(
+      `[data-message-id="${following.id}"]`,
+    );
+    await expect(followingRow).toBeVisible();
+    const whole = () =>
+      findingsRow
+        .getByText(filler.trim())
+        .evaluate(
+          (element) => element.scrollHeight <= element.clientHeight + 1,
+        );
+    const rowGap = () =>
+      sheet(page).evaluate(
+        (scope, [firstId, secondId]) => {
+          const first = scope.querySelector(`[data-message-id="${firstId}"]`);
+          const second = scope.querySelector(`[data-message-id="${secondId}"]`);
+          if (!first || !second) return Number.NEGATIVE_INFINITY;
+          return (
+            second.getBoundingClientRect().top -
+            first.getBoundingClientRect().bottom
+          );
+        },
+        [findings.id, following.id],
+      );
+    await expect.poll(whole).toBe(false);
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
+    await findingsRow
+      .getByRole("button", { name: "Show more", exact: true })
+      .click();
+    const less = findingsRow.getByRole("button", {
+      name: "Show less",
+      exact: true,
+    });
+    await expect(less).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(whole).toBe(true);
+    await expect(detailsSheet(page)).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(1);
+    // Expanding inside a content-sized inline sheet must reposition following
+    // rows immediately without overlapping them or looping ResizeObserver.
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
+    await less.click();
+    await expect.poll(whole).toBe(false);
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
     await expect(reply(sheet(page))).toBeVisible();
     // Opening long details at the latest reply keeps their start in view,
     // rather than following the latest reply past it.
@@ -249,6 +354,11 @@ test.describe("Inline", () => {
     await page.mouse.move(0, 0);
     await showMore(sheet(page), "Long findings").click();
     await expect(sheet(page).getByText("Long findings")).toBeInViewport();
+    expect(
+      app.report.errors.filter((message) =>
+        /ResizeObserver loop/i.test(message),
+      ),
+    ).toEqual([]);
     await page.goBack();
     await expect(sheet(page)).toHaveCount(0);
   });
@@ -347,6 +457,21 @@ test.describe("Inline", () => {
         expect(Math.abs(frame.composerTop - before.y)).toBeLessThan(1);
     await close(sheet(page)).click();
     await expect(sheet(page)).toHaveCount(0);
+  });
+
+  test("a long thread never squeezes the sheet's reply box", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const [, long] = roots(app);
+    for (let index = 0; index < 40; index++) app.reply(long.id, false, false);
+    await clickRow(page, viewThread(page, long));
+    await expect(reply(sheet(page))).toBeFocused();
+    await expect(reply(sheet(page))).toBeInViewport({ ratio: 1 });
+    await expect(
+      sheet(page).getByRole("button", { name: "Send message" }),
+    ).toBeInViewport({ ratio: 1 });
   });
 
   test("details in the channel expand in place under its composer", async ({
@@ -574,5 +699,119 @@ test.describe("Inline", () => {
     } finally {
       release();
     }
+  });
+
+  // Browser-only: opening a multi-page thread whose first page fills with
+  // folded agent runs reveals the held root once the older page arrives.
+  // Switching `[data-thread-root]` to `display: contents` rebuilt the
+  // container-query root row (`.message`), and WebKit's initial padding-only
+  // layout pass clamped `scrollTop` upward, leaving the newest unread reply
+  // below the viewport edge and the thread unread.
+  test("opening a long thread from a link with one unread reply reveals and reads it", async ({
+    page,
+    app,
+  }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    const root = app.append(
+      "primary",
+      "alpha",
+      "Long thread root line 1\n\nLine 2 with context\n\nLine 3 more details\n\nLine 4 closing note",
+      false,
+      true,
+    );
+    let ts = root.created_at + 10;
+    for (let i = 1; i <= 30; i++) {
+      const agentsRun =
+        (i >= 5 && i <= 9) || (i >= 15 && i <= 19) || (i >= 24 && i <= 26);
+      ts += 10;
+      app.append(
+        "primary",
+        "alpha",
+        agentsRun ? `Agent step ${i}` : `Short reply ${i}`,
+        false,
+        i % 2 === 1,
+        root.id,
+        undefined,
+        agentsRun ? [["audience", "agents"]] : [],
+        ts,
+      );
+    }
+    ts += 10;
+    app.append(
+      "primary",
+      "alpha",
+      "Latest channel message",
+      false,
+      true,
+      undefined,
+      undefined,
+      [],
+      ts,
+    );
+    const linkMessage = app.append(
+      "primary",
+      "beta",
+      `[Open long thread](buzz://message?channel=alpha&id=${root.id}&thread=${root.id})`,
+      false,
+      true,
+    );
+
+    await open(page, app, { cold: true });
+    await markAllRead(page);
+    await page.locator('button[data-channel-id="beta"]').click();
+    await expect(
+      page.locator(
+        `[data-channel-timeline] [data-message-id="${linkMessage.id}"]`,
+      ),
+    ).toBeVisible();
+
+    // One ordinary unread reply arrives while away, then reload so nothing is
+    // kept in memory.
+    app.append(
+      "primary",
+      "alpha",
+      "Newest unread reply",
+      false,
+      false,
+      root.id,
+      undefined,
+      [],
+      Math.max(ts + 60, Math.floor(Date.now() / 1000) + 60),
+    );
+    await page.reload();
+    await expect(
+      page.locator(
+        `[data-channel-timeline] [data-message-id="${linkMessage.id}"]`,
+      ),
+    ).toBeVisible();
+
+    const alpha = page.locator('button[data-channel-id="alpha"]');
+    await expect(alpha.locator("[data-channel-unread]")).toHaveCount(1);
+
+    await page
+      .locator(`[data-channel-timeline] [data-message-id="${linkMessage.id}"]`)
+      .getByRole("link", { name: "Open long thread" })
+      .click();
+
+    const panel = sheet(page);
+    const scroller = panel.locator("[data-message-scroller]");
+    const line = panel.locator("[data-new-messages-boundary]");
+    await expect(line).toBeAttached();
+    await expect(scroller).not.toHaveAttribute("data-positioning");
+    // Wait for the older page to finish loading and reveal the held root.
+    await expect(panel.locator("[data-held-root]")).toHaveCount(0);
+    await settle(page, scroller);
+
+    const unreadReply = panel.getByText("Newest unread reply", { exact: true });
+    await expect(line).toBeInViewport();
+    await expect(unreadReply).toBeInViewport();
+    await expect(scroller).not.toHaveAttribute("data-jump-visible");
+    expect(
+      await scroller.evaluate(
+        (element) =>
+          element.scrollHeight - element.clientHeight - element.scrollTop,
+      ),
+    ).toBeLessThan(2);
+    await expect(alpha.locator("[data-channel-unread]")).toHaveCount(0);
   });
 });

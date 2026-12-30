@@ -306,6 +306,49 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("delivers fragmented stdout lines once and resumes after invalid and empty lines", async () => {
+  const harness = fakeHarness();
+  const acp = await start(harness);
+  const delivered: unknown[] = [];
+  const send = harness.started[0]?.options.onStdout;
+  const line = (text: string) =>
+    JSON.stringify({ method: "message", params: { text } });
+  const last = line("last🍋");
+  const boundary = last.indexOf("🍋") + 1;
+  acp.onNotification((method, params) => {
+    delivered.push([method, params.text]);
+    if (params.text === "next") {
+      send?.(last.slice(boundary) + "\n");
+      throw new Error("notification failed");
+    }
+    if (params.text === "last🍋") send?.(line("nested") + "\n");
+  });
+  const text = "a".repeat(64000) + "🍋\nend";
+  const long = line(text);
+  const split = long.indexOf("🍋") + 1;
+  for (let i = 0; i < split; i += 211)
+    send?.(long.slice(i, Math.min(i + 211, split)));
+  send?.(long.slice(split) + "\r");
+  send?.("");
+  expect(delivered).toEqual([]);
+  send?.("\n  \ninvalid");
+  send?.(
+    " json\nnull\n" +
+      line("next") +
+      "\n" +
+      line("middle") +
+      "\n" +
+      last.slice(0, boundary),
+  );
+  expect(delivered).toEqual([
+    ["message", text],
+    ["message", "next"],
+    ["message", "middle"],
+    ["message", "last🍋"],
+    ["message", "nested"],
+  ]);
+});
+
 describe("starting a harness", () => {
   it("passes the plugin's argv unchanged, with the Buzz identity removed last", async () => {
     const harness = fakeHarness();
@@ -607,6 +650,43 @@ describe("a session with a steering hook", () => {
   });
 });
 
+describe("a session's steer-only message", () => {
+  const announced: AcpHooks = {
+    ...HOOKS,
+    steering: {
+      // The run's id comes only when the test announces it.
+      runId: (update) =>
+        update.sessionUpdate === "announce" ? String(update.runId) : null,
+      steer: async (acp, sessionId, runId, text) => {
+        await acp.request("steer", { sessionId, runId, text });
+      },
+    },
+  };
+
+  it("steers only once goose names the run, is never queued, and leaves the turn its error", async () => {
+    const harness = fakeHarness({ hold: true });
+    const acp = await start(harness, {}, announced);
+    const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+    const first = session.send("first");
+    await flush();
+    // Prompting, but goose has not named the run yet.
+    await expect(session.steerRun("early", {})).resolves.toBeUndefined();
+    session.update({ sessionUpdate: "announce", runId: "run-1" });
+    const steered = await session.steerRun("second", {});
+    expect(harness.turns[0]?.steered).toEqual(["second"]);
+    // goose refuses a steer for another run: declined, not queued.
+    session.update({ sessionUpdate: "announce", runId: "run-9" });
+    await expect(session.steerRun("third", {})).resolves.toBeUndefined();
+    harness.turns[0]?.finish({ code: -32603, message: "Run failed" });
+    await expect(first).resolves.toMatchObject({
+      ok: false,
+      error: "Run failed",
+    });
+    await expect(steered?.settled).resolves.toEqual({ ok: false });
+    expect(harness.turns).toHaveLength(1);
+  });
+});
+
 describe("a session without hooks", () => {
   it("lets an observer see each update and whether a prompt is in flight", async () => {
     const harness = fakeHarness({ hold: true });
@@ -759,6 +839,7 @@ describe("a session without hooks", () => {
     const isolated = other.signal;
     session.interrupt();
     expect(old.aborted).toBe(true);
+    expect(old.reason.message).toBe("The turn has ended");
     expect(isolated.aborted).toBe(false);
     const second = session.send("second");
     expect(session.signal.aborted).toBe(true);
@@ -770,18 +851,22 @@ describe("a session without hooks", () => {
     expect(old.aborted).toBe(true);
     session.finished("final-call");
     expect(fresh.aborted).toBe(true);
+    expect(Object.getPrototypeOf(fresh.reason)).toBe(Error.prototype);
+    expect(fresh.reason.message).toBe("The ACP turn completed normally");
     expect(session.working).toBe(true);
     await second;
     harness.turns[2]?.finish();
     await first;
     await acp.close(other);
     expect(isolated.aborted).toBe(true);
+    expect(isolated.reason.message).toBe("The turn has ended");
     await parallel;
     const failed = session.send("failure");
     await flush();
     const failing = session.signal;
     session.fail("failure");
     expect(failing.aborted).toBe(true);
+    expect(failing.reason.message).toBe("The turn has ended");
     await expect(failed).resolves.toMatchObject({ ok: false });
   });
 
@@ -796,7 +881,141 @@ describe("a session without hooks", () => {
     expect(signal.aborted).toBe(false);
     await expect(done).resolves.toMatchObject({ ok: false });
     expect(signal.aborted).toBe(true);
+    expect(signal.reason.message).toBe("The turn has ended");
     expect(session.open).toBe(true);
+  });
+
+  it.each([
+    ["end_turn", "The ACP turn completed normally"],
+    ["max_tokens", "The turn has ended"],
+    ["max_turn_requests", "The turn has ended"],
+    ["cancelled", "The turn has ended"],
+    ["refusal", "The turn has ended"],
+    ["unknown", "The turn has ended"],
+    ["", "The turn has ended"],
+  ])(
+    "distinguishes %s settlement from cancellation",
+    async (stopReason, reason) => {
+      const harness = fakeHarness({ hold: true });
+      const acp = await start(harness);
+      const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+      const done = session.send("first");
+      await flush();
+      const signal = session.signal;
+      harness.turns[0]?.finish(undefined, stopReason);
+      await done;
+      expect(signal.aborted).toBe(true);
+      expect(Object.getPrototypeOf(signal.reason)).toBe(Error.prototype);
+      expect(signal.reason.message).toBe(reason);
+    },
+  );
+
+  it("keeps unknown outcomes cancellable across queued turns, but starts fresh work normally", async () => {
+    const harness = fakeHarness({ hold: true });
+    const acp = await start(harness);
+    const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+    const first = session.send("first");
+    await flush();
+    const signal = session.signal;
+    const second = session.send("second", {}, "another-model");
+    harness.turns[0]?.finish(undefined, "unknown");
+    await flush();
+    expect(harness.turns).toHaveLength(2);
+    harness.turns[1]?.finish();
+    await Promise.all([first, second]);
+    expect(signal.reason.message).toBe("The turn has ended");
+    const next = session.send("fresh");
+    await flush();
+    const fresh = session.signal;
+    expect(fresh).not.toBe(signal);
+    harness.turns[2]?.finish();
+    await next;
+    expect(fresh.reason.message).toBe("The ACP turn completed normally");
+  });
+
+  it.each([false, true])(
+    "keeps a stopped send acknowledgement out of the next turn (final=%s)",
+    async (final) => {
+      const fake = fakeGoose({ hold: true });
+      let release!: () => void;
+      let entered!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const called = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const acp = await AcpProcess.start(fake.spawn, GOOSE, {
+        cwd: "/work",
+        serve: fake.serve,
+      });
+      const session = await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        tools: async (_conversation, request) => {
+          entered();
+          await held;
+          return { jsonrpc: "2.0", id: request.id, result: { content: [] } };
+        },
+      });
+      const process = fake.geese[0];
+      if (!process) throw new Error("Missing process");
+      const first = session.send("first");
+      await vi.waitFor(() => expect(process.turns).toHaveLength(1));
+      const old = session.signal;
+      const acknowledgement = process.mcp(session.id, "tools/call", {
+        name: "send",
+        arguments: { content: "old answer", final },
+        _meta: { "agent-tool-call-request-id": "old-send" },
+      });
+      try {
+        await called;
+        session.interrupt();
+        await first;
+        await session.idle();
+        const second = session.send("second");
+        await vi.waitFor(() => expect(process.turns).toHaveLength(2));
+        const fresh = session.signal;
+        release();
+        await acknowledgement;
+        expect(old.reason.message).toBe("The turn has ended");
+        expect(fresh.aborted).toBe(false);
+        process.turns[1]?.finish();
+        await expect(second).resolves.toEqual({ ok: true });
+        expect(fresh.reason.message).toBe("The ACP turn completed normally");
+      } finally {
+        release();
+      }
+    },
+  );
+
+  it("keeps a discarded queued prompt from cancelling successful work", async () => {
+    const harness = fakeHarness({ hold: true });
+    const acp = await start(harness);
+    const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+    const first = session.send("first");
+    await flush();
+    const signal = session.signal;
+    const discarded = session.send(
+      "discarded",
+      {},
+      undefined,
+      undefined,
+      undefined,
+      {
+        build: async () => {
+          throw new Error("Prompt could not be built");
+        },
+      },
+    );
+    harness.turns[0]?.finish();
+    await expect(discarded).resolves.toMatchObject({
+      ok: false,
+      error: "Prompt could not be built",
+    });
+    await expect(first).resolves.toMatchObject({ ok: true });
+    expect(harness.turns).toHaveLength(1);
+    expect(signal.reason.message).toBe("The ACP turn completed normally");
   });
 
   it("forwards an aborted signal before session/new and while idle, and aborts active calls on process exit", async () => {
@@ -888,6 +1107,166 @@ describe("a session without hooks", () => {
       ok: false,
       error: "Harness refused the request",
     });
+  });
+
+  it("suppresses a limit stop that races an owner interrupt, while keeping an earlier prompt's limit failure across endStopped", async () => {
+    const harness = fakeHarness({ hold: true });
+    const acp = await start(harness);
+    const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+
+    const stopped = session.send("stopped");
+    await flush();
+    session.interrupt();
+    harness.turns[0]?.finish(undefined, "max_tokens");
+    await expect(stopped).resolves.toEqual({ ok: true });
+
+    const limited = session.send("limited");
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(2));
+    const cancelled = session.send("cancelled");
+    harness.turns[1]?.finish(undefined, "max_tokens");
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(3));
+    session.interrupt();
+    const after = session.send("after");
+    harness.turns[2]?.finish(undefined, "cancelled");
+    await expect(limited).resolves.toEqual({
+      ok: false,
+      error: "Harness stopped after reaching its output token limit",
+      limitStop: true,
+    });
+    await expect(cancelled).resolves.toEqual({ ok: true, stopped: true });
+    await vi.waitFor(() => expect(harness.turns).toHaveLength(4));
+    harness.turns[3]?.finish();
+    await expect(after).resolves.toEqual({ ok: true });
+  });
+
+  it("routes limit failures for accepted, post-final, in-flight and rejected steers", async () => {
+    let settleSteer!: (accept: boolean) => void;
+    const hooks: AcpHooks = {
+      ...HOOKS,
+      steering: {
+        runId: (update) =>
+          update.sessionUpdate === "run" && typeof update.runId === "string"
+            ? update.runId
+            : null,
+        steer: () =>
+          new Promise<void>((resolve, reject) => {
+            settleSteer = (accept) =>
+              accept ? resolve() : reject(new Error("turn ended"));
+          }),
+      },
+    };
+    const harness = fakeHarness({ hold: true });
+    const acp = await AcpProcess.start(harness.spawn, hooks, { cwd: "/work" });
+    try {
+      const session = await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        choice: () => ({ provider: "p", model: "default" }),
+      });
+
+      // Accepted in-flight steer shares the limited turn's failure.
+      const first = session.send("first");
+      await flush();
+      const steered = session.send("steered");
+      await flush();
+      harness.turns[0]?.finish(undefined, "max_tokens");
+      await flush();
+      settleSteer(true);
+      await expect(steered).resolves.toEqual({
+        ok: false,
+        error: "Harness stopped after reaching its output token limit",
+        limitStop: true,
+      });
+      await expect(first).resolves.toEqual({ ok: false });
+
+      // Rejected in-flight steer queues and runs cleanly as its own turn.
+      const third = session.send("third");
+      await vi.waitFor(() => expect(harness.turns).toHaveLength(2));
+      const queued = session.send("queued");
+      await flush();
+      harness.turns[1]?.finish(undefined, "max_turn_requests");
+      await flush();
+      settleSteer(false);
+      await vi.waitFor(() => expect(harness.turns).toHaveLength(3));
+      harness.turns[2]?.finish();
+      await expect(third).resolves.toEqual({
+        ok: false,
+        error: "Harness stopped after reaching its turn limit",
+        limitStop: true,
+      });
+      await expect(queued).resolves.toEqual({ ok: true });
+
+      // Steer accepted after a final send (while another prompt preceded it)
+      // clears `finalized` so a subsequent limit stop is still reported,
+      // both when acknowledged before the limit and when acknowledged after it.
+      for (const ackAfterLimit of [false, true]) {
+        const beforeCount = harness.turns.length;
+        const prior = session.send("prior");
+        await vi.waitFor(() =>
+          expect(harness.turns).toHaveLength(beforeCount + 1),
+        );
+        const fourth = session.send("fourth", {}, "other-model");
+        harness.turns[beforeCount]?.finish();
+        await vi.waitFor(() =>
+          expect(harness.turns).toHaveLength(beforeCount + 2),
+        );
+        session.finished("final-call");
+        const lateSteer = session.send("late", {}, "other-model");
+        await flush();
+        if (ackAfterLimit) {
+          harness.turns[beforeCount + 1]?.finish(undefined, "max_tokens");
+          await flush();
+          settleSteer(true);
+        } else {
+          settleSteer(true);
+          await flush();
+          harness.turns[beforeCount + 1]?.finish(undefined, "max_tokens");
+        }
+        await expect(prior).resolves.toEqual({ ok: true });
+        await expect(fourth).resolves.toEqual({ ok: false });
+        await expect(lateSteer).resolves.toEqual({
+          ok: false,
+          error: "Harness stopped after reaching its output token limit",
+          limitStop: true,
+        });
+      }
+
+      // Stop arriving while a limit is pending and a steer is in flight stays quiet.
+      const beforeStop = harness.turns.length;
+      const stoppedTurn = session.send("stopped");
+      await vi.waitFor(() =>
+        expect(harness.turns).toHaveLength(beforeStop + 1),
+      );
+      const stoppedSteer = session.send("stopped-steer");
+      await flush();
+      harness.turns[beforeStop]?.finish(undefined, "max_tokens");
+      await flush();
+      session.interrupt();
+      settleSteer(true);
+      await expect(stoppedTurn).resolves.toEqual({ ok: true });
+      await expect(stoppedSteer).resolves.toEqual({ ok: true });
+
+      // A `steerRun` message leaves the limit error on the running prompt, not on itself.
+      const beforeSteerRun = harness.turns.length;
+      const mainTurn = session.send("main");
+      await vi.waitFor(() =>
+        expect(harness.turns).toHaveLength(beforeSteerRun + 1),
+      );
+      const steerOnly = session.steerRun("extra", {});
+      await flush();
+      settleSteer(true);
+      const taken = await steerOnly;
+      expect(taken).toBeDefined();
+      harness.turns[beforeSteerRun]?.finish(undefined, "max_tokens");
+      await expect(mainTurn).resolves.toEqual({
+        ok: false,
+        error: "Harness stopped after reaching its output token limit",
+        limitStop: true,
+      });
+      await expect(taken?.settled).resolves.toEqual({ ok: false });
+    } finally {
+      await acp.stop();
+    }
   });
 
   it("asks the harness to close a session only when it advertises close", async () => {

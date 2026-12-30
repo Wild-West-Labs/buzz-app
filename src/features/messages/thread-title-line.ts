@@ -53,12 +53,16 @@ export function isThreadTitleLine(
 ): boolean {
   return (
     !!row.threadTitle &&
-    // A claim on the original covers the one line the author sent; a claim
-    // made in an edit covers the content the author keeps.
-    (!!row.threadTitleFromEdit || !/[\r\n]/.test(row.content.trim())) &&
     !!threadTitleText(row.content, row.attachments) &&
     !row.threadRootId &&
     (startsThreads || row.replyCount > 0) &&
+    canMinimizeMessage(row)
+  );
+}
+
+/** Rows that must keep host controls, notices or their own presentation. */
+export function canMinimizeMessage(row: ChannelMessage) {
+  return (
     row.delivery !== "failed" &&
     row.delivery !== "unknown" &&
     !row.forward &&
@@ -82,7 +86,7 @@ export function canClaimThreadTitle(row: ChannelMessage): boolean {
   return (
     !row.messageData &&
     !!(row.sourceContent ?? row.content).trim() &&
-    isThreadTitleLine({ ...row, threadTitle: true, threadTitleFromEdit: true })
+    isThreadTitleLine({ ...row, threadTitle: true })
   );
 }
 

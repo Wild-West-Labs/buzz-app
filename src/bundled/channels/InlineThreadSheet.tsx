@@ -36,6 +36,7 @@ import { holdsMessageLinkOffer } from "../../features/messages/use-message-link-
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import type { MessageLinkOrigin } from "../../features/messages/MessageRow";
 import type { ThreadPanelProps } from "../../features/messages/ThreadPanel";
+import { usePendingRequest } from "../../features/messages/use-pending-request";
 import type { PageNavigation } from "../../features/navigation/service";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
@@ -119,9 +120,11 @@ export function InlineThreadSheet({
   parent,
   rootId,
   messageId,
+  revealReply,
   linkNavigation,
   revealsFocus = true,
   composerOpening,
+  opening,
   tall,
   seen,
   close,
@@ -142,12 +145,16 @@ export function InlineThreadSheet({
   rootId: string;
   /** The reply a link named, which the thread opens at. */
   messageId?: string | undefined;
+  revealReply?: ThreadPanelProps["revealReply"];
   linkNavigation?: PageNavigation | undefined;
   /** False when the sheet draws behind something the person chose while it
    * was held: neither its reply box nor a linked reply takes focus as it is
    * revealed. */
   revealsFocus?: boolean | undefined;
   composerOpening?: ThreadPanelProps["composerOpening"];
+  /** The visit that opened the thread, which the sheet presents without
+   * routing. */
+  opening?: ThreadPanelProps["opening"];
   /** A layer sits over it: it grows to fit that layer until it closes. */
   tall: boolean;
   /** Records that the viewer has been shown the intro. */
@@ -174,6 +181,15 @@ export function InlineThreadSheet({
   const [focusRequest, setFocusRequest] = useState(0);
   const revealFocus = useRef(revealsFocus);
   revealFocus.current = revealsFocus;
+  const openedBy = useRef(opening);
+  openedBy.current = opening;
+  // The same sheet can outlive its opening or have none. Later input
+  // cancels this sheet's default even if navigation changes before reveal.
+  const pendingFocus = usePendingRequest(1);
+  const [openingFocus] = useState(() => document.activeElement);
+  const [openedFromPopup] = useState(() =>
+    Boolean(document.activeElement?.closest('[role="menu"], [role="dialog"]')),
+  );
   // A visit a page may claim is offered before the sheet draws: the view
   // beneath stays as it is until no page takes it, so a claimed thread opens
   // straight to its page.
@@ -239,7 +255,19 @@ export function InlineThreadSheet({
         quick={{
           placeholder,
           onReveal: () => {
-            if (revealFocus.current) setFocusRequest(1);
+            const focused = document.activeElement;
+            // A channel's automatic composer handoff may finish during reveal;
+            // another control's focus belongs to its owner.
+            if (
+              revealFocus.current &&
+              !openedBy.current?.interrupted &&
+              pendingFocus &&
+              (openedFromPopup ||
+                focused === openingFocus ||
+                focused === document.body ||
+                host.composer.contains(focused))
+            )
+              setFocusRequest(1);
           },
         }}
         spotlight={intro}
@@ -263,9 +291,11 @@ export function InlineThreadSheet({
                   <ConversationThread
                     messageId={messageId ?? rootId}
                     revealSelected={messageId !== undefined}
+                    revealReply={revealReply}
                     revealFocus={revealsFocus}
                     linkNavigation={linkNavigation}
                     composerOpening={composerOpening}
+                    opening={opening}
                     focusRequest={focusRequest}
                     onResolvedRoot={onResolvedRoot}
                     threadRootId={rootId}

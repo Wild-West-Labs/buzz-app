@@ -16,14 +16,13 @@ import { Field } from "../../shared/design-system/ui/Field";
 import { Header } from "../../shared/design-system/ui/Header";
 import { Input } from "../../shared/design-system/ui/Input";
 import { Select } from "../../shared/design-system/ui/Select";
-import { Textarea } from "../../shared/design-system/ui/Textarea";
 import { CopyLabel, useCopyFeedback } from "../../shared/CopyFeedback";
 import type { AgentKeys } from "./agent-keys";
 import type { CreateTrigger } from "./create-trigger";
-import { choices } from "./FilterEditor";
+import { ExpressionFields } from "./ExpressionFields";
+import { choices } from "./fields";
 import {
   configureBody,
-  DEFAULT_EXPRESSIONS,
   DELIVERY_MODES,
   type DeliveryMode,
   type Expressions,
@@ -31,26 +30,30 @@ import {
   expressionsBody,
   gatewayMessage,
   httpsOrigin,
-  isVendor,
   type IntegrationSettings,
   integrationSettings,
   listGatewayIntegrations,
   notApplied,
-  PROVIDER_DEFAULTS,
-  PROVIDERS,
   secretBody,
   staleRevision,
-  UPDATE_BEHAVIOURS,
   type UpdateBehaviour,
   useGateway,
-  type WebhookGatewayProvider,
 } from "./gateway";
 import {
   type Integration,
   latestIntegrationSources,
-  ownerLabel,
+  useChannelNames,
+  useIdentities,
 } from "./integrations";
+import { IdentityName, OwnerName, RowAvatar } from "./IdentityName";
 import { summarizePagerDutyFilter } from "./pagerduty-filter";
+import {
+  DEFAULT_EXPRESSIONS,
+  isVendor,
+  providerFor,
+  providersForCreation,
+  type WebhookProvider,
+} from "./providers";
 import { parseSubscription, SUBSCRIPTION_TYPE } from "./subscriptions";
 import styles from "./Webhooks.module.css";
 
@@ -101,32 +104,25 @@ const noArchives = () => undefined;
 const message = (reason: unknown) =>
   reason instanceof Error ? reason.message : String(reason);
 
-function Expression({
-  label,
-  description,
-  value,
-  disabled,
-  rows = 2,
-  onChange,
-}: {
-  label: string;
-  description?: string;
-  value: string;
-  disabled: boolean;
-  rows?: number;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <Field label={label} description={description}>
-      <Textarea
-        variant="code"
-        rows={rows}
-        value={value}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </Field>
-  );
+function secretDescription(
+  provider: WebhookProvider,
+  reset: boolean,
+  saved: boolean,
+) {
+  if (provider.id === "buildkite") {
+    if (saved) return;
+    const steps =
+      "In Buildkite, enable HMAC signatures and select only build.finished. Paste the webhook token here.";
+    return reset
+      ? `${steps} Saving replaces the current secret immediately.`
+      : `${steps} To finish later, reopen this webhook and choose Reset secret.`;
+  }
+  const vendor = isVendor(provider);
+  if (reset)
+    return `${vendor ? `Paste the new secret from ${provider.name}.` : "Paste the new secret your sender signs its requests with."} Saving replaces the current secret immediately.`;
+  return vendor
+    ? `Paste the secret ${provider.name} shows after you create the subscription.`
+    : "Paste the secret your sender signs its requests with.";
 }
 
 function Secret({
@@ -140,13 +136,12 @@ function Secret({
 }: {
   gateway: Gateway;
   relay: string;
-  provider: WebhookGatewayProvider;
+  provider: WebhookProvider;
   integrationId: string;
   initialRevision?: number | undefined;
   onSaved?: ((settings: unknown) => void) | undefined;
   reset?: boolean;
 }) {
-  const vendor = isVendor(provider);
   const [editing, setEditing] = useState(!reset);
   const [revision, setRevision] = useState(initialRevision);
   const [secret, setSecret] = useState("");
@@ -242,13 +237,7 @@ function Secret({
     <>
       <Field
         label={reset ? "New signing secret" : "Signing secret"}
-        description={
-          reset
-            ? `${vendor ? `Paste the new secret from ${provider.name}.` : "Paste the new secret your sender signs its requests with."} Saving replaces the current secret immediately.`
-            : vendor
-              ? `Paste the secret ${provider.name} shows after you create the subscription.`
-              : "Paste the secret your sender signs its requests with."
-        }
+        description={secretDescription(provider, reset, saved)}
       >
         <Input
           type="password"
@@ -296,6 +285,7 @@ function EditExpressions({
   gateway,
   relay,
   id,
+  provider,
   settings,
   onSaved,
   reload,
@@ -303,6 +293,7 @@ function EditExpressions({
   gateway: Gateway;
   relay: string;
   id: string;
+  provider: string;
   settings: IntegrationSettings;
   onSaved: (settings: unknown) => void;
   reload: () => Promise<IntegrationSettings>;
@@ -396,48 +387,15 @@ function EditExpressions({
 
   const callerSelects = draft.mode === "caller_selects_channel";
   const locked = busy || conflict || !!pending.current;
-  const edit = (key: keyof Expressions) => (value: string) =>
-    setDraft({
-      ...draft,
-      expressions: { ...draft.expressions, [key]: value },
-    });
-  const grouping = UPDATE_BEHAVIOURS.find(
-    ([action]) => action === draft.action,
-  )?.[1];
   return (
     <>
-      <Expression
-        label="Channel expression"
-        description={
-          callerSelects
-            ? "Required. Resolves each delivery to a channel ID."
-            : "Used when the provider selects the destination channel."
-        }
-        value={draft.expressions.channel}
+      <ExpressionFields
+        provider={provider}
+        mode={draft.mode}
+        behaviour={draft.action}
+        expressions={draft.expressions}
         disabled={locked}
-        onChange={edit("channel")}
-      />
-      <Expression
-        label="Message expression"
-        description="Leave blank to use the gateway's default message."
-        value={draft.expressions.message}
-        disabled={locked}
-        onChange={edit("message")}
-      />
-      <Expression
-        label="Message data expression"
-        description="Optional. A card layout for the message."
-        rows={draft.expressions.messageData ? 10 : 2}
-        value={draft.expressions.messageData}
-        disabled={locked}
-        onChange={edit("messageData")}
-      />
-      <Expression
-        label="Group id expression"
-        description={`Leave blank to post each delivery as a new message. For a repeated group ID, this webhook uses “${grouping}”.`}
-        value={draft.expressions.groupId}
-        disabled={locked}
-        onChange={edit("groupId")}
+        onChange={(expressions) => setDraft({ ...draft, expressions })}
       />
       <div className={styles.buttons}>
         <Button
@@ -535,10 +493,11 @@ function Form({
   onSecretSaved: (id: string, settings: unknown) => void;
 }) {
   const relay = httpsOrigin(community);
-  const first = PROVIDERS[0];
-  const preset = first && PROVIDER_DEFAULTS[first.provider];
+  const providers = providersForCreation(relay);
+  const first = providers[0];
+  const preset = first?.preset;
   const [name, setName] = useState(first?.name ?? "");
-  const [providerId, setProviderId] = useState(first?.provider ?? "");
+  const [providerId, setProviderId] = useState(first?.id ?? "");
   const [mode, setMode] = useState<DeliveryMode>("channel_subscriptions");
   const [behaviour, setBehaviour] = useState<UpdateBehaviour>(
     preset?.behaviour ?? "new_message",
@@ -556,7 +515,7 @@ function Form({
   const [sent, setSent] = useState(false);
   const busy = step >= 0 && !finished && !error;
   const authorize = host.prepareRemoteAgentAuthorization;
-  const provider = PROVIDERS.find((entry) => entry.provider === providerId);
+  const provider = providers.find((entry) => entry.id === providerId);
   const lifetime = useRef(new AbortController());
   useEffect(() => {
     const mounted = new AbortController();
@@ -564,21 +523,25 @@ function Form({
     return () => mounted.abort();
   }, []);
 
-  function chooseProvider(next: WebhookGatewayProvider | undefined) {
-    const defaults = next && PROVIDER_DEFAULTS[next.provider];
+  function chooseProvider(next: WebhookProvider | undefined) {
+    const defaults = next?.preset;
     setName((current) =>
       !current.trim() || current === provider?.name
         ? (next?.name ?? "")
         : current,
     );
-    setProviderId(next?.provider ?? "");
+    if (next?.id !== providerId) setSecret("");
+    setProviderId(next?.id ?? "");
     setExpressions(defaults ?? DEFAULT_EXPRESSIONS);
     setBehaviour(defaults?.behaviour ?? "new_message");
-    setAdvanced((open) => open || !defaults);
+    setAdvanced(
+      (open) =>
+        open ||
+        !defaults ||
+        (mode === "caller_selects_channel" && !defaults.channel.trim()),
+    );
   }
 
-  const edit = (key: keyof Expressions) => (value: string) =>
-    setExpressions((current) => ({ ...current, [key]: value }));
   const grouped = behaviour !== "new_message";
   const complete =
     !!provider &&
@@ -625,12 +588,17 @@ function Form({
         setStep(2);
         pending.sent ??= configureBody({
           agent,
-          provider: provider.provider,
+          provider: provider.id,
           mode,
           behaviour,
           expressions,
           revision: 1,
           ...(provider.secret === "required" && { secret: secret.trim() }),
+          // The gateway needs a secret before it issues a URL. Buildkite
+          // issues its token only after the owner enters that URL there.
+          ...(provider.secret === "after" && {
+            secret: crypto.randomUUID() + crypto.randomUUID(),
+          }),
         });
         setSent(true);
         const reply = await gateway.createIntegration(relay, pending.sent);
@@ -673,10 +641,10 @@ function Form({
           value={providerId}
           disabled={bound}
           groups={choices(
-            PROVIDERS.map((entry) => [entry.provider, entry.name] as const),
+            providers.map((entry) => [entry.id, entry.name] as const),
           )}
           onValueChange={(id) =>
-            chooseProvider(PROVIDERS.find((entry) => entry.provider === id))
+            chooseProvider(providers.find((entry) => entry.id === id))
           }
         />
       </fieldset>
@@ -689,7 +657,14 @@ function Form({
           value={mode}
           disabled={bound}
           groups={choices(DELIVERY_MODES)}
-          onValueChange={(next) => setMode(next as DeliveryMode)}
+          onValueChange={(next) => {
+            setMode(next as DeliveryMode);
+            if (
+              next === "caller_selects_channel" &&
+              !expressions.channel.trim()
+            )
+              setAdvanced(true);
+          }}
         />
       </fieldset>
       <details
@@ -700,50 +675,19 @@ function Form({
         <summary className={styles.sectionTitle}>Advanced formatting</summary>
         <div className={styles.sectionBody}>
           <p className={styles.help}>
-            {provider && PROVIDER_DEFAULTS[providerId]
+            {provider?.preset
               ? `Filled in from the ${provider.name} preset.`
               : `${provider?.name ?? "This provider"} has no preset. Write the message expression.`}
           </p>
-          {mode === "caller_selects_channel" && (
-            <Expression
-              label="Channel expression"
-              description="Resolves each delivery to the destination channel ID."
-              value={expressions.channel}
-              disabled={locked}
-              onChange={edit("channel")}
-            />
-          )}
-          <Select
-            label="Updates"
-            variant="field"
-            value={behaviour}
+          <ExpressionFields
+            provider={providerId}
+            mode={mode}
+            behaviour={behaviour}
+            expressions={expressions}
             disabled={locked}
-            groups={choices(UPDATE_BEHAVIOURS)}
-            onValueChange={(next) => setBehaviour(next as UpdateBehaviour)}
+            onChange={setExpressions}
+            creation={{ advanced, setBehaviour }}
           />
-          <Expression
-            label="Message expression"
-            value={expressions.message}
-            disabled={locked}
-            onChange={edit("message")}
-          />
-          <Expression
-            label="Message data expression"
-            description="Optional. A card layout for the message; see the plugin's README."
-            rows={expressions.messageData ? 10 : 2}
-            value={expressions.messageData}
-            disabled={locked}
-            onChange={edit("messageData")}
-          />
-          {grouped && (
-            <Expression
-              label="Group id expression"
-              description="Required for grouped updates. Deliveries with the same id update one message."
-              value={expressions.groupId}
-              disabled={locked}
-              onChange={edit("groupId")}
-            />
-          )}
         </div>
       </details>
       {provider && provider.secret !== "none" && !registered && (
@@ -764,9 +708,11 @@ function Form({
             </Field>
           ) : (
             <p className={styles.help}>
-              {isVendor(provider)
-                ? `${provider.name} shows a signing secret after you add the webhook there. Save it here right after you create the webhook.`
-                : "To have deliveries verified, save the secret your sender signs its requests with right after you create the webhook."}
+              {provider.secret === "after"
+                ? "Add the webhook URL to Buildkite after creation. Buzz can verify builds once you save the Buildkite webhook token here."
+                : isVendor(provider)
+                  ? `${provider.name} shows a signing secret after you add the webhook there. Save it here right after you create the webhook.`
+                  : "To have deliveries verified, save the secret your sender signs its requests with right after you create the webhook."}
             </p>
           )}
         </fieldset>
@@ -826,7 +772,7 @@ function Form({
               : "Send your webhook requests to this URL:"}
           </p>
           <WebhookUrl url={registered.url} copyText={host.writeClipboardText} />
-          {provider.secret === "optional" && (
+          {(provider.secret === "optional" || provider.secret === "after") && (
             <Secret
               gateway={gateway}
               relay={relay}
@@ -885,7 +831,6 @@ function IntegrationDetail({
   gateway,
   relay,
   integration,
-  channelName,
   copyText,
   remove,
   onSaved,
@@ -897,26 +842,32 @@ function IntegrationDetail({
   integration: Readonly<{
     id: string;
     agent: string;
-    name: string;
+    name: string | undefined;
     owner?: string | undefined;
     url?: string | undefined;
     provider?: string | undefined;
     settings?: unknown;
   }>;
-  channelName: (id: string) => string;
   copyText: Services["host"]["writeClipboardText"];
   remove: (() => Promise<void>) | undefined;
   onSaved: (settings: unknown) => void;
   reload: () => Promise<IntegrationSettings>;
 }) {
-  const provider = PROVIDERS.find(
-    (entry) => entry.provider === integration.provider,
-  );
+  const provider = providerFor(integration.provider);
   const owned = remove !== undefined;
   const settings = integrationSettings(integration.settings);
   const { subscriptions, error } = useSubscribedChannels(
     session,
     integration.agent,
+  );
+  const identity = useIdentities(session, [
+    integration.owner,
+    integration.agent,
+  ]);
+  const source = identity(integration.agent, integration.name, true);
+  const channelName = useChannelNames(
+    session.channels,
+    (subscriptions ?? []).map(({ channel }) => channel),
   );
   const sorted = [...(subscriptions ?? [])].sort((a, b) =>
     channelName(a.channel).localeCompare(channelName(b.channel)),
@@ -940,10 +891,14 @@ function IntegrationDetail({
   return (
     <section aria-label="Integration detail" className={styles.form}>
       <header className={styles.paneHeader}>
-        <h3 className={styles.paneTitle}>{integration.name}</h3>
+        <h3 className={styles.paneTitle}>{source.name}</h3>
         <p className={styles.hint}>
-          {ownerLabel(session.viewer, integration.owner)} · source agent{" "}
-          {integration.agent.slice(0, 8)}
+          <OwnerName
+            viewer={session.viewer}
+            owner={integration.owner}
+            identity={identity}
+          />{" "}
+          · source agent <IdentityName identity={source} />
         </p>
         {!owned && (
           <p className={styles.help}>
@@ -965,6 +920,7 @@ function IntegrationDetail({
               gateway={gateway}
               relay={relay}
               id={integration.id}
+              provider={integration.provider ?? ""}
               settings={settings}
               onSaved={onSaved}
               reload={reload}
@@ -1024,7 +980,7 @@ function IntegrationDetail({
         <section aria-label="Delete webhook" className={styles.section}>
           {confirming && (
             <p className={styles.help}>
-              Delete {integration.name}? Its URL will stop accepting deliveries.
+              Delete {source.name}? Its URL will stop accepting deliveries.
               {session.archives?.writable &&
                 " Its source agent will be archived."}{" "}
               Existing messages will stay in Buzz.
@@ -1077,10 +1033,6 @@ function Webhooks({
   session,
   community,
 }: Shared & { session: Session; community: string; create: CreateTrigger }) {
-  const list = useSyncExternalStore(
-    session.channels.subscribeList,
-    session.channels.list,
-  );
   useEffect(() => session.channels.ensureList(), [session]);
   const [revision, setRevision] = useState(0);
   const relay = httpsOrigin(community);
@@ -1179,10 +1131,7 @@ function Webhooks({
       provider,
       url,
       settings,
-      name:
-        namesByAgent.get(agent) ??
-        PROVIDERS.find((entry) => entry.provider === provider)?.name ??
-        provider,
+      name: namesByAgent.get(agent),
       owner: session.viewer as string | undefined,
     }),
   );
@@ -1203,19 +1152,34 @@ function Webhooks({
         !archived.has(source.agent) &&
         source.owner !== session.viewer,
     );
+  const identity = useIdentities(
+    session,
+    [...mine, ...others].flatMap((entry) => [entry.owner, entry.agent]),
+  );
+  // Only a source profile's name labels an integration, so registrations
+  // without one stay apart by their source agent's key.
+  const source = (entry: { agent: string; name: string | undefined }) =>
+    identity(entry.agent, entry.name, true);
   const yoursFirst = (entry: { owner?: string | undefined }) =>
     entry.owner === session.viewer ? 0 : 1;
   const sorted = [...mine, ...others].sort(
-    (a, b) => yoursFirst(a) - yoursFirst(b) || a.name.localeCompare(b.name),
+    (a, b) =>
+      yoursFirst(a) - yoursFirst(b) ||
+      source(a).name.localeCompare(source(b).name),
   );
   const creating = selected === CREATE;
-  const chosen =
-    selected ?? sorted.find((entry) => listed.has(entry.agent))?.id;
+  // The integration opened by default stays open while it's listed, so a
+  // rename that reorders the list doesn't swap the pane and drop its draft.
+  const [opening, setOpening] = useState<string>();
+  const open =
+    selected !== undefined
+      ? undefined
+      : mine.some((entry) => entry.id === opening)
+        ? opening
+        : sorted.find((entry) => listed.has(entry.agent))?.id;
+  if (open !== opening) setOpening(open);
+  const chosen = selected ?? open;
   const current = sorted.find((entry) => entry.id === chosen);
-  const names = new Map(
-    list.channels.map((channel) => [channel.id, channel.name]),
-  );
-  const channelName = (id: string) => names.get(id) ?? id.slice(0, 8);
 
   function updateSettings(id: string, saved: unknown) {
     const next = integrationSettings(saved);
@@ -1309,12 +1273,20 @@ function Webhooks({
               <button
                 type="button"
                 className={styles.row}
+                data-avatar=""
                 aria-current={current === integration || undefined}
                 onClick={() => setSelected(integration.id)}
               >
-                <span className={styles.rowName}>{integration.name}</span>
+                <RowAvatar identity={source(integration)} />
+                <span className={styles.rowName}>
+                  {source(integration).name}
+                </span>
                 <span className={styles.hint}>
-                  {ownerLabel(session.viewer, integration.owner)}
+                  <OwnerName
+                    viewer={session.viewer}
+                    owner={integration.owner}
+                    identity={identity}
+                  />
                 </span>
               </button>
             </li>
@@ -1379,7 +1351,6 @@ function Webhooks({
           integration={current}
           onSaved={(saved) => updateSettings(current.id, saved)}
           reload={() => reloadSettings(current.id)}
-          channelName={channelName}
           copyText={host.writeClipboardText}
           remove={
             listed.has(current.agent)

@@ -35,6 +35,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     cache,
     localStorage,
     agents.storage,
+    agents.conversationReads,
   );
   const sync = () => {
     const snapshot = agents.snapshot();
@@ -124,6 +125,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
         title: "Settings",
         role: "settings",
         splitSettings: true,
+        reconcilesConfig: true,
         component: SettingsTab,
       },
       {

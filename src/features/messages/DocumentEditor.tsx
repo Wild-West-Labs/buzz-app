@@ -174,7 +174,6 @@ function DocumentFormattingToolbar({
         className={styles.editorToolbar}
         aria-label="Document formatting"
         aria-hidden={!present || undefined}
-        inert={!present}
         initial={hidden}
         animate={{ opacity: 1, y: "0rem" }}
         exit={hidden}
@@ -216,7 +215,6 @@ function FormattingToolbarAction({
       exit={{ opacity: 0, scale: instant ? 1 : 0.9 }}
       transition={{ duration: instant ? 0 : 0.22 }}
       aria-hidden={!present || undefined}
-      inert={!present}
     >
       {children}
     </motion.div>
@@ -375,6 +373,13 @@ export function DocumentEditor({
     if (sourceMode) onSourceChange?.(false);
     setLink((old) => old ?? input.current?.editLink() ?? undefined);
   }, [linkOpen, sourceMode, onSourceChange]);
+  const onLinkOpenChangeRef = useRef(onLinkOpenChange);
+  onLinkOpenChangeRef.current = onLinkOpenChange;
+  const leavingSource = sourceMode && !!onSourceChange;
+  useEffect(() => {
+    if (!linkOpen || link || leavingSource) return;
+    if (!input.current?.editLink()) onLinkOpenChangeRef.current(false);
+  }, [link, linkOpen, leavingSource]);
   const editLink = (edit?: ComposerLinkEdit) => {
     const next = edit ?? input.current?.editLink();
     if (!next) return;

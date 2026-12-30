@@ -8,11 +8,16 @@ import type {
   ProtectionBinding,
   ProtectionDefaults,
 } from "../agent-protection/service";
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import type { SessionScope } from "../agent-harness/session-scope";
-import { createEventVerifier, type RelayEvent } from "../relay/events";
+import {
+  createEventVerifier,
+  eventDto,
+  type RelayEvent,
+} from "../relay/events";
 import type { ControlAnswer, ControlRequest } from "./remote-stop";
 import { effectiveEditDto, effectiveEditFilter } from "../relay/effective-edit";
+import { RelayReadTooLarge } from "../relay/errors";
 import { verifyNativeSignatures } from "../relay/native";
 import { parseEvents } from "../relay/transport";
 import { importedEmojiPicture } from "./import-picture";
@@ -122,12 +127,14 @@ export type AgentUpload = Readonly<{
   duration?: number;
 }>;
 /** A community media blob saved to a local file for the agent; `data`
- * (base64) is the image itself when the agent can be shown it. */
+ * (base64) is the image itself when the agent can be shown it, and `preview`
+ * a resized copy when it is too large. */
 export type AgentMedia = Readonly<{
   path: string;
   type: string;
   size: number;
   data?: string;
+  preview?: string;
 }>;
 /** A repository's URL and the `Authorization` header Git sends there. */
 export type GitAuth = Readonly<{ url: string; header: string }>;
@@ -205,6 +212,15 @@ export type AgentsNative = {
     event: AgentEventTemplate,
     options?: PublishOptions,
   ): Promise<RelayEvent>;
+  signMessage?(
+    member: Membership & { owner: string },
+    event: AgentEventTemplate,
+  ): Promise<RelayEvent>;
+  postMessage?(
+    member: Membership & { owner: string },
+    event: RelayEvent,
+    canDispatch: () => boolean,
+  ): Promise<"confirmed" | "refused" | "unknown" | "retry">;
   /** Checks and decrypts the owner's control frame to the agent, in the copy
    * of the app that runs it; refused anywhere else, and for anything but a
    * fresh, unseen `cancel_turn` from the agent's owner. */
@@ -347,13 +363,39 @@ export const nativeAgents = (): AgentsNative | undefined =>
               tags: event.tags ?? [],
             },
           }),
+        signMessage: async ({ pubkey, relay, owner }, event) =>
+          eventDto(
+            await invoke("app_agent_sign_message", {
+              identity: { pubkey, relay, owner },
+              event,
+            }),
+          ),
+        postMessage: ({ pubkey, relay, owner }, signed, canDispatch) => {
+          const onPrepared = new Channel<string>((id) => {
+            void invoke("app_agent_dispatch_message", {
+              id,
+              allowed: canDispatch(),
+            }).catch(() => {});
+          });
+          return invoke("app_agent_post_message", {
+            identity: { pubkey, relay, owner },
+            signed,
+            onPrepared,
+          });
+        },
         decodeControl: ({ relay }, event) =>
           invoke("app_agent_control_decode", { relay, event }),
         answerControl: ({ pubkey, relay }, answer) =>
           invoke("app_agent_control_answer", { pubkey, relay, answer }),
         query: async ({ pubkey, relay }, filters) =>
           parseEvents(
-            await invoke("app_agent_query", { pubkey, relay, filters }),
+            await invoke("app_agent_query", { pubkey, relay, filters }).catch(
+              (error) => {
+                throw error === "Agent response is too large"
+                  ? new RelayReadTooLarge()
+                  : error;
+              },
+            ),
             verifyAgentRead,
           ),
         artifactSummaries: async ({ pubkey, relay }, filter) =>

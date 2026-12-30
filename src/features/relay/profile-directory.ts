@@ -9,6 +9,7 @@ import {
   verifiedProfileSubject,
   type VerifiedProfileAuthority,
   type VerifiedProfileFilter,
+  type VerifiedProfileResume,
   type VerifiedProfileSink,
 } from "./verified-profile";
 import { retryRead } from "./read-retry";
@@ -49,6 +50,9 @@ export interface ProfileQueries {
   event?(pubkey: string): RelayEvent | undefined;
   /** Identities a completed read found no profile for, until one arrives. */
   unnamed?(): ReadonlySet<string>;
+  /** Whether a completed read on this connection found no kind 0 for the
+   * identity. Unlike `unnamed`, true even when a verified profile names it. */
+  absent?(pubkey: string): boolean;
   /** Cryptographically verified owner of the retained signed profile head. */
   owner?(pubkey: string): string | undefined;
   /** Moves each time a full cache clear or dispose drops every loaded profile.
@@ -105,6 +109,12 @@ export interface ProfileQueries {
 /** Authors per profile read, the reader's largest page. A page that fills it
  * may have left out authors who do have a profile. */
 const PROFILE_PAGE = 500;
+const PUBKEY = /^[0-9a-f]{64}$/;
+/** The distinct asked-for identities that can have a profile. The relay
+ * refuses a whole read for one author it cannot parse, which would leave every
+ * other name on that page unread. */
+const profileIds = (ids: readonly string[]) =>
+  [...new Set(ids)].filter((id) => typeof id === "string" && PUBKEY.test(id));
 /** The longest a live-delivered want waits before its first read. */
 export const LIVE_READ_JITTER_MS = 2000;
 /** How long a released reservation holds the limit up. */
@@ -126,9 +136,9 @@ export function createProfileDirectory(
       | ((signal: AbortSignal) => Promise<VerifiedProfileAuthority | null>)
       | undefined;
     subscribe(
-      filter: VerifiedProfileFilter,
+      filters: readonly VerifiedProfileFilter[],
       sink: VerifiedProfileSink,
-    ): (() => void) | undefined;
+    ): (() => VerifiedProfileResume | undefined) | undefined;
   },
   archives?: Pick<IdentityArchives, "snapshot" | "subscribe" | "ensure">,
   statuses?: {
@@ -201,6 +211,10 @@ export function createProfileDirectory(
   // reread them: the live profiles route delivers a later kind 0. Scheduling
   // state only; `unnamed` is what consumers see, and it survives reconnect.
   const absent = new Set<string>();
+  // A verified name can cover a missing kind 0. If both the name and the
+  // unnamed marker were evicted, read again.
+  const knownAbsent = (id: string) =>
+    absent.has(id) && (unnamed.has(id) || snapshot.has(id));
   // Keys with kind-0 metadata. A verified-only overlay must not satisfy ensure.
   let loaded: ReadonlySet<string> = new Set();
   let controller = new AbortController();
@@ -231,6 +245,7 @@ export function createProfileDirectory(
       },
       verification.refresh,
       (id) => observed.has(id),
+      (id) => kept.has(id),
     );
   function flushVerified() {
     clearTimeout(verifiedFlush);
@@ -532,7 +547,7 @@ export function createProfileDirectory(
   }
   async function ensureLive(ids: readonly string[], withStatuses: boolean) {
     if (closed) throw new DOMException("Session closed", "AbortError");
-    const unique = [...new Set(ids)];
+    const unique = profileIds(ids);
     if (unique.length > limit)
       throw new Error("Profile request exceeds the directory budget");
     const claim = withStatuses ? statuses?.prefetch(unique) : undefined;
@@ -541,7 +556,7 @@ export function createProfileDirectory(
         !pending.has(id) &&
         !loaded.has(id) &&
         !events.peek(id) &&
-        !(absent.has(id) && unnamed.has(id)),
+        !knownAbsent(id),
     );
     // Nothing would be read: join what is pending and mark the hits used.
     if (!wanted && !claim)
@@ -585,7 +600,7 @@ export function createProfileDirectory(
     promote = true,
   ) {
     if (closed) throw new DOMException("Session closed", "AbortError");
-    const unique = [...new Set(ids)];
+    const unique = profileIds(ids);
     // Someone asks for a waiting identity outside the delay: read now.
     if (promote && liveWait && unique.some((id) => liveWait?.ids.has(id)))
       startLive();
@@ -625,9 +640,7 @@ export function createProfileDirectory(
             // A folded page is loaded before its publish.
             loaded.has(id) ||
             events.peek(id) ||
-            // Only while still reported unnamed, so a skip never leaves an
-            // identity neither named nor unnamed.
-            (priority === "background" && absent.has(id) && unnamed.has(id))
+            (priority === "background" && knownAbsent(id))
           ))
       );
     });
@@ -824,6 +837,7 @@ export function createProfileDirectory(
         : ensure(ids, priority, false, options?.withStatuses),
     event: (pubkey: string) => events.peek(pubkey),
     unnamed: () => unnamed,
+    absent: (pubkey: string) => absent.has(pubkey),
     generation: () => generation,
     reserve,
     limit: () => opened,

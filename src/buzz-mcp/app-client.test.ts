@@ -120,8 +120,12 @@ it.each(["call", "route"])(
       read: vi.fn(),
       memories: async () => ({ entries: [], partial: false }),
       signal: route.signal,
+      normalCompletionReason: "Completed normally",
       ...(scope === "call" ? { callSignal: call.signal } : {}),
     });
+    expect(client.normalCompletionReason).toBe(
+      scope === "call" ? "Completed normally" : undefined,
+    );
     const reason = new Error("Tool stopped");
     (scope === "call" ? call : route).abort(reason);
     expect(() => client.signal?.throwIfAborted()).toThrow(reason);
@@ -249,6 +253,31 @@ it("keeps a relay with no key apart from a key it can't tell", () => {
   expect(
     "searchFrom" in appClient(agent, { ...options, searchFrom: undefined }),
   ).toBe(false);
+  expect(
+    "archives" in appClient(agent, { ...options, archives: undefined }),
+  ).toBe(false);
+});
+
+it("forwards shared archives and withholds their result when the owning turn ends", async () => {
+  const pending = gate<{ status: "ready"; archived: readonly string[] }>();
+  const read = vi.fn(() => pending.promise);
+  let live = true;
+  const client = appClient({ pubkey: "agent" } as AgentHandle, {
+    read: vi.fn(),
+    memories: async () => ({ entries: [], partial: false }),
+    archives: { supported: true, read },
+    check: () => {
+      if (!live) throw new Error("retired");
+    },
+  });
+  expect(client.archives?.supported).toBe(true);
+  const inflight = client.archives?.read();
+  expect(read).toHaveBeenCalledOnce();
+  live = false;
+  pending.resolve({ status: "ready", archived: [] });
+  await expect(inflight).rejects.toThrow("retired");
+  await expect(client.archives?.read()).rejects.toThrow("retired");
+  expect(read).toHaveBeenCalledOnce();
 });
 
 it("withholds a query result when the owning turn ends during the read", async () => {
@@ -594,14 +623,30 @@ it("offers the handle's settings, checking the turn before each call", () => {
   expect(settings.get).not.toHaveBeenCalled();
 });
 
+it("answers routed-subthread checks from the agent's handle", () => {
+  const client = appClient(
+    {
+      pubkey: "agent",
+      isRoutedSubthread: (_c: string, r: string) => r === "a",
+    } as unknown as AgentHandle,
+    {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+    },
+  );
+  expect(client.isRoutedSubthread?.("c", "a")).toBe(true);
+  expect(client.isRoutedSubthread?.("c", "b")).toBe(false);
+});
+
 it("forwards workspace discovery and one-use filing only while the app client is live", async () => {
   let live = true;
   const file = vi.fn(async () => {});
   const list = vi.fn(async () => [{ id: "work", name: "Work" }]);
   const prepare = vi.fn(async () => file);
   const client = appClient(
-    { workspaces: { list, prepare } } as unknown as AgentHandle,
+    { workspaces: () => ({ list, prepare }) } as unknown as AgentHandle,
     {
+      workspaceContext: { channel: "private-chat" },
       read: async () => new Uint8Array(),
       memories: async () => ({ entries: [], partial: false }),
       check: () => {
@@ -639,9 +684,10 @@ it("rejects app retirement after a completed placement without undoing it", asyn
   });
   const client = appClient(
     {
-      workspaces: { list: async () => [], prepare: async () => file },
+      workspaces: () => ({ list: async () => [], prepare: async () => file }),
     } as unknown as AgentHandle,
     {
+      workspaceContext: { channel: "private-chat" },
       read: async () => new Uint8Array(),
       memories: async () => ({ entries: [], partial: false }),
       check: () => {
@@ -671,6 +717,7 @@ it("rejects app retirement after a completed placement without undoing it", asyn
 it("does not expose workspace capability on unsupported handles", () => {
   expect(
     appClient({} as AgentHandle, {
+      workspaceContext: { channel: "private-chat" },
       read: async () => new Uint8Array(),
       memories: async () => ({ entries: [], partial: false }),
     }).workspaces,

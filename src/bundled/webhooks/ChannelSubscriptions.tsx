@@ -17,9 +17,11 @@ import { Button } from "../../shared/design-system/ui/Button";
 import { Header } from "../../shared/design-system/ui/Header";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Select } from "../../shared/design-system/ui/Select";
-import { choices, FilterEditor } from "./FilterEditor";
+import { choices } from "./fields";
+import { FilterEditor } from "./FilterEditor";
 import { type GatewayHost, useGateway } from "./gateway";
-import { ownerLabel, useIntegrations } from "./integrations";
+import { IdentityName, OwnerName, RowAvatar } from "./IdentityName";
+import { ownerLabel, useIdentities, useIntegrations } from "./integrations";
 import { summarizePagerDutyFilter } from "./pagerduty-filter";
 import {
   addMember,
@@ -110,22 +112,32 @@ function ChannelSubscriptions({
   const archiveError =
     archiveState?.status === "error" && archiveState.readAt === undefined;
   const inventory = status === "live" || status === "stale";
+  const mine = (owner?: string) => !!owner && owner === session.viewer;
   const available = (
     archivePending || archiveError || !inventory ? [] : (integrations ?? [])
-  ).filter(
-    (entry) => !subscribed.has(entry.agent) && !archivedAgents.has(entry.agent),
-  );
+  )
+    .filter(
+      (entry) =>
+        !subscribed.has(entry.agent) && !archivedAgents.has(entry.agent),
+    )
+    .sort((a, b) => Number(mine(b.owner)) - Number(mine(a.owner)));
+  const identity = useIdentities(session, [
+    ...subscriptions.map((entry) => entry.agent),
+    ...(integrations ?? []).map((entry) => entry.owner),
+  ]);
   const describe = (pubkey: string) =>
     integrations?.find((entry) => entry.agent === pubkey);
+  // Only a source profile's name labels an integration, so sources without
+  // one stay apart by their key.
+  const sourceOf = (pubkey: string) =>
+    identity(pubkey, describe(pubkey)?.name, true);
   const current =
     subscriptions.find((entry) => entry.agent === selected) ??
     (selected === ADD ? undefined : subscriptions[0]);
   const adding = !current;
-  const chosen =
-    current?.agent ??
-    (available.some((entry) => entry.agent === agent)
-      ? agent
-      : (available[0]?.agent ?? ""));
+  const choice =
+    available.find((entry) => entry.agent === agent) ?? available[0];
+  const chosen = current?.agent ?? choice?.agent ?? "";
   const dirty = current ? filter.trim() !== current.filter : true;
   const members = session.memberAdministration;
   const roles = useSyncExternalStore(members.subscribe, () =>
@@ -135,6 +147,14 @@ function ChannelSubscriptions({
     if (members.available) void members.refresh(channelId).catch(() => {});
   }, [members, channelId]);
   const canManage = roles.status === "ready" && roles.authority.canManage;
+  // Profiles can arrive late. Once we show one of yours, keep that choice
+  // even if the owner drops out of the profile cache before you subscribe.
+  const ownedChoice =
+    adding && canManage && mine(choice?.owner) ? choice?.agent : undefined;
+  useEffect(() => {
+    if (ownedChoice) setAgent(ownedChoice);
+  }, [ownedChoice]);
+
   const readOnly = !members.available
     ? NO_MEMBER_CHANGES
     : roles.status === "ready"
@@ -273,21 +293,27 @@ function ChannelSubscriptions({
           <ul>
             {subscriptions.map((subscription) => {
               const integration = describe(subscription.agent);
+              const source = sourceOf(subscription.agent);
               const active = current?.agent === subscription.agent;
               return (
                 <li key={subscription.agent}>
                   <button
                     type="button"
                     className={styles.row}
+                    data-avatar=""
                     aria-current={active || undefined}
                     disabled={!!busy}
                     onClick={() => setSelected(subscription.agent)}
                   >
-                    <span className={styles.rowName}>
-                      {integration?.name ?? subscription.agent.slice(0, 8)}
-                    </span>
+                    <RowAvatar identity={source} />
+                    <span className={styles.rowName}>{source.name}</span>
                     <span className={styles.hint}>
-                      {ownerLabel(session.viewer, integration?.owner)} ·{" "}
+                      <OwnerName
+                        viewer={session.viewer}
+                        owner={integration?.owner}
+                        identity={identity}
+                      />{" "}
+                      ·{" "}
                       {summarizePagerDutyFilter(subscription.filter) ??
                         "custom expression"}
                     </span>
@@ -358,7 +384,7 @@ function ChannelSubscriptions({
                 groups={choices(
                   available.map((entry) => [
                     entry.agent,
-                    `${entry.name} (${ownerLabel(session.viewer, entry.owner)})`,
+                    `${sourceOf(entry.agent).name} (${ownerLabel(session.viewer, entry.owner, identity)})`,
                   ]),
                 )}
                 onValueChange={setAgent}
@@ -371,12 +397,14 @@ function ChannelSubscriptions({
           </>
         ) : (
           <header className={styles.paneHeader}>
-            <h3 className={styles.paneTitle}>
-              {describe(current.agent)?.name ?? current.agent.slice(0, 8)}
-            </h3>
+            <h3 className={styles.paneTitle}>{sourceOf(current.agent).name}</h3>
             <p className={styles.hint}>
-              {ownerLabel(session.viewer, describe(current.agent)?.owner)} ·
-              source agent {current.agent.slice(0, 8)}
+              <OwnerName
+                viewer={session.viewer}
+                owner={describe(current.agent)?.owner}
+                identity={identity}
+              />{" "}
+              · source agent <IdentityName identity={sourceOf(current.agent)} />
             </p>
           </header>
         )}
@@ -386,7 +414,10 @@ function ChannelSubscriptions({
               key={`${current?.agent ?? ADD}:${form}`}
               value={filter}
               disabled={!!busy || !canManage}
-              onChange={setFilter}
+              onChange={(value) => {
+                if (adding) setAgent(chosen);
+                setFilter(value);
+              }}
             />
             {!canManage && (
               <p role="status" className={styles.help}>

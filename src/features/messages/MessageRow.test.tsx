@@ -3,7 +3,15 @@ import {
   createLocalAgentActivity,
   REPLY_CORRELATION_MS,
 } from "../agents/local-activity";
-import { Profiler, StrictMode, useEffect, useState } from "react";
+import {
+  Activity,
+  Profiler,
+  StrictMode,
+  useEffect,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { ExpandedActivityGroupContext } from "./ActivityDisclosure";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
@@ -30,6 +38,8 @@ import {
   SPRING_LOAD_GRACE_MS,
 } from "./spring-loaded-drag";
 import { serializeSelection } from "./selection-copy";
+import { buzzCopyDocument } from "./composer-clipboard";
+import { projectComposerDocument } from "./composer-document";
 import { useShowingDraft } from "./draft-places";
 import { markThreadRoot } from "./missing-thread-roots";
 import { clearView, writeView } from "../../shared/view-state";
@@ -41,7 +51,9 @@ import {
   claimTranscriptFocus,
 } from "../profiles/target";
 import { renderToStaticMarkup } from "react-dom/server";
+import { forwardBody, forwardTag } from "../relay/forwarded-message";
 import { foldMessages } from "../relay/fold";
+import { emojiMatches } from "../relay/emoji";
 import { eventDto } from "../relay/events";
 import { createProfileDirectory } from "../relay/profile-directory";
 import {
@@ -53,13 +65,25 @@ import {
 } from "../relay/testing";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { ConversationPresentation } from "../conversation/ConversationPresentation";
+import { ActivityIndicatorPresentation } from "../conversation/typing-presentation";
 import { createMediaSeek } from "./collapsed-media";
 import { MessageRow } from "./MessageRow";
+import { TypingIndicator } from "./TypingIndicator";
 import { AgentResponsePreview } from "./AgentResponsePreview";
 import { OpenPinnedMessagesContext } from "./use-pins";
 import { ReportMessageProvider } from "./ReportMessageDialog";
 import { MessageContextMenus } from "./MessageActionBar";
-import { selectMessage } from "./message-selection";
+import {
+  MenuItem,
+  MenuSubmenu,
+  MenuSubmenuPopup,
+  MenuSubmenuTrigger,
+} from "../../shared/design-system/ui/Menu";
+import {
+  openSelectedMessageThread,
+  registerMessageList,
+  selectMessage,
+} from "./message-selection";
 import { ReplySummary } from "./ReplySummary";
 import { setClockPreference } from "../../shared/clock-preference";
 import {
@@ -67,10 +91,16 @@ import {
   formatItemTimestamp,
 } from "../../shared/datetime";
 import { MessageManagement } from "./MessageManagement";
-import type { ChannelMessage, Profile } from "../relay/contracts";
-import type { AttachmentRendererProps } from "../conversation/contracts";
+import type { Attachment, ChannelMessage, Profile } from "../relay/contracts";
+import type {
+  AttachmentRendererProps,
+  CardSizes,
+} from "../conversation/contracts";
 import type { UnreadCapability, UnreadSnapshot } from "../relay/unread";
 import { createRelaySession, type RelaySession } from "../relay/session";
+import { mediaUrl } from "../relay/transport";
+import { stubAnimationPlays } from "../profiles/avatar-animation-testing";
+import { readFileSync } from "node:fs";
 import type { TypingEntry } from "../relay/typing";
 import { LinkLabel } from "../../bundled/links/InlineLink";
 import { attestedOwner } from "../agents/owner-attestation";
@@ -116,10 +146,16 @@ it("discloses an automatic failure reply while keeping its original text availab
   const content =
     "Sorry, I couldn’t complete this request. Please try again in a new thread, or try a different model.";
   const props = {
-    row: { ...row, content, notice: "execution-failure" as const },
+    row: {
+      ...row,
+      authorId: "d".repeat(64),
+      content,
+      notice: "execution-failure" as const,
+    },
     profile: { name: "Spongebob", isAgent: true as const },
     media: () => undefined,
     onOpenLink: () => false,
+    canOpenLink: () => true,
     day: false,
     retry: undefined,
   };
@@ -132,6 +168,9 @@ it("discloses an automatic failure reply while keeping its original text availab
     expect(screen.queryByText(content)).not.toBeInTheDocument();
     fireEvent.click(details);
     expect(screen.getByText(content)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "View transcript" }),
+    ).toBeVisible();
     expect(details).toHaveAttribute("aria-expanded", "true");
     expect(details).toHaveAccessibleName(
       "Collapse activity history: Spongebob: Couldn’t finish",
@@ -199,6 +238,66 @@ it("keeps automatic failure explanations in the incoming agent frame for every r
   }
 });
 
+it("plays an agent's uploaded animation in the profile preview its message avatar opens", async () => {
+  const owner = createRelaySession(null);
+  const community = "https://community.test";
+  const loop = `${community}/media/${"2".repeat(64)}.gif`;
+  const picture = `${community}/media/${"1".repeat(64)}.png#buzz-anim=${encodeURIComponent(loop)}`;
+  const proxied = (url: string) =>
+    `/relay-media?url=${encodeURIComponent(url)}`;
+  const gif = readFileSync("tests/fixtures/attachment-media/animated.gif");
+  const fetcher = vi.fn(async (url: string) =>
+    url === proxied(loop) ? new Response(gif.slice()) : Response.json({}),
+  );
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubGlobal(
+    "Image",
+    class {
+      src = "";
+      decode = () => Promise.resolve();
+      removeAttribute() {}
+    },
+  );
+  const plays = stubAnimationPlays();
+  const showPopover = HTMLElement.prototype.showPopover;
+  HTMLElement.prototype.showPopover = function () {
+    this.style.display = "block";
+  };
+  const authorId = "ab".repeat(32);
+  const view = renderMessage({
+    row: { ...row, authorId },
+    profile: { name: "Mic", picture, isAgent: true },
+    canOpenLink: () => true,
+    session: {
+      ...owner.session,
+      media: (url: string) => mediaUrl(url, proxied, community),
+    },
+  });
+  try {
+    const avatar = screen.getByRole("button", { name: "View Mic profile" });
+    vi.spyOn(avatar, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(100, 100, 40, 40),
+    );
+    // The avatar beside the message stays still.
+    await act(() => new Promise((settled) => setTimeout(settled, 20)));
+    expect(fetcher).not.toHaveBeenCalledWith(proxied(loop), expect.anything());
+    fireEvent.keyDown(document, { key: "Tab" });
+    act(() => avatar.focus());
+    await screen.findByRole("dialog", { name: "Mic profile preview" });
+    await waitFor(() =>
+      expect(
+        document.querySelector("img[data-avatar-animation]"),
+      ).toHaveProperty("src", plays[0]),
+    );
+  } finally {
+    view.unmount();
+    owner.dispose();
+    HTMLElement.prototype.showPopover = showPopover;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  }
+});
+
 it.each([false, true])(
   "previews human and agent identities and preserves avatar navigation: %s",
   async (agentEnvelope) => {
@@ -232,7 +331,7 @@ it.each([false, true])(
         screen.queryByRole("dialog", { name: /profile preview/ }),
       ).toBeNull();
       fireEvent.mouseEnter(avatar);
-      fireEvent.mouseMove(avatar);
+      fireEvent.mouseMove(avatar, { movementX: 4 });
       await act(() => vi.advanceTimersByTimeAsync(PREVIEW_REST_MS));
       const preview = screen.getByRole("dialog", {
         name: `${authorId.slice(0, 10)} profile preview`,
@@ -420,10 +519,10 @@ it("keeps the byline name plain where profiles cannot open or the byline is scre
         stackPrevious
       />,
     );
-    // The continuation still has its avatar, but its byline is text only.
+    // A continuation omits the group avatar and keeps its byline as text only.
     expect(
-      screen.getByRole("button", { name: "View Mic profile" }),
-    ).toBeInTheDocument();
+      screen.queryByRole("button", { name: "View Mic profile" }),
+    ).toBeNull();
     const name = screen.getByText("Mic");
     expect(name.closest(".sr-only")).toBeInTheDocument();
     expect(name.closest('[role="button"]')).toBeNull();
@@ -683,6 +782,62 @@ it("renders the signed whole-thread total rather than only direct replies", () =
   );
   expect(html).toContain('aria-label="View thread: 3 replies"');
   expect(html).toContain("3 replies</span>");
+});
+it("draws the matching gutter mark's badge on a thread-title line", () => {
+  const title = {
+    ...row,
+    content: "Fix the login test",
+    threadTitle: true as const,
+  };
+  const none = [] as const;
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const TaskBadge = () => <svg data-testid="task-badge" />;
+  const marks = [
+    {
+      id: "task",
+      key: "example/task",
+      pluginId: "example",
+      revision: "one",
+      title: "Task",
+      matches: (message: { content: string }) =>
+        message.content === "Fix the login test",
+      badge: TaskBadge,
+    },
+  ];
+  const extensions = {
+    inline: empty,
+    tools: empty,
+    gutterMarks: { snapshot: () => marks, subscribe: () => () => {} },
+  };
+  const props = {
+    profile: { name: "Alex" },
+    media: () => undefined,
+    onOpenLink: () => false,
+    day: false,
+    retry: undefined,
+    onOpenThread: () => {},
+    extensions,
+  };
+  try {
+    const { rerender } = renderDom(<MessageRow row={title} {...props} />);
+    expect(screen.getByTestId("task-badge")).toBeInTheDocument();
+    // The line is named for the mark's kind.
+    expect(
+      screen.getByRole("button", {
+        name: /^Task by Alex: Fix the login test, /,
+      }),
+    ).toBeInTheDocument();
+    // A title no mark claims keeps the thread badge and name.
+    rerender(
+      <MessageRow row={{ ...title, content: "Another title" }} {...props} />,
+    );
+    expect(screen.queryByTestId("task-badge")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /^Thread by Alex: Another title, / }),
+    ).toBeInTheDocument();
+  } finally {
+    cleanup();
+  }
 });
 it("draws a thread-title root as one line that opens its thread, and in full in the thread", async () => {
   const open = vi.fn();
@@ -955,7 +1110,7 @@ it("draws a thread title's inline content, such as custom emoji, on its line", (
     cleanup();
   }
 });
-it("keeps a thread title's spoilers hidden, and the full row when it holds more than a title", () => {
+it("flattens multiline titles, hides spoilers and keeps renderer cards", () => {
   const subscribe = () => () => {};
   const empty: never[] = [];
   const title = { ...row, threadTitle: true as const };
@@ -979,31 +1134,30 @@ it("keeps a thread title's spoilers hidden, and the full row when it holds more 
     }).parentElement;
     expect(line?.textContent).toContain("Release details [Spoiler]");
     expect(line?.textContent).not.toContain("surprise");
-    // An edit that adds a body shows the whole message.
+    // An ordinary edit keeps the original title claim, even with a new body.
+    for (const edit of [{}, { edited: true as const }]) {
+      rerender(
+        <MessageRow
+          row={{ ...title, ...edit, content: "Release\n\nThe details" }}
+          {...props}
+        />,
+      );
+      expect(
+        screen.getByRole("button", {
+          name: edit.edited
+            ? /^Thread by Alex: Release The details \(edited\), /
+            : /^Thread by Alex: Release The details, /,
+        }),
+      ).toBeInTheDocument();
+    }
     rerender(
       <MessageRow
-        row={{ ...title, content: "Release\n\nThe details", edited: true }}
+        row={{ ...title, content: "Release\n\nThe details" }}
         {...props}
+        layout="thread"
       />,
     );
-    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
-    expect(screen.getByText("The details")).toBeInTheDocument();
-    // A claim made in an edit covers the whole body, flattened onto the line.
-    rerender(
-      <MessageRow
-        row={{
-          ...title,
-          threadTitleFromEdit: true,
-          content: "Release\n\nThe details",
-        }}
-        {...props}
-      />,
-    );
-    expect(
-      screen.getByRole("button", {
-        name: /^Thread by Alex: Release The details, /,
-      }),
-    ).toBeInTheDocument();
+    expect(screen.getByText("The details")).toBeVisible();
     // A message renderer that claims the root keeps its card.
     const cards = [
       {
@@ -1268,8 +1422,6 @@ it("shows attachment-bearing and file-only thread titles safely, and opens their
       }),
     ).toBeInTheDocument();
 
-    // Original claim with single-line text + attachment collapses; multi-line
-    // text + attachment on an original claim stays expanded.
     rerender(
       <MessageRow
         row={{
@@ -1288,21 +1440,6 @@ it("shows attachment-bearing and file-only thread titles safely, and opens their
         name: /^Thread by Alex: One line, 1 attachment, /,
       }),
     ).toBeInTheDocument();
-
-    rerender(
-      <MessageRow
-        row={{
-          ...row,
-          threadTitle: true,
-          content: "First line\nSecond line",
-          sourceContent:
-            "First line\nSecond line\n\n![shot.png](<https://relay.test/media/shot.png>)",
-          attachments: [shot],
-        }}
-        {...props}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
   } finally {
     cleanup();
   }
@@ -1505,6 +1642,179 @@ it("selects the opening root for a broadcast reply instead of its own row ID", (
   });
 });
 
+it("updates visible identity, mention, forward, and activity state for referenced people across list profile updates", async () => {
+  const validAuthor = "a".repeat(64);
+  const recipient = "b".repeat(64);
+  const stranger = "c".repeat(64);
+  const linked = "d".repeat(64);
+  const quoted = "e".repeat(64);
+  const linkedTarget = profileTarget(linked) as string;
+  const media = () => undefined;
+  const openLink = () => false;
+  const canOpenLink = () => true;
+  const mic: Profile = {
+    name: "Mic Canonical",
+    verified: {
+      displayName: "Mic Canonical",
+      username: "mic",
+      issuerLabel: "Relay",
+      verifiedAt: 1,
+      status: "checked",
+      multipleIssuers: false,
+    },
+  };
+  const avery: Profile = { name: "Avery" };
+
+  // 1. Mentioned person, explicit profile link, signed handle ambiguity, and
+  // isolated agentPubkeys change (reusing the exact same profiles Map).
+  const richRow: ChannelMessage = {
+    ...row,
+    authorId: validAuthor,
+    content: `Hello @mic and [Linked](${linkedTarget})`,
+    mentions: [recipient],
+  };
+  const authorProfile: Profile = { name: "Author" };
+  const richReferences = {
+    names: {
+      resolve: (pubkey: string, fallback: string) =>
+        pubkey === recipient ? "Mic Canonical" : fallback,
+      subscribe: () => () => {},
+      snapshot: () => 0,
+    },
+  } as unknown as RelaySession;
+  const drawRich = (
+    profiles: ReadonlyMap<string, Profile>,
+    agents: ReadonlySet<string>,
+  ) => (
+    <MessageRow
+      row={richRow}
+      profile={authorProfile}
+      participantProfiles={profiles}
+      agentPubkeys={agents}
+      references={richReferences}
+      media={media}
+      onOpenLink={openLink}
+      canOpenLink={canOpenLink}
+      day={false}
+      retry={undefined}
+    />
+  );
+  const stableAgents = new Set<string>([stranger]);
+  const initialProfiles = new Map<string, Profile>([[recipient, mic]]);
+  const view = renderDom(drawRich(initialProfiles, stableAgents));
+  // Unique verified handle renders as written ("mic").
+  expect(
+    view.container.querySelector('[data-mention-name="mic"]'),
+  ).not.toBeNull();
+  // Loading an unrelated person leaves the unique handle intact.
+  view.rerender(
+    drawRich(
+      new Map([
+        [recipient, mic],
+        [stranger, avery],
+      ]),
+      stableAgents,
+    ),
+  );
+  expect(
+    view.container.querySelector('[data-mention-name="mic"]'),
+  ).not.toBeNull();
+  // Loading a second holder of the same verified username (same agent set,
+  // same mic profile object) makes the handle ambiguous and switches to the
+  // resolved name.
+  const sameHandle: Profile = {
+    name: "Other Mic",
+    verified: {
+      displayName: "Other Mic",
+      username: "mic",
+      issuerLabel: "Relay",
+      verifiedAt: 1,
+      status: "checked",
+      multipleIssuers: false,
+    },
+  };
+  view.rerender(
+    drawRich(
+      new Map([
+        [recipient, mic],
+        [stranger, sameHandle],
+      ]),
+      stableAgents,
+    ),
+  );
+  expect(
+    view.container.querySelector('[data-mention-name="Mic Canonical"]'),
+  ).not.toBeNull();
+  // Separate step: explicit nostr:npub profile link picks up its late agent
+  // styling while the agent set stays identical.
+  const withLinked = new Map<string, Profile>([
+    [recipient, mic],
+    [stranger, sameHandle],
+    [linked, { name: "Linked Bot", isAgent: true }],
+  ]);
+  view.rerender(drawRich(withLinked, stableAgents));
+  expect(
+    view.container.querySelector(
+      `[data-profile-target="${linkedTarget}"][data-mention-kind="agent"]`,
+    ),
+  ).not.toBeNull();
+  // Isolated agentPubkeys-only change (exact same profiles Map and author
+  // profile references): the row's author becomes a known agent and gains
+  // "View activity".
+  view.rerender(drawRich(withLinked, new Set([stranger, validAuthor])));
+  fireEvent.click(screen.getByRole("button", { name: "More message actions" }));
+  expect(
+    await screen.findByRole("menuitem", { name: "View activity" }),
+  ).toBeVisible();
+  view.unmount();
+
+  // 2. Forwarded snapshot mentionLabels pick up late agent profile styling
+  // with all other props held referentially stable.
+  const forwardRow: ChannelMessage = {
+    ...row,
+    authorId: validAuthor,
+    content: "",
+    mentions: [],
+    forward: {
+      note: "",
+      snapshot: {
+        id: "src-msg",
+        channelId: "src",
+        authorId: validAuthor,
+        authorName: "Source",
+        createdAt: 1,
+        content: "Ping @Quoted",
+        mentionLabels: [{ id: quoted, names: ["Quoted"] }],
+      },
+    },
+  };
+  const emptyAgents = new Set<string>();
+  const drawForward = (profiles: ReadonlyMap<string, Profile>) => (
+    <MessageRow
+      row={forwardRow}
+      profile={authorProfile}
+      participantProfiles={profiles}
+      agentPubkeys={emptyAgents}
+      media={media}
+      onOpenLink={openLink}
+      canOpenLink={canOpenLink}
+      day={false}
+      retry={undefined}
+    />
+  );
+  const forwardView = renderDom(drawForward(new Map()));
+  expect(
+    forwardView.container.querySelector('[data-mention-kind="person"]'),
+  ).not.toBeNull();
+  forwardView.rerender(
+    drawForward(new Map([[quoted, { name: "Quoted", isAgent: true }]])),
+  );
+  expect(
+    forwardView.container.querySelector('[data-mention-kind="agent"]'),
+  ).not.toBeNull();
+  forwardView.unmount();
+});
+
 it("renders exact identity controls only while a target can be opened", () => {
   const author = "a".repeat(64),
     recipient = "b".repeat(64);
@@ -1558,6 +1868,67 @@ it.each(["~~~js\nconst delimiter = '~~~';\n@Mic\n~~~\nOutside @Mic"])(
     );
   },
 );
+
+it("links the forward note, preserves mention boundaries and shows the copied preview", () => {
+  const recipient = keypair();
+  const url = "https://team-chat.example.org/a-b";
+  const page = "https://example.org/report";
+  const file = "https://example.org/report.pdf";
+  const note = `${url} ${file}\n\n@M![x](https://example.org/x.png)ic\n\n~~~`;
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Author",
+    createdAt: 1,
+    content: `${page} [Report.pdf](${file})`,
+    attachmentUrls: [file],
+  };
+  const [folded] = foldMessages("channel", recipient.pubkey, [
+    message(keypair(), "channel", forwardBody(snapshot, note), 2, [
+      forwardTag(snapshot),
+      ["imeta", `url ${file}`, "m application/pdf"],
+      ["p", recipient.pubkey],
+    ]),
+  ]);
+  if (!folded) throw new Error("missing forward");
+  const previews = [
+    {
+      id: "report",
+      key: "report",
+      pluginId: "report",
+      revision: "1",
+      title: "Report",
+      matches: (link: string) => link === page || link === file,
+      component: ({ url }: { url: string }) => <span>Preview {url}</span>,
+    },
+  ];
+  const noInline: never[] = [];
+  const view = renderMessage({
+    row: folded,
+    participantProfiles: new Map([[recipient.pubkey, { name: "Mic" }]]),
+    extensions: {
+      inline: { snapshot: () => noInline, subscribe: () => () => {} },
+      linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
+    } as never,
+  });
+  try {
+    expect(screen.getByRole("link", { name: url })).toHaveAttribute(
+      "href",
+      url,
+    );
+    expect(view.container).toHaveTextContent("@Mic");
+    expect(
+      view.container.querySelector('[data-mention-name="Mic"]'),
+    ).toBeNull();
+    // A note link to the copied file previews nothing, as in any message.
+    expect(
+      screen.getAllByText(/^Preview /).map((card) => card.textContent),
+    ).toEqual([`Preview ${page}`]);
+  } finally {
+    view.unmount();
+  }
+});
 
 it.each([9, 40002])(
   "does not manufacture profile bindings when kind %s images are removed",
@@ -1937,7 +2308,7 @@ it("renders proxy audio attachments with an inline player", () => {
   expect(html).not.toContain("Download file");
 });
 
-it("lets a plugin draw an image it claims, apart from the gallery", () => {
+it("lets a plugin draw an image it claims in the rail, apart from the gallery", () => {
   const card = {
     id: "card",
     title: "Card",
@@ -1980,7 +2351,7 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
   expect(html).toContain(
     "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   );
-  // The images around it stay pictures, each in its own group.
+  // The images around it stay pictures, above the rail.
   const container = document.createElement("div");
   container.innerHTML = html;
   expect(
@@ -1991,8 +2362,8 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
     ),
   ).toEqual([
     "1 image",
-    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
     "1 image",
+    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   ]);
 });
 
@@ -2251,7 +2622,11 @@ it.each([9, 40002])(
     ]);
     if (!resent) throw new Error("missing resent message");
     expect(resent.mentions).toEqual([]);
-    expect(messageCopyText(resent, profiles, [])).toBe(content);
+    // The resend notifies neither, so copying it again names them as `@.`,
+    // and a paste of that copy keeps them unnotified too.
+    expect(messageCopyText(resent, profiles, [])).toBe(
+      content.replaceAll("[@Morgan]", "[@.Morgan]"),
+    );
     const open = vi.fn((_target: string, _origin?: unknown) => true);
     try {
       renderDom(
@@ -2479,7 +2854,7 @@ it.each(["peer", "own"] as const)(
         subscribeList: () => () => {},
         window: () => ({ rows: [row] }),
       },
-      messages: { report: vi.fn(async () => {}) },
+      messages: { report: vi.fn(async () => {}), inChannel: () => false },
       profiles: { subscribe: () => () => {}, event: () => undefined },
       read: async () => [],
       subscribeLive: () => () => {},
@@ -2528,7 +2903,6 @@ it.each(["peer", "own"] as const)(
               ["Send to channel", "Copy message", "Copy link"],
               ["Delete message"],
               ["Follow thread", "Pin to channel"],
-              ["Report"],
             ]
           : [
               ["Mark as unread"],
@@ -2581,9 +2955,52 @@ it.each(["sending", "failed"] as const)(
 );
 
 // These contracts belong to the rendered row, rather than a shallow ThreadPanel fixture.
-function messageRow(
-  patch: Partial<import("./MessageRow").MessageRowProps> = {},
-) {
+it("opens a selected message's thread before its action bar renders", () => {
+  const onOpenThread = vi.fn();
+  // A hover pointer defers the action bar until the row is touched.
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  // No replies, so no thread summary: only the action bar's Reply starts one.
+  const fresh = { ...row, replyCount: 0 };
+  const { container } = renderMessage({
+    row: fresh,
+    onOpenThread,
+    startsThreads: true,
+  });
+  const unregister = registerMessageList(container, {
+    row: (id) => (id === fresh.id ? fresh : undefined),
+    newest: () => row.id,
+    canEdit: () => false,
+    edit: () => {},
+    canDelete: () => false,
+    remove: () => {},
+    canMarkUnread: () => false,
+    markUnread: () => {},
+    composer: () => null,
+    canQuote: () => false,
+    quote: () => false,
+  });
+  try {
+    const rowElement = container.querySelector<HTMLElement>(
+      `[data-message-id="${row.id}"]`,
+    );
+    if (!rowElement) throw new Error("expected message row");
+    // Straight after selection, as message.focusLast then openThread runs.
+    selectMessage(rowElement);
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    expect(openSelectedMessageThread()).toBe(true);
+    expect(onOpenThread).toHaveBeenCalledWith(row.id, row.id, "reply");
+  } finally {
+    unregister();
+    cleanup();
+    vi.unstubAllGlobals();
+  }
+});
+// The row's host takes more than a plugin's `MessageRowProps`.
+function messageRow(patch: Partial<ComponentProps<typeof MessageRow>> = {}) {
   return (
     <MessageRow
       row={row}
@@ -3049,7 +3466,7 @@ it("forwards replied agents and the stopped request to response accessories", ()
   }
 });
 
-it("stacks onto its author's work shown under it, and is whole again when that work leaves or moves", () => {
+it("stacks onto its author's work shown under it, and is whole again when that work leaves or moves", async () => {
   const subscribe = () => () => {};
   const channels = { channels: [], status: "ready" };
   const noTyping: never[] = [];
@@ -3060,7 +3477,11 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     channels: { list: () => channels, subscribeList: subscribe },
     messages: {},
     emoji: { snapshot: () => catalog, subscribe },
-    profiles: { snapshot: () => profiles, subscribe },
+    profiles: {
+      snapshot: () => profiles,
+      subscribe,
+      ensure: () => Promise.resolve(),
+    },
     agentChoices: { snapshot: () => library, subscribe },
     typing: { snapshot: () => noTyping, subscribe },
     // A focused avatar opens its profile preview, which reads this.
@@ -3079,12 +3500,18 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     useEffect(() => {
       show = (...shown) => setWork(shown);
     }, []);
+    // As a row of its own, the work's portrait and name open its agent.
+    const agent = {
+      name: "Mic",
+      pubkey: authorId,
+      canOpenProfile: () => true,
+      openProfile: open,
+    };
     return (
       <>
         {earlier && (
           <AgentResponsePreview
-            name="Mic"
-            pubkey={authorId}
+            {...agent}
             continues={earlier}
             // The group ends with the last work that still shows.
             stackNext={work === "live"}
@@ -3093,7 +3520,7 @@ it("stacks onto its author's work shown under it, and is whole again when that w
           </AgentResponsePreview>
         )}
         {work && (
-          <AgentResponsePreview name="Mic" pubkey={authorId} continues={work}>
+          <AgentResponsePreview {...agent} continues={work}>
             Working
           </AgentResponsePreview>
         )}
@@ -3157,18 +3584,19 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     // The first control of the one profile preview that is open.
     const inPreview = () =>
       screen.getByRole("button", { name: "View profile" });
-    // Alone, the message ends its own group, with its avatar.
+    // Alone, the message starts its own group, with its avatar.
     expect(avatar(message())).toBeInTheDocument();
     expect(message()).not.toHaveAttribute("data-stack-next");
     // The work is the group's next row, as a second message from the same
     // sender would be: the two stack, the work has no name line, and the
-    // group's one avatar, which opens the profile, is on its last row.
+    // group's one avatar stays on its first row (the message).
     act(() => show("live"));
     expect(message()).toHaveAttribute("data-stack-next");
     expect(work()).toHaveAttribute("data-stack-previous");
     expect(within(work()).queryByText("Mic")).toBeNull();
-    expect(avatar(message())).toBeNull();
-    expect(avatar(work())).toBeInTheDocument();
+    expect(avatar(message())).toBeInTheDocument();
+    expect(avatar(work())).toBeNull();
+    expect(avatars()).toEqual([avatar(message())]);
     // Work that moves to another row is gone at once, and the message is
     // whole in the same commit.
     act(() => show(undefined));
@@ -3177,58 +3605,39 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     ).toBeNull();
     expect(message()).not.toHaveAttribute("data-stack-next");
     expect(avatar(message())).toBeInTheDocument();
-    // The avatar on the work opens the sender's profile, as the message's
-    // own does.
+    // Focus on the avatar and inside its profile preview stays intact while
+    // work joins, leaves, or moves.
     act(() => show("live"));
-    expect(avatar(message())).toBeNull();
-    const ends = avatar(work());
-    if (!ends) throw new Error("Missing the group's avatar");
-    act(() => ends.focus());
-    fireEvent.click(ends);
-    expect(open).toHaveBeenCalledExactlyOnceWith(
-      profileTarget(authorId, { agent: true }),
-      expect.anything(),
-    );
-    // Work that ends keeps its spacing while it leaves, with no name line.
-    // The message is whole from the start of that: the group's one avatar is
-    // its own again, and takes the focus it had on the work.
-    act(() => show("leaving"));
-    expect(message()).not.toHaveAttribute("data-stack-next");
-    expect(avatar(message())).toHaveFocus();
-    expect(avatar(work())).toBeNull();
-    expect(work()).toHaveAttribute("data-stack-previous");
-    expect(within(work()).queryByText("Mic")).toBeNull();
-    // Work that joins while the message's own avatar has the focus leaves the
-    // avatar there. The group still has one, with one presence description,
-    // and the work draws none until the focus leaves.
-    act(() => show("live"));
-    expect(avatars()).toEqual([avatar(message())]);
+    const groupAvatar = avatar(message());
+    if (!groupAvatar) throw new Error("Missing the group's avatar");
+    act(() => groupAvatar.focus());
     expect(avatar(message())).toHaveFocus();
     const presence = avatar(message())?.getAttribute("aria-describedby");
     expect(presence).toBeTruthy();
     expect(document.querySelectorAll(`[id="${presence}"]`)).toHaveLength(1);
-    act(() => avatar(message())?.blur());
-    expect(avatars()).toEqual([avatar(work())]);
-    // The sender's very next message stacks this one onto it, and the work
-    // moves there. A stacked message draws no avatar, but the focus that was
-    // on the avatar its work drew stays in its group: the message holds its
-    // own avatar for as long as that has the focus.
-    act(() => avatar(work())?.focus());
-    expect(avatar(work())).toHaveFocus();
-    view.rerender(messageRow({ ...props, stackNext: true }));
-    act(() => show(undefined));
-    expect(message()).toHaveAttribute("data-stack-next");
-    expect(avatar(message())).toHaveFocus();
-    // Focus in the avatar's preview holds it as focus on the avatar does.
     const held = inPreview();
     act(() => held.focus());
     expect(held).toHaveFocus();
-    expect(avatar(message())).toBeInTheDocument();
-    act(() => held.blur());
-    expect(avatar(message())).toBeNull();
-    // Two requests' work under the message end its group with one avatar, on
-    // the later one. When that one leaves and the other stays, the avatar,
-    // and the focus on it, go to the one that stays.
+    act(() => show("leaving"));
+    expect(message()).not.toHaveAttribute("data-stack-next");
+    expect(held).toHaveFocus();
+    expect(avatar(work())).toBeNull();
+    expect(work()).toHaveAttribute("data-stack-previous");
+    expect(within(work()).queryByText("Mic")).toBeNull();
+    act(() => show("live"));
+    expect(avatars()).toEqual([avatar(message())]);
+    expect(held).toHaveFocus();
+    // Clicking the group's avatar opens the sender's profile while work is
+    // joined below it.
+    act(() => groupAvatar.focus());
+    fireEvent.click(groupAvatar);
+    expect(open).toHaveBeenCalledExactlyOnceWith(
+      profileTarget(authorId, { agent: true }),
+      expect.anything(),
+    );
+    // Two requests' work under the message still stack below it with no
+    // duplicate avatars on either row.
+    act(() => avatar(message())?.blur());
     view.rerender(messageRow(props));
     act(() => show("live", "live"));
     const [stays, leaves] = view.container.querySelectorAll<HTMLElement>(
@@ -3236,48 +3645,82 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     );
     if (!stays || !leaves) throw new Error("Missing the work of two requests");
     expect(avatar(stays)).toBeNull();
-    act(() => avatar(leaves)?.focus());
-    act(() => show("leaving", "live"));
-    expect(avatar(stays)).toHaveFocus();
     expect(avatar(leaves)).toBeNull();
-    expect(avatar(message())).toBeNull();
-    // Work that leaves takes no focus that was not on its avatar.
-    act(() => avatar(stays)?.blur());
+    expect(avatars()).toEqual([avatar(message())]);
+    act(() => show("leaving", "live"));
+    expect(avatar(stays)).toBeNull();
+    expect(avatar(leaves)).toBeNull();
+    expect(avatars()).toEqual([avatar(message())]);
     act(() => show(undefined));
     expect(avatar(message())).toBeInTheDocument();
     expect(avatar(message())).not.toHaveFocus();
-    // Focus in the preview of the avatar on the work is focus on that avatar:
-    // it returns to the message's own when the work moves.
+    // A branch summary under the message ends its group: the work is a row
+    // of its own, with its name, and the message no longer stacks onto it.
     act(() => show("live"));
-    act(() => avatar(work())?.focus());
-    act(() => inPreview().focus());
-    act(() => show(undefined));
-    expect(avatar(message())).toHaveFocus();
-    // A second request's work that joins below work that draws the avatar
-    // ends the group in its place. The avatar goes to it, with the focus that
-    // was on the avatar or in its preview.
-    act(() => avatar(message())?.blur());
-    act(() => show(undefined, "live"));
-    act(() => avatar(work())?.focus());
-    expect(avatar(work())).toHaveFocus();
-    act(() => show("live", "live"));
-    const below = () => {
-      const last = [
-        ...view.container.querySelectorAll<HTMLElement>(
-          "[data-agent-response-preview]",
-        ),
-      ].at(-1);
-      return last && avatar(last);
-    };
-    expect(avatars()).toEqual([below()]);
-    expect(below()).toHaveFocus();
-    // The later work moves away, and the avatar is back on the earlier one.
-    act(() => show(undefined, "live"));
-    expect(avatar(work())).toHaveFocus();
-    act(() => inPreview().focus());
-    act(() => show("live", "live"));
-    expect(avatars()).toEqual([below()]);
-    expect(below()).toHaveFocus();
+    const summarised = messageRow({
+      ...props,
+      branchSummary: <button type="button">View 1 reply</button>,
+    });
+    view.rerender(summarised);
+    expect(message()).not.toHaveAttribute("data-stack-next");
+    expect(work()).not.toHaveAttribute("data-stack-previous");
+    expect(within(work()).getByText("Mic")).toBeVisible();
+    // Without the summary the work joins the message again, and gives up
+    // what named it. Focus on either moves to the group's avatar.
+    for (const named of [
+      () => avatar(work()),
+      () => within(work()).getByRole("button", { name: "Mic" }),
+    ]) {
+      view.rerender(summarised);
+      act(() => named()?.focus());
+      expect(named()).toHaveFocus();
+      view.rerender(messageRow(props));
+      expect(message()).toHaveAttribute("data-stack-next");
+      expect(avatars()).toEqual([avatar(message())]);
+      expect(avatar(message())).toHaveFocus();
+    }
+    // A row that continues its sender's previous one draws no avatar: the
+    // focus goes to its menu.
+    for (const named of [
+      () => avatar(work()),
+      () => within(work()).getByRole("button", { name: "Mic" }),
+    ]) {
+      view.rerender(
+        messageRow({
+          ...props,
+          stackPrevious: true,
+          branchSummary: <button type="button">View 1 reply</button>,
+        }),
+      );
+      act(() => named()?.focus());
+      expect(named()).toHaveFocus();
+      view.rerender(messageRow({ ...props, stackPrevious: true }));
+      expect(avatars()).toEqual([]);
+      expect(
+        within(message()).getByRole("button", {
+          name: "More message actions",
+          hidden: true,
+        }),
+      ).toHaveFocus();
+    }
+    // A hidden page keeps its rows, and work that joins there joins when the
+    // page shows. The focus that was on its name as the page hid went with
+    // the page, so the avatar takes none.
+    const page = (mode: "visible" | "hidden", shown: ReactNode) => (
+      <Activity mode={mode}>{shown}</Activity>
+    );
+    view.rerender(page("visible", summarised));
+    act(() => show("live"));
+    const name = within(work()).getByRole("button", { name: "Mic" });
+    act(() => name.focus());
+    view.rerender(page("hidden", summarised));
+    // A browser takes the focus from a control that is no longer displayed.
+    await act(async () => name.blur());
+    view.rerender(page("hidden", messageRow(props)));
+    view.rerender(page("visible", messageRow(props)));
+    expect(message()).toHaveAttribute("data-stack-next");
+    expect(avatars()).toEqual([avatar(message())]);
+    expect(document.body).toHaveFocus();
   } finally {
     view.unmount();
     if (showPopover) HTMLElement.prototype.showPopover = showPopover;
@@ -3371,6 +3814,7 @@ it("rejects attachment URLs outside the shared safe-link policy", () => {
     expect(media.mock.calls).toEqual([
       ["https://safe.test/a.png", undefined, "channel"],
       ["https://safe.test/a.png", "small", "channel"],
+      ["https://safe.test/a.png", "medium", "channel"],
     ]);
     expect(links).toHaveLength(1);
     expect(links[0]).toHaveAttribute("href", "https://safe.test/a.png");
@@ -3658,7 +4102,6 @@ it.each([1, 3, 4, 5])(
       <MessageAttachments
         row={{ ...row, attachments }}
         groups={[attachments]}
-        drawn={() => false}
         media={(url) => url}
         onOpenLink={() => false}
         onOpenMediaReview={() => {}}
@@ -3784,7 +4227,6 @@ it("puts photos first, then files, and link cards last", () => {
     pluginId: "frames",
     revision: "1",
     matches: (url: string) => url.startsWith("https://frames.example/"),
-    rail: true,
     component: () => <span>Frame card</span>,
   };
   const html = renderToStaticMarkup(
@@ -3825,6 +4267,213 @@ it("puts photos first, then files, and link cards last", () => {
   expect(html.indexOf('href="https://files.test/notes.md"')).toBeLessThan(
     html.indexOf("Frame card"),
   );
+});
+
+it("draws a plugin's large file card in the large rail, ahead of large link cards, and one that prefers small in the small rail", () => {
+  const plugin = (
+    id: string,
+    matches: (subject: never) => boolean,
+    sizes: () => CardSizes = () => ({ large: { aspect: 1 } }),
+  ) => ({
+    id,
+    title: id,
+    key: id,
+    pluginId: id,
+    revision: "1",
+    matches,
+    sizes,
+    component: ({ size }: { size?: string }) => (
+      <span>
+        {id} {size}
+      </span>
+    ),
+  });
+  const registry = (...entries: unknown[]) => ({
+    snapshot: () => entries,
+    subscribe: () => () => {},
+  });
+  const html = renderToStaticMarkup(
+    <MessageRow
+      row={{
+        ...row,
+        content: "Latest frame https://frames.example/1",
+        attachments: [
+          { kind: "file", url: "https://files.test/notes.md" },
+          { kind: "file", url: "https://files.test/log.txt" },
+        ],
+      }}
+      extensions={
+        {
+          linkPreviews: registry(
+            plugin("frames", (url: string) =>
+              url.startsWith("https://frames.example/"),
+            ),
+          ),
+          attachments: registry(
+            plugin("reader", ({ url }: Attachment) => url.endsWith(".md")),
+            plugin(
+              "skim",
+              ({ url }: Attachment) => url.endsWith(".txt"),
+              () => ({ small: true, large: { aspect: 1 }, prefer: "small" }),
+            ),
+          ),
+          inline: { snapshot: () => [], subscribe: () => () => {} },
+          links: { snapshot: () => [], subscribe: () => () => {} },
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  const document = new DOMParser().parseFromString(html, "text/html");
+  expect(
+    document.querySelector('[aria-label="Large link previews and attachments"]')
+      ?.textContent,
+  ).toBe("reader largeframes large");
+  expect(
+    document.querySelector('[aria-label="Attachments"]')?.textContent,
+  ).toBe("skim small");
+});
+
+it("draws an image a renderer claims as a rail card, whether or not it sets rail, and any other image in the attachment list", () => {
+  const renderer = (
+    id: string,
+    matches: (attachment: Attachment) => boolean,
+    rail: boolean,
+  ) => ({
+    id,
+    title: id,
+    key: id,
+    pluginId: id,
+    revision: "1",
+    matches,
+    ...(rail ? { rail: true, sizes: () => ({ large: { aspect: 1.6 } }) } : {}),
+    component: ({ size }: { size?: string }) => (
+      <span>
+        {id} {size}
+      </span>
+    ),
+  });
+  const entries = [
+    renderer("card", ({ name }) => !!name?.endsWith(".agent.png"), true),
+    renderer("plain", ({ name }) => !!name?.endsWith(".wide.png"), false),
+  ];
+  const html = renderToStaticMarkup(
+    <MessageRow
+      row={{
+        ...row,
+        content: "Here",
+        attachments: [
+          {
+            kind: "image",
+            url: "https://image.test/a.png",
+            name: "a.agent.png",
+          },
+          {
+            kind: "image",
+            url: "https://image.test/b.png",
+            name: "b.wide.png",
+          },
+          { kind: "image", url: "https://image.test/c.png", name: "c.png" },
+        ],
+      }}
+      extensions={
+        {
+          linkPreviews: { snapshot: () => [], subscribe: () => () => {} },
+          attachments: { snapshot: () => entries, subscribe: () => () => {} },
+          inline: { snapshot: () => [], subscribe: () => () => {} },
+          links: { snapshot: () => [], subscribe: () => () => {} },
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  const document = new DOMParser().parseFromString(html, "text/html");
+  expect(
+    document.querySelector('[aria-label="Large attachments"]')?.textContent,
+  ).toBe("card large");
+  expect(
+    document.querySelector('[aria-label="Attachments"]')?.textContent,
+  ).toBe("plain small");
+  const list = document.querySelector(
+    'div[data-message-attachments="true"]:not([role])',
+  );
+  expect(list?.textContent).not.toContain("plain");
+  expect(list?.querySelectorAll("img")).toHaveLength(1);
+});
+
+it("reveals message actions over a captionless message's only card when it draws large, and names the empty small rail for it", async () => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  // Stable snapshots: useSyncExternalStore re-renders on every new array.
+  const nothing: never[] = [];
+  const none = { snapshot: () => nothing, subscribe: () => () => {} };
+  const reader = {
+    id: "reader",
+    title: "reader",
+    key: "reader",
+    pluginId: "reader",
+    revision: "1",
+    matches: () => true,
+    sizes: () => ({ large: { aspect: 1 } }),
+    component: ({ size }: { size?: string }) => <span>reader {size}</span>,
+  };
+  const readers = [reader];
+  const { container } = renderDom(
+    <MessageRow
+      row={{
+        ...row,
+        content: "",
+        attachments: [{ kind: "file", url: "https://files.test/notes.md" }],
+      }}
+      extensions={
+        {
+          linkPreviews: none,
+          attachments: { snapshot: () => readers, subscribe: () => () => {} },
+          inline: none,
+          links: none,
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  expect(
+    screen.getByRole("group", { name: "Attachments" }),
+  ).toBeEmptyDOMElement();
+  const card = screen.getByText("reader large");
+  const message = container.firstElementChild as HTMLElement;
+  fireEvent.pointerEnter(message);
+  fireEvent.pointerOver(card, { relatedTarget: message });
+  await waitFor(() =>
+    expect(container.querySelector("[data-actions-revealed]")).not.toBeNull(),
+  );
+  expect(
+    screen.getByRole("button", { name: "More message actions", hidden: true }),
+  ).toBeInTheDocument();
 });
 
 it("keeps the image runs a file splits, moves the file to the rail, and counts unavailable images but not unsafe URLs", () => {
@@ -4025,7 +4674,15 @@ it("opens the exact source thread from a shared message", () => {
   }
 });
 
-it.each(["own", "other", "root", "pending", "archived", "read-only"])(
+it.each([
+  "own",
+  "other",
+  "root",
+  "pending",
+  "archived",
+  "read-only",
+  "in-channel",
+])(
   "offers Send to channel only for a writable authored reply: %s",
   async (scenario) => {
     const snapshot = {
@@ -4038,12 +4695,15 @@ it.each(["own", "other", "root", "pending", "archived", "read-only"])(
       ],
       status: "ready",
     };
-    const send = vi.fn();
+    let inChannel = scenario === "in-channel";
+    const send = vi.fn(() => {
+      inChannel = true;
+    });
     const getThreadRoot = vi.fn(() => row);
     const session = {
       viewer: row.authorId,
       channels: { list: () => snapshot, subscribeList: () => () => {} },
-      messages: { sendToChannel: send },
+      messages: { sendToChannel: send, inChannel: () => inChannel },
       outbox: { supports: () => true },
       read: async () => [],
       subscribeLive: () => () => {},
@@ -4089,6 +4749,15 @@ it.each(["own", "other", "root", "pending", "archived", "read-only"])(
         fireEvent.click(item);
         expect(getThreadRoot).toHaveBeenCalledOnce();
         expect(send).toHaveBeenCalledWith(reply, row);
+        // The row has not rendered since; its reopened menu still knows.
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        fireEvent.click(
+          screen.getByRole("button", { name: "More message actions" }),
+        );
+        await screen.findByRole("menu");
+        expect(
+          screen.queryByRole("menuitem", { name: "Send to channel" }),
+        ).toBeNull();
       }
     } finally {
       cleanup();
@@ -4479,10 +5148,11 @@ it("keeps a mounted row unrendered while a plugin re-registers an action it does
   }
 });
 
-it("contains a throwing plugin action icon and opened component", async () => {
+it("contains a throwing plugin action icon and opened component, and closes a failed popover", async () => {
   const broken = () => {
     throw new Error("broken contribution");
   };
+  let popoverFails = true;
   const entry = (
     id: string,
     icon: () => React.ReactNode,
@@ -4500,6 +5170,30 @@ it("contains a throwing plugin action icon and opened component", async () => {
   const actions = [
     entry("Broken icon", broken, () => null),
     entry("Broken component", () => <span>ok icon</span>, broken),
+    {
+      ...entry(
+        "Note",
+        () => null,
+        () => null,
+      ),
+      placement: "menu" as const,
+      component: ({
+        openPopover,
+      }: {
+        openPopover?: ((from: Element) => void) | undefined;
+      }) => (
+        <MenuItem onClick={(event) => openPopover?.(event.currentTarget)}>
+          Add a note…
+        </MenuItem>
+      ),
+      popover: {
+        title: "Add a note",
+        component: () => {
+          if (popoverFails) throw new Error("broken popover");
+          return <input aria-label="Note" />;
+        },
+      },
+    },
   ];
   const none: never[] = [];
   const empty = { snapshot: () => none, subscribe: () => () => {} };
@@ -4547,6 +5241,23 @@ it("contains a throwing plugin action icon and opened component", async () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /Broken component/ }));
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(screen.getByText("Root")).toBeInTheDocument();
+
+    const more = screen.getByRole("button", { name: "More message actions" });
+    fireEvent.click(more);
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Add a note…" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(more).toHaveFocus());
+    popoverFails = false;
+    fireEvent.click(more);
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Add a note…" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Add a note" }),
+    ).toBeInTheDocument();
   } finally {
     error.mockRestore();
     cleanup();
@@ -4874,8 +5585,237 @@ it("lets a menu action in a list's shared menu open targets as its row", async (
   }
 });
 
+/** A Translate menu action with an "Other language…" popover, a Flag menu
+ * action without one and a Pin toolbar action. */
+function popoverActions() {
+  type MenuProps = {
+    openPopover?: ((from: Element) => void) | undefined;
+  };
+  let retainedOpenPopover: MenuProps["openPopover"];
+  let closeFlag: (() => void) | undefined;
+  const entry = (id: string) => ({
+    id,
+    title: id,
+    key: `test.plugin/${id}`,
+    pluginId: "test.plugin",
+    revision: "one",
+    placement: "menu" as const,
+    matches: () => true,
+  });
+  const actions = [
+    {
+      ...entry("Translate"),
+      component: ({ openPopover }: MenuProps) => {
+        retainedOpenPopover = openPopover;
+        return (
+          <MenuSubmenu>
+            <MenuSubmenuTrigger>Translate</MenuSubmenuTrigger>
+            <MenuSubmenuPopup aria-label="Translate">
+              <MenuItem onClick={(event) => openPopover?.(event.currentTarget)}>
+                Other language…
+              </MenuItem>
+            </MenuSubmenuPopup>
+          </MenuSubmenu>
+        );
+      },
+      popover: {
+        title: "Other language",
+        component: ({ close }: { close(): void }) => (
+          <>
+            <input aria-label="Language" />
+            <button type="button" onClick={close}>
+              Done
+            </button>
+          </>
+        ),
+      },
+    },
+    {
+      ...entry("Flag"),
+      component: ({ openPopover, close }: MenuProps & { close(): void }) => {
+        closeFlag = close;
+        return (
+          <MenuItem>{openPopover ? "Flag with popover" : "Flag"}</MenuItem>
+        );
+      },
+    },
+    {
+      ...entry("Pin"),
+      placement: "toolbar" as const,
+      component: ({ close }: { close(): void }) => (
+        <button type="button" onClick={close}>
+          Close pin
+        </button>
+      ),
+    },
+  ];
+  return {
+    actions,
+    closeFlag: () => closeFlag?.(),
+    openPopoverFrom: (from: Element) => retainedOpenPopover?.(from),
+  };
+}
+
+/** A message with `popoverActions`, opened from the ⋯ button or the context
+ * menu. */
+function renderPopoverRow(path: "more button" | "context menu") {
+  const { actions, ...plugin } = popoverActions();
+  const none: never[] = [];
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const channelList = { channels: [], status: "ready" };
+  const session = {
+    viewer: "viewer",
+    presence: {
+      subscribe: () => () => {},
+      status: () => "unknown",
+      limited: () => false,
+    },
+    unread: {
+      subscribe: () => () => {},
+      subscribeSync: () => () => {},
+      snapshot: () => undefined,
+      following: () => false,
+    },
+    messages: { report: undefined },
+    channels: { subscribeList: () => () => {}, list: () => channelList },
+  } as unknown as RelaySession;
+  const message = (active = true) => (
+    <ConversationPresentation value={active}>
+      <MessageRow
+        row={{ ...row, replyCount: 0 }}
+        session={session}
+        profile={undefined}
+        media={() => undefined}
+        onOpenLink={() => false}
+        day={false}
+        retry={undefined}
+        extensions={{
+          tools: empty,
+          inline: empty,
+          actions: { snapshot: () => actions, subscribe: () => () => {} },
+        }}
+      />
+    </ConversationPresentation>
+  );
+  const tree = (active?: boolean) =>
+    path === "context menu" ? (
+      <MessageContextMenus>
+        <div>{message(active)}</div>
+      </MessageContextMenus>
+    ) : (
+      message(active)
+    );
+  const openMenu = () =>
+    path === "context menu"
+      ? fireEvent.contextMenu(screen.getByText("Root"))
+      : fireEvent.click(
+          screen.getByRole("button", { name: "More message actions" }),
+        );
+  const chooseOtherLanguage = async () => {
+    const trigger = await screen.findByRole("menuitem", {
+      name: "Translate",
+    });
+    act(() => trigger.focus());
+    fireEvent.keyDown(trigger, { key: "ArrowRight" });
+    fireEvent.click(
+      within(await screen.findByRole("menu", { name: "Translate" })).getByRole(
+        "menuitem",
+        { name: "Other language…" },
+      ),
+    );
+  };
+  const openPopover = async () => {
+    await chooseOtherLanguage();
+    return screen.findByRole("dialog", { name: "Other language" });
+  };
+  const view = renderDom(tree());
+  return {
+    hide: () => view.rerender(tree(false)),
+    openMenu,
+    chooseOtherLanguage,
+    openPopover,
+    ...plugin,
+  };
+}
+
+it.each(["more button", "context menu"] as const)(
+  "opens a menu action's popover from a submenu item of the %s, and closes it when the conversation is hidden",
+  async (path) => {
+    try {
+      const { hide, openMenu, openPopover } = renderPopoverRow(path);
+      openMenu();
+      expect(
+        await screen.findByRole("menuitem", { name: "Flag" }),
+      ).toBeInTheDocument();
+      const popover = await openPopover();
+      expect(screen.queryByRole("menu")).toBeNull();
+      await waitFor(() =>
+        expect(within(popover).getByLabelText("Language")).toHaveFocus(),
+      );
+      fireEvent.click(within(popover).getByRole("button", { name: "Done" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(
+        screen.getByRole("button", { name: "More message actions" }),
+      ).toHaveFocus();
+
+      openMenu();
+      await openPopover();
+      hide();
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    } finally {
+      cleanup();
+    }
+  },
+);
+
+it("keeps a menu action's popover and the row's other actions from closing or replacing each other, and ignores a call from off the page", async () => {
+  try {
+    const actions = renderPopoverRow("more button");
+    actions.openMenu();
+    const popover = await actions.openPopover();
+    act(() => actions.closeFlag());
+    expect(popover).toBeInTheDocument();
+    fireEvent.click(within(popover).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    actions.openMenu();
+    const flag = await screen.findByRole("menuitem", { name: "Flag" });
+    act(() => actions.openPopoverFrom(document.createElement("div")));
+    fireEvent.keyDown(flag, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Pin opens while the menu closes, holding its exit, before the popover.
+    actions.openMenu();
+    const menu = (await screen.findAllByRole("menu")).find(
+      (popup) => !popup.matches('[aria-label="Translate"]'),
+    );
+    let release!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const animations = vi.fn(() => [{ finished }]);
+    Object.defineProperty(menu, "getAnimations", { value: animations });
+    await actions.chooseOtherLanguage();
+    await waitFor(() => expect(animations).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Pin" }));
+    expect(
+      await screen.findByRole("button", { name: "Close pin" }),
+    ).toBeInTheDocument();
+    await act(async () => release());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Close pin" }),
+    ).toBeInTheDocument();
+  } finally {
+    cleanup();
+  }
+});
+
 it.each(["timeline", "thread", "continuation"] as const)(
-  "right-aligns own %s rows and keeps only the last grouped avatar",
+  "right-aligns own %s rows and keeps only the first grouped avatar",
   (layout) => {
     const props = {
       layout,
@@ -4890,19 +5830,19 @@ it.each(["timeline", "thread", "continuation"] as const)(
     };
     try {
       const { container, rerender } = renderDom(
-        <MessageRow {...props} stackNext />,
+        <MessageRow {...props} stackPrevious={false} stackNext />,
       );
       expect(container.querySelector("[data-own]")).toHaveTextContent("Root");
       expect(
         container.querySelector("[data-viewer-message]"),
       ).toHaveTextContent("Root");
       expect(
-        screen.queryByRole("button", { name: "View author profile" }),
-      ).toBeNull();
-      rerender(<MessageRow {...props} stackPrevious />);
-      expect(
         screen.getByRole("button", { name: "View author profile" }),
       ).toBeInTheDocument();
+      rerender(<MessageRow {...props} stackPrevious />);
+      expect(
+        screen.queryByRole("button", { name: "View author profile" }),
+      ).toBeNull();
       expect(
         container.querySelector("[data-viewer-message]"),
       ).toHaveTextContent("Root");
@@ -4984,7 +5924,7 @@ it.each(["timeline", "thread", "continuation"] as const)(
 it.each(["timeline", "thread", "continuation"] as const)(
   "retains a focused grouped avatar until focus leaves in %s rows",
   (layout) => {
-    const render = (stackNext: boolean) => (
+    const render = (stackPrevious: boolean) => (
       <>
         <button type="button">Elsewhere</button>
         <MessageRow
@@ -4996,7 +5936,7 @@ it.each(["timeline", "thread", "continuation"] as const)(
           day={false}
           retry={undefined}
           layout={layout}
-          stackNext={stackNext}
+          stackPrevious={stackPrevious}
         />
       </>
     );
@@ -5262,6 +6202,25 @@ it("identifies the author on each activity summary in a message group", () => {
   }
 });
 
+it("shows a branch summary with a quiet line", () => {
+  try {
+    renderDom(
+      <MessageRow
+        row={{ ...row, audience: "agents" }}
+        profile={{ name: "Activity author" }}
+        media={() => undefined}
+        onOpenLink={() => false}
+        day={false}
+        retry={undefined}
+        branchSummary={<button type="button">View 1 reply</button>}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "View 1 reply" })).toBeVisible();
+  } finally {
+    cleanup();
+  }
+});
+
 it.each([280, 281])(
   "caps activity previews at 280 characters (%s input)",
   (length) => {
@@ -5378,6 +6337,118 @@ it("shows a message for agents as one line from its author to whom it addresses"
     expect(line.parentElement?.querySelector("time:not(.sr-only)")).toBeNull();
   } finally {
     cleanup();
+  }
+});
+
+it("copies a name the message didn't notify, by Copy message or a selection, so a paste keeps it unnotified, after an edit too", async () => {
+  const mic = "b".repeat(64);
+  const written: Record<string, Blob>[] = [];
+  vi.stubGlobal(
+    "ClipboardItem",
+    class {
+      constructor(readonly items: Record<string, Blob>) {
+        written.push(items);
+      }
+    },
+  );
+  vi.stubGlobal("navigator", {
+    ...navigator,
+    clipboard: { write: async () => {} },
+  });
+  try {
+    renderDom(
+      <ToastProvider>
+        <MessageRow
+          row={{
+            ...row,
+            content: "Ask @Mic about it",
+            mentions: [],
+            mentionReferences: [mic],
+          }}
+          profile={{ name: "Morgarita" }}
+          participantProfiles={new Map([[mic, { name: "Mic" }]])}
+          media={() => undefined}
+          onOpenLink={() => false}
+          day={false}
+          retry={undefined}
+        />
+      </ToastProvider>,
+    );
+    fireEvent.contextMenu(screen.getByText(/about it/), {
+      clientX: 20,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Copy message" }),
+    );
+    await waitFor(() => expect(written).toHaveLength(1));
+    const html = await written[0]?.["text/html"]?.text();
+    const pasted = buzzCopyDocument(html ?? "");
+    expect(pasted && projectComposerDocument(pasted).draft).toMatchObject({
+      text: "Ask @Mic about it",
+      recipients: [],
+      quiet: [{ pubkey: mic }],
+    });
+    // Plain text keeps no marker, so its link reads `@.Mic`, as typed.
+    expect(await written[0]?.["text/plain"]?.text()).toBe(
+      `Ask [@.Mic](${profileTarget(mic)}) about it`,
+    );
+    // A selection's flavors read the same way.
+    const selection = document.getSelection();
+    if (!selection) throw new Error("jsdom selection missing");
+    const range = document.createRange();
+    range.selectNodeContents(screen.getByText(/about it/));
+    selection.removeAllRanges();
+    selection.addRange(range);
+    expect(serializeSelection(selection, "text")).toBe("Ask @.Mic about it");
+    expect(serializeSelection(selection, "markdown")).toBe(
+      `Ask [@.Mic](${profileTarget(mic)}) about it`,
+    );
+    // An edit saves a quiet name as an explicit profile link. The message
+    // still doesn't notify Mic, so Copy message labels that link the same way.
+    cleanup();
+    renderDom(
+      <ToastProvider>
+        <MessageRow
+          row={{
+            ...row,
+            content: `Ask [@Mic](${profileTarget(mic)}) about it`,
+            edited: true,
+            mentions: [],
+          }}
+          profile={{ name: "Morgarita" }}
+          participantProfiles={new Map([[mic, { name: "Mic" }]])}
+          media={() => undefined}
+          onOpenLink={() => false}
+          day={false}
+          retry={undefined}
+        />
+      </ToastProvider>,
+    );
+    fireEvent.contextMenu(screen.getByText(/about it/), {
+      clientX: 20,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Copy message" }),
+    );
+    await waitFor(() => expect(written).toHaveLength(2));
+    expect(await written[1]?.["text/plain"]?.text()).toBe(
+      `Ask [@.Mic](${profileTarget(mic)}) about it`,
+    );
+    const edited = buzzCopyDocument(
+      (await written[1]?.["text/html"]?.text()) ?? "",
+    );
+    expect(edited && projectComposerDocument(edited).draft).toMatchObject({
+      text: "Ask @Mic about it",
+      recipients: [],
+      quiet: [{ pubkey: mic }],
+    });
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
   }
 });
 
@@ -5647,8 +6718,60 @@ it("offers the viewer's own message the activity of each agent it names", async 
     );
     cleanup();
 
-    // A one-to-one DM wakes its agent without a mention.
-    render([], viewer, { channelType: "dm", members: [viewer, first] });
+    // A one-to-one DM wakes its agent without a mention, including when the
+    // peer's agent profile arrives after the viewer's message rendered and
+    // the host supplies session without explicit references.
+    const dmList = {
+      channels: [
+        { id: row.channelId, channelType: "dm", members: [viewer, first] },
+      ],
+      status: "ready",
+    };
+    const dmSession = {
+      channels: { list: () => dmList, subscribeList: () => () => {} },
+      unread: {
+        subscribe: () => () => {},
+        snapshot: () => undefined,
+        subscribeSync: () => () => {},
+        following: () => false,
+      },
+    } as unknown as RelaySession;
+    const dmRow = { ...row, id: "prompt", authorId: viewer, mentions: [] };
+    const dmMedia = () => undefined;
+    const dmCanOpen = () => true;
+    const dmAgents = new Set<string>();
+    const dmView = renderDom(
+      <MessageRow
+        row={dmRow}
+        profile={undefined}
+        viewer={viewer}
+        agentPubkeys={dmAgents}
+        participantProfiles={new Map()}
+        session={dmSession}
+        media={dmMedia}
+        onOpenLink={open}
+        canOpenLink={dmCanOpen}
+        day={false}
+        retry={undefined}
+      />,
+    );
+    dmView.rerender(
+      <MessageRow
+        row={dmRow}
+        profile={undefined}
+        viewer={viewer}
+        agentPubkeys={dmAgents}
+        participantProfiles={
+          new Map([[first, { name: "Carl", isAgent: true }]])
+        }
+        session={dmSession}
+        media={dmMedia}
+        onOpenLink={open}
+        canOpenLink={dmCanOpen}
+        day={false}
+        retry={undefined}
+      />,
+    );
     await menu();
     expect(activityItems()).toEqual(["View Carl’s activity"]);
     cleanup();
@@ -6481,8 +7604,12 @@ it.each([
     viewer: undefined,
     label: "Logan’s agent",
   },
-  // The viewer's own agent omits the owner attribution.
-  { case: "viewer's agent", forged: false, viewer: "owner", label: undefined },
+  {
+    case: "viewer's agent",
+    forged: false,
+    viewer: "owner",
+    label: "Your agent",
+  },
   { case: "forged owner", forged: true, viewer: undefined, label: undefined },
 ])(
   "names an agent's owner from its signed profile ($case)",
@@ -6552,18 +7679,9 @@ it.each([
       ];
       if (label) {
         await waitFor(() =>
-          expect(view.container).toHaveTextContent(`Quinn· ${label}`),
+          expect(view.container).toHaveTextContent(`Quinn${label}`),
         );
         expect(read).toHaveBeenCalledWith(...ownerRead);
-      } else if (viewer === "owner") {
-        await expect(verifications.mock.results[0]?.value).resolves.toBe(
-          owner.pubkey,
-        );
-        // Barrier: the owner's name has loaded, so a label would show now.
-        await waitFor(() =>
-          expect(directory.queries.snapshot().has(owner.pubkey)).toBe(true),
-        );
-        expect(view.container).not.toHaveTextContent("agent");
       } else {
         await expect(verifications.mock.results[0]?.value).resolves.toBe(
           undefined,
@@ -7260,6 +8378,84 @@ it.each([true, false])(
   },
 );
 
+it("draws inline renderers, such as custom emoji, in a forward's note and quote", () => {
+  const empty: never[] = [];
+  // Mirrors the bundled emoji renderer: each section reads its own row's emoji.
+  const inline = [
+    {
+      key: "emoji:custom",
+      pluginId: "emoji",
+      revision: "1",
+      id: "custom",
+      title: "Custom emoji",
+      matches: (content: {
+        text: string;
+        message: { emoji?: readonly { shortcode: string; url: string }[] };
+      }) => [...emojiMatches(content.text, content.message.emoji ?? [])],
+      component: ({
+        text,
+        content,
+      }: {
+        text: string;
+        content: {
+          message: { emoji?: readonly { shortcode: string; url: string }[] };
+        };
+      }) => {
+        const emoji = content.message.emoji?.find(
+          (entry) => `:${entry.shortcode}:` === text,
+        );
+        return emoji ? <img alt={text} src={emoji.url} /> : text;
+      },
+    },
+  ];
+  const note = "look :party: and :wave:";
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Original Author",
+    createdAt: 1,
+    content: "quoted :ship: and :wave:",
+    emoji: [
+      { shortcode: "ship", url: "https://emoji.test/ship.png" },
+      { shortcode: "wave", url: "https://emoji.test/quote-wave.png" },
+    ],
+  };
+  const view = renderMessage({
+    row: {
+      ...row,
+      content: `${note}\n\nForwarded message from Original Author\n\n> ${snapshot.content}`,
+      emoji: [
+        { shortcode: "party", url: "https://emoji.test/party.png" },
+        { shortcode: "wave", url: "https://emoji.test/note-wave.png" },
+      ],
+      forward: { note, snapshot },
+    },
+    extensions: {
+      tools: { snapshot: () => empty, subscribe: () => () => {} },
+      inline: { snapshot: () => inline as never, subscribe: () => () => {} },
+    },
+  });
+  try {
+    const images = [...view.container.querySelectorAll("img")].map((image) => [
+      image.alt,
+      image.getAttribute("src"),
+    ]);
+    expect(images).toEqual(
+      expect.arrayContaining([
+        [":party:", "https://emoji.test/party.png"],
+        [":wave:", "https://emoji.test/note-wave.png"],
+        [":ship:", "https://emoji.test/ship.png"],
+        [":wave:", "https://emoji.test/quote-wave.png"],
+      ]),
+    );
+    expect(view.container).not.toHaveTextContent(":party:");
+    expect(view.container).not.toHaveTextContent(":ship:");
+  } finally {
+    view.unmount();
+  }
+});
+
 it.each([true, false])(
   "keeps an emoji forward note in a normal bubble with timestamp=%s",
   (timed) => {
@@ -7538,6 +8734,150 @@ it("reads a relayed line's date when Message timestamps hides its clock", () => 
   } finally {
     cleanup();
     setClockPreference({ messageTimestamps: "show" });
+  }
+});
+
+it("preserves verified agent identity in quiet activity for notice-free relays and supports controlled relayOpen on RelayedMessageRow", async () => {
+  const subscribe = () => () => {};
+  const profiles = new Map<string, Profile>([
+    ["nova", { name: "Nova", isAgent: true }],
+    ["owner", { name: "Avery" }],
+  ]);
+  const list = { status: "ready", channels: [] };
+  const session = {
+    viewer: "owner",
+    channels: { list: () => list, subscribeList: subscribe },
+    messages: {},
+    profiles: { snapshot: () => profiles, subscribe },
+  } as unknown as RelaySession;
+  const baseRow: ChannelMessage = {
+    ...row,
+    authorId: "owner",
+    replyCount: 0,
+    content: "Relayed for Nova\n\nDetailed report body",
+    relayedFrom: {
+      agent: "nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  };
+  // Notice-free verified relay with audience="agents": stays in quiet activity
+  // attributed to Nova (never Avery) without RelayedMessageRow attribution footer.
+  const quietRelayRow: ChannelMessage = {
+    ...row,
+    authorId: "owner",
+    audience: "agents",
+    replyCount: 0,
+    content: "Quiet progress update",
+    relayedFrom: {
+      agent: "nova",
+      verified: true,
+    },
+  };
+  const view = renderDom(
+    <MessageRow
+      row={quietRelayRow}
+      profile={{ name: "Avery" }}
+      session={session}
+      viewer="owner"
+      media={() => undefined}
+      onOpenLink={() => false}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  try {
+    const quietTrigger = screen.getByRole("button", {
+      name: "Nova: Quiet progress update",
+    });
+    expect(quietTrigger).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Avery:/ })).toBeNull();
+    const user = userEvent.setup();
+    await user.click(quietTrigger);
+    expect(quietTrigger).toHaveAttribute("aria-expanded", "true");
+    expect(screen.queryByText(/Sent as you/)).toBeNull();
+
+    // Controlled relayOpen opens RelayedMessageRow inline, notifies host on
+    // manual collapse, keeps it collapsed across remounts, and reopens on demand.
+    let open = true;
+    const controlledView = (isOpen: boolean) => (
+      <MessageRow
+        row={baseRow}
+        profile={{ name: "Avery" }}
+        session={session}
+        viewer="owner"
+        media={() => undefined}
+        onOpenLink={() => false}
+        day={false}
+        retry={undefined}
+        relayOpen={isOpen}
+        onRelayOpenChange={(_id, next) => {
+          open = next;
+          activeView.rerender(controlledView(open));
+        }}
+      />
+    );
+    let activeView = view;
+    activeView.rerender(controlledView(open));
+    const trigger = screen.getByRole("button", {
+      name: /^Nova: Detailed report body/,
+    });
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Detailed report body")).toBeVisible();
+    expect(screen.getByText(/Sent as you/)).toBeVisible();
+
+    await user.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    activeView.unmount();
+    const remounted = renderDom(controlledView(open));
+    activeView = remounted;
+    const remountedTrigger = screen.getByRole("button", {
+      name: /^Nova: Detailed report body/,
+    });
+    expect(remountedTrigger).toHaveAttribute("aria-expanded", "false");
+
+    open = true;
+    remounted.rerender(controlledView(open));
+    expect(remountedTrigger).toHaveAttribute("aria-expanded", "true");
+
+    // A quiet verified-relay thread title (audience="agents" + threadTitle)
+    // attributes the title row to the verified agent with its notice stripped.
+    remounted.rerender(
+      <MessageRow
+        row={{
+          ...row,
+          authorId: "owner",
+          audience: "agents",
+          threadTitle: true,
+          threadTitleFromEdit: true,
+          replyCount: 0,
+          content: "Relayed for Nova\n\nQuiet title update",
+          relayedFrom: {
+            agent: "nova",
+            verified: true,
+            notice: "Relayed for Nova",
+          },
+        }}
+        profile={{ name: "Avery" }}
+        session={session}
+        viewer="owner"
+        media={() => undefined}
+        onOpenLink={() => false}
+        onOpenThread={() => {}}
+        day={false}
+        retry={undefined}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Nova: Quiet title update/,
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /^Thread by Avery:/ }),
+    ).toBeNull();
+  } finally {
+    cleanup();
   }
 });
 it("keeps a media disclosure focused and restores its state when the row returns", async () => {
@@ -8007,5 +9347,124 @@ it("keeps focus on a selected message row when its menu closes with Escape", asy
     await waitFor(() => expect(document.activeElement).toBe(selected));
   } finally {
     cleanup();
+  }
+});
+
+it("tracks live typing for the relayed agent, not the human signer, on an expanded audience=agents relay", () => {
+  const owner = "1".repeat(64);
+  const nova = "2".repeat(64);
+  const threadRootId = "3".repeat(64);
+  const relayRow: ChannelMessage = {
+    ...row,
+    id: "4".repeat(64),
+    authorId: owner,
+    threadRootId,
+    replyParentId: threadRootId,
+    audience: "agents",
+    content: "Relayed for Nova\n\nChecking logs now.",
+    relayedFrom: {
+      agent: nova,
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  };
+  let typingEntries: TypingEntry[] = [];
+  const typingListeners = new Set<() => void>();
+  const subscribeNoop = () => () => {};
+  const profiles = new Map<string, Profile>([
+    [owner, { name: "Owner" }],
+    [nova, { name: "Nova" }],
+  ]);
+  const emptyChoices = { identities: [], status: "ready" };
+  const session = {
+    viewer: "9".repeat(64),
+    channels: { list: () => listed, subscribeList: subscribeNoop },
+    messages: {},
+    media: () => undefined,
+    profiles: { snapshot: () => profiles, subscribe: subscribeNoop },
+    agentChoices: {
+      snapshot: () => emptyChoices,
+      subscribe: subscribeNoop,
+    },
+    typing: {
+      snapshot: () => typingEntries,
+      subscribe: (listener: () => void) => {
+        typingListeners.add(listener);
+        return () => {
+          typingListeners.delete(listener);
+        };
+      },
+    },
+    agentActivity: {
+      snapshot: () => ({ turns: [], local: [], typing: [] }),
+      subscribe: subscribeNoop,
+    },
+  } as unknown as RelaySession;
+  const emitTyping = (next: TypingEntry[]) => {
+    act(() => {
+      typingEntries = next;
+      for (const listener of typingListeners) listener();
+    });
+  };
+  const renderView = (ownsLive: boolean) => (
+    <ActivityIndicatorPresentation>
+      <MessageRow
+        row={relayRow}
+        profile={profiles.get(owner)}
+        participantProfiles={profiles}
+        agentPubkeys={new Set([nova])}
+        session={session}
+        media={() => undefined}
+        onOpenLink={() => false}
+        day={false}
+        layout="thread"
+        retry={undefined}
+        recordedActivity={{
+          requestId: threadRootId,
+          active: false,
+          ownsLive,
+          container: "history",
+        }}
+      />
+      <TypingIndicator
+        inFlow
+        session={session}
+        channelId={relayRow.channelId}
+        threadRootId={threadRootId}
+      />
+    </ActivityIndicatorPresentation>
+  );
+  const view = renderDom(renderView(true));
+  try {
+    expect(
+      screen.getByRole("button", { name: "Nova: Checking logs now." }),
+    ).toBeVisible();
+    const activityStatus = () =>
+      screen.getByRole("status", { name: "Conversation activity" });
+
+    // 1. Human signer typing pulse is ignored by the expanded agent row and stays in the typing indicator.
+    emitTyping([
+      { channelId: relayRow.channelId, threadRootId, pubkey: owner },
+    ]);
+    expect(activityStatus()).toHaveTextContent("Owner is typing");
+
+    // 2. Relayed agent typing pulse is claimed by the expanded agent row and suppressed from the typing indicator.
+    emitTyping([{ channelId: relayRow.channelId, threadRootId, pubkey: nova }]);
+    expect(activityStatus()).not.toHaveTextContent(/Nova|Owner/);
+
+    // 3. When both pulse together, only the human signer appears in the typing indicator.
+    emitTyping([
+      { channelId: relayRow.channelId, threadRootId, pubkey: owner },
+      { channelId: relayRow.channelId, threadRootId, pubkey: nova },
+    ]);
+    expect(activityStatus()).toHaveTextContent("Owner is typing");
+    expect(activityStatus()).not.toHaveTextContent(/Nova/);
+
+    // 4. Positive control: when MessageRow stops owning live activity, Nova's pulse appears alongside Owner.
+    view.rerender(renderView(false));
+    expect(activityStatus()).toHaveTextContent(/Owner/);
+    expect(activityStatus()).toHaveTextContent(/Nova/);
+  } finally {
+    view.unmount();
   }
 });

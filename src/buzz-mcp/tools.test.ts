@@ -1,3 +1,5 @@
+import type { AgentHandle } from "../features/agents/service";
+import { appClient } from "./app-client";
 import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
 import {
   CANVAS_HISTORY_PAGE,
@@ -9,8 +11,9 @@ import { npubEncode } from "nostr-tools/nip19";
 import { bytesToHex } from "nostr-tools/utils";
 import { expect, it, vi } from "vitest";
 import { isThreadTitleLine } from "../features/messages/thread-title-line";
-import { eventDto } from "../features/relay/events";
+import { eventDto, type RelayEvent } from "../features/relay/events";
 import { foldMessages } from "../features/relay/fold";
+import { createIdentityArchives } from "../features/relay/identity-archives";
 import { keypair, signed } from "../features/relay/testing";
 import type { BuzzClient, BuzzEvent, Filter, Memory, Template } from "./client";
 import { respond } from "./rpc";
@@ -326,18 +329,26 @@ it.each(["read", "review"])(
   },
 );
 
-it.each(["send", "reply_in_subthread"])(
-  "refuses protected %s attachments before reads or side effects",
-  async (name) => {
+it.each(
+  ["send", "reply_in_subthread"].flatMap((name) =>
+    [["shot.png"], [{ path: "shot.png", name: "Report.pdf" }]].flatMap(
+      (files) => [false, true].map((gated) => ({ name, files, gated })),
+    ),
+  ),
+)(
+  "refuses protected $name attachments $files before reads or side effects (gated: $gated)",
+  async ({ name, files, gated }) => {
     const { client, published } = fake(community);
     client.protect = vi.fn(async () => {});
+    // A natively gated call skips the second review, never the file refusal.
+    if (gated) Object.assign(client, { nativeToolGate: true });
     await expect(
       callSessionTool(client, { channel: "chan", root }, name, {
         audience: "everyone",
         parent: root,
         text: "hello",
         path: "body.md",
-        files: ["shot.png"],
+        files,
       }),
     ).rejects.toThrow("Protected attachment uploads are not supported");
     expect(client.read).not.toHaveBeenCalled();
@@ -598,6 +609,18 @@ it("sends a thread title only as one top-level line or attachments, quiet for ag
     files: ["shot.png"],
     title: true,
   });
+  const report = { path: "out/7f3a.bin", name: "Q3 report.pdf" };
+  await callTool(client, context, "send", {
+    channel: "chan",
+    audience: "everyone",
+    files: [report],
+    title: true,
+  });
+  await callTool(client, context, "send", {
+    ...top,
+    files: [report],
+    title: true,
+  });
   expect(published.slice(0, 4).map((p) => p.tags)).toEqual([
     [
       ["h", "chan"],
@@ -649,6 +672,22 @@ it("sends a thread title only as one top-level line or attachments, quiet for ag
   expect(foldedHtmlBlock?.content).toBe("<div>Release notes</div>");
   expect(foldedHtmlBlock?.attachments).toHaveLength(1);
   expect(foldedHtmlBlock && isThreadTitleLine(foldedHtmlBlock)).toBe(true);
+  // A described file's title row shows its name, not the saved path's.
+  for (const posted of published.slice(7)) {
+    const [folded] = foldMessages("chan", "", [
+      {
+        id: "7".repeat(64),
+        pubkey: me,
+        kind: posted.kind,
+        content: posted.content,
+        tags: posted.tags.map((tag) => [...tag]),
+        created_at: 100,
+      },
+    ]);
+    expect(folded?.attachments.map((item) => item.name)).toEqual([
+      "Q3 report.pdf",
+    ]);
+  }
   // Toggling a real file-only send preserves attachments and leaves edited unset.
   const fileOnlyId = "a".repeat(64);
   const fileOnlyEvent = event({
@@ -735,6 +774,14 @@ it("sends a thread title only as one top-level line or attachments, quiet for ag
     ],
     ["send", { ...top, audience: "details" }],
     ["send", { ...top, audience: "details", files: ["shot.png"] }],
+    [
+      "send",
+      {
+        ...top,
+        text: "Release notes\nwith a second line",
+        files: [{ path: "out/7f3a.bin", name: "Q3 report.pdf" }],
+      },
+    ],
   ] as const)
     await expect(
       callTool(client, context, name, { ...args, title: true }),
@@ -1035,8 +1082,8 @@ it("stamps the context size only on the session's own conversation", async () =>
   ).toBe(true);
 });
 
-it("stamps a subthread reply anywhere in the session's task subthread", async () => {
-  const inTask = event({
+it("stamps a subthread reply anywhere in the session's routed subthread", async () => {
+  const inSubthread = event({
     id: "3".repeat(64),
     tags: [
       ["h", "chan"],
@@ -1051,10 +1098,10 @@ it("stamps a subthread reply anywhere in the session's task subthread", async ()
       ["e", root, "", "reply"],
     ],
   });
-  const { client, published } = fake([...community, inTask, sibling]);
+  const { client, published } = fake([...community, inSubthread, sibling]);
   const stamped = { ...client, contextTokens: () => 435_123 };
   const context = { channel: "chan", root: nested, sourceRoot: root };
-  for (const parent of [nested, inTask.id, sibling.id])
+  for (const parent of [nested, inSubthread.id, sibling.id])
     await callTool(stamped, context, "reply_in_subthread", {
       parent,
       text: "x",
@@ -1068,7 +1115,7 @@ it("stamps a subthread reply anywhere in the session's task subthread", async ()
   expect(published[1]?.tags.slice(0, 3)).toEqual([
     ["h", "chan"],
     ["e", root, "", "root"],
-    ["e", inTask.id, "", "reply"],
+    ["e", inSubthread.id, "", "reply"],
   ]);
 });
 
@@ -1870,7 +1917,88 @@ it("replies to a message inside a thread at the thread's root, and posts a file'
   expect(published[1]?.content).toBe(
     "    *literal*\n    second line\n\n![shot.png](<https://relay/media/x.png>)",
   );
+  await callTool(client, { channel: "chan", root }, "send", {
+    audience: "everyone",
+    text: "    *literal*",
+    files: [{ path: "out/7f3a.bin", name: "Q3 report.pdf" }],
+  });
+  expect(published[2]?.content).toBe(
+    "    *literal*\n\n[Q3 report.pdf](<https://relay/media/x.png>)",
+  );
 });
+
+it.each(["send", "reply_in_subthread"])(
+  "%s labels and types described files without changing what it reads",
+  async (name) => {
+    const { client, published } = fake(community);
+    await callTool(client, { channel: "chan", root }, name, {
+      audience: "everyone",
+      text: "Results",
+      ...(name === "send" ? { reply: nested } : { parent: nested }),
+      files: [
+        {
+          path: "out/7f3a.bin",
+          name: "Q3 report.pdf",
+          type: "Application/PDF; charset=binary",
+        },
+        { path: "out/shot.png", name: "../../[x](y).png", type: "text/plain" },
+        "plain.txt",
+      ],
+    });
+    expect(vi.mocked(client.read).mock.calls.map(([path]) => path)).toEqual([
+      "out/7f3a.bin",
+      "out/shot.png",
+      "plain.txt",
+    ]);
+    // Recognized bytes win over the hint; an unrecognized file takes it.
+    expect(vi.mocked(client.upload).mock.calls.map(([, type]) => type)).toEqual(
+      ["application/pdf", "image/png", "application/octet-stream"],
+    );
+    const filenames = published[0]?.tags
+      .filter(([tag]) => tag === "imeta")
+      .map((tag) =>
+        tag.find((field) => field.startsWith("filename "))?.slice(9),
+      );
+    expect(filenames).toEqual([
+      "Q3 report.pdf",
+      ".. .. [x](y).png",
+      "plain.txt",
+    ]);
+    expect(published[0]?.content).toContain(
+      "[Q3 report.pdf](<https://relay/media/x.png>)",
+    );
+    expect(published[0]?.content).toContain(
+      "![.. .. \\[x\\]\\(y\\).png](<https://relay/media/x.png>)",
+    );
+  },
+);
+
+it.each([
+  ["not a list", "shot.png"],
+  ["a blank path", ["shot.png", " "]],
+  ["a number", ["shot.png", 7]],
+  ["no path", [{ name: "a.pdf" }]],
+  ["an unknown field", [{ path: "a.bin", source: "token" }]],
+  ["a list", [["a.bin"]]],
+  ["an overlong name", [{ path: "a.bin", name: "n".repeat(1025) }]],
+  ["a non-text type", [{ path: "a.bin", type: 1 }]],
+  ["a malformed type", [{ path: "a.bin", type: "pdf" }]],
+])(
+  "refuses files with %s before reading or uploading any",
+  async (_, files) => {
+    const { client } = fake(community);
+    await expect(
+      callTool(client, { channel: "chan" }, "send", {
+        audience: "everyone",
+        text: "attachment",
+        files,
+      }),
+    ).rejects.toThrow(/files must be|1 KiB|MIME type/);
+    expect(client.read).not.toHaveBeenCalled();
+    expect(client.upload).not.toHaveBeenCalled();
+    expect(client.publish).not.toHaveBeenCalled();
+  },
+);
 
 it("posts at the channel's top level when given a channel", async () => {
   const { client, published } = fake(community);
@@ -2246,6 +2374,36 @@ it.each([
     expect(message.sig).toBe(signature);
   },
 );
+
+it("accepts same-community HTTPS /open/ links in read and search and rejects other origins", async () => {
+  const origin = "https://community.example";
+  const { client } = fake([
+    ...community,
+    event({
+      kind: 39000,
+      tags: [
+        ["d", "chan"],
+        ["name", "chan"],
+      ],
+    }),
+    event({ id: "9".repeat(64), content: "hello chan", tags: [["h", "chan"]] }),
+  ]);
+  const scoped = { ...client, communityOrigin: origin };
+  const byMessage = (await callTool(scoped, {}, "read", {
+    message_url: `${origin}/open/message?channel=chan&id=${nested}&thread=${root}`,
+  })) as string;
+  expect(byMessage).toContain(`thread ${root} in chan`);
+  const byChannel = (await callTool(scoped, {}, "search", {
+    in: `${origin}/open/channel/chan`,
+    query: "hello",
+  })) as string;
+  expect(byChannel).toContain("hello chan");
+  await expect(
+    callTool(scoped, {}, "read", {
+      message_url: `https://other.example/open/message?channel=chan&id=${nested}`,
+    }),
+  ).rejects.toThrow("message_url must be a Buzz message link.");
+});
 
 it("shows a message's meaningful tags in a read, but not its bookkeeping", async () => {
   const id = "4".repeat(64);
@@ -3248,6 +3406,20 @@ it("shows a media image to the agent, and gives any media's saved path", async (
     },
   });
   expect(client.media).toHaveBeenCalledWith("abc.png");
+  // A resized copy shows as its own type, not the saved file's.
+  vi.mocked(client.media).mockResolvedValueOnce({
+    path: "/cache/big.gif",
+    type: "image/gif",
+    size: 5_000_000,
+    preview: png,
+  });
+  await expect(
+    callTool(client, {}, "media_get", { url: "big.gif" }),
+  ).resolves.toEqual({
+    data: png,
+    type: "image/png",
+    text: "Saved /cache/big.gif (image/gif, 5000000 bytes).",
+  });
   await expect(
     callTool(client, {}, "media_get", { url: "abc.mp4" }),
   ).resolves.toBe(
@@ -3793,6 +3965,43 @@ it("reports uncertainty after a gated durable placement loses its app lifetime",
   expect(answer).toContain("Check your owner's sidebar");
   expect(answer).not.toContain("not filed");
 });
+
+it.each([
+  ["workspace_list", {}],
+  ["workspace_conversations", { workspace: "work" }],
+  ["conversation_workspace", {}],
+  ["channel_move", { workspace: "work" }],
+  ["channel_create", { name: "Triage", visibility: "open", workspace: "work" }],
+  ["workspace_create", { name: "Triage" }],
+  ["workspace_rename", { workspace: "work", name: "Triage" }],
+  ["workspace_remove", { workspace: "work" }],
+  ["workspace_order", {}],
+] as const)(
+  "explains denied workspace access through %s",
+  async (tool, args) => {
+    const { client } = relay();
+    await expect(
+      callTool(client, { channel: "chat" }, tool, args),
+    ).rejects.toThrow("Workspaces are unavailable on this host");
+    const denial =
+      "Workspace tools are available in your owner’s private chat with you";
+    const guarded = appClient(
+      {
+        workspaces: () => {
+          throw new Error(denial);
+        },
+      } as unknown as AgentHandle,
+      {
+        workspaceContext: {},
+        read: async () => new Uint8Array(),
+        memories: async () => ({ entries: [], partial: false }),
+      },
+    );
+    await expect(
+      callTool(guarded, { channel: "chat" }, tool, args),
+    ).rejects.toThrow(denial);
+  },
+);
 
 it("starts a team channel with its members and the workspace's defaults", async () => {
   const { client, published } = relay();
@@ -5220,6 +5429,81 @@ it("reports a change the community accepted but does not show", async () => {
   }
 });
 
+it("reports an unapplied membership change as requested where an authority decides", async () => {
+  // NIP-MA: the channel's metadata names a membership authority, which has
+  // not yet applied the leave or the addition.
+  const authority = "a".repeat(64);
+  vi.useFakeTimers();
+  try {
+    const { client, published } = fake([
+      event({
+        kind: 39000,
+        tags: [
+          ["d", room],
+          ["name", "plans"],
+          ["membership_authority", authority],
+        ],
+      }),
+      event({
+        id: "e".repeat(64),
+        pubkey: authority,
+        kind: 39002,
+        tags: [
+          ["d", room],
+          ["p", me, "", "owner"],
+        ],
+      }),
+    ]);
+    const left = callTool(client, { channel: room }, "channel_leave", {});
+    await vi.runAllTimersAsync();
+    await expect(left).resolves.toBe(
+      "Leave requested; the channel's membership authority decides.",
+    );
+    const added = callTool(client, { channel: room }, "member_add", {
+      pubkeys: [bob],
+    });
+    await vi.runAllTimersAsync();
+    await expect(added).resolves.toBe(
+      `${bob}: requested; the channel's membership authority decides`,
+    );
+    expect(published.map((template) => template.kind)).toEqual([9022, 9000]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the reason a join or leave readback failed instead of reporting it requested", async () => {
+  const authority = "a".repeat(64);
+  const { client } = fake([
+    event({
+      kind: 39000,
+      tags: [
+        ["d", room],
+        ["name", "plans"],
+        ["membership_authority", authority],
+      ],
+    }),
+  ]);
+  // The roster read times out; the channel's metadata still names an authority.
+  const read = vi.mocked(client.query).getMockImplementation();
+  vi.mocked(client.query).mockImplementation(async (filters) => {
+    if (
+      filters.some((filter) =>
+        (filter.kinds as number[] | undefined)?.includes(39002),
+      )
+    )
+      throw new Error("read timed out");
+    return (await read?.(filters)) ?? [];
+  });
+  for (const action of ["channel_join", "channel_leave"]) {
+    const result = await callTool(client, { channel: room }, action, {});
+    expect(result).toContain(
+      "its state could not be read back: read timed out",
+    );
+    expect(result).not.toContain("requested");
+  }
+});
+
 it("adds members with a role and removes others, reporting each", async () => {
   const { client, published } = relay({ [nested]: "restricted: not an admin" });
   const added = await callTool(client, { channel: room }, "member_add", {
@@ -5535,7 +5819,9 @@ it("lists, opens and closes tabs for the working channel's threads", async () =>
     ]),
     open: vi.fn(() => true),
     close: vi.fn((): "closed" | "missing" | "shown" => "shown"),
-    rename: vi.fn(() => true),
+    rename: vi.fn(
+      (): "renamed" | "missing" | "loading" | "unsaved" => "renamed",
+    ),
   };
   client.tabs = tabs;
   await expect(callTool(client, {}, "tabs", {})).rejects.toThrow(
@@ -5595,14 +5881,29 @@ it("lists, opens and closes tabs for the working channel's threads", async () =>
     });
     expect(tabs.rename).toHaveBeenLastCalledWith("chan", expected, "Plan");
   }
-  tabs.rename.mockReturnValue(false);
+  tabs.rename.mockReturnValue("missing");
   expect(
     await callTool(client, { channel: "chan" }, "tabs", {
       action: "rename",
       thread: root,
     }),
   ).toBe("not open");
+  tabs.rename.mockReturnValue("loading");
+  expect(
+    await callTool(client, { channel: "chan" }, "tabs", {
+      action: "rename",
+      thread: root,
+    }),
+  ).toBe("that tab's thread is still loading; try again in a moment");
   expect(tabs.rename).toHaveBeenLastCalledWith("chan", root, "");
+  tabs.rename.mockReturnValue("unsaved");
+  await expect(
+    callTool(client, { channel: "chan" }, "tabs", {
+      action: "rename",
+      thread: root,
+      name: "Plan",
+    }),
+  ).rejects.toThrow();
   await expect(
     callTool(client, { channel: "chan" }, "tabs", {
       action: "rename",
@@ -6298,6 +6599,446 @@ it("sends to an archived identity, with a warning, when the archive list can't b
   expect(client.publish).toHaveBeenCalledOnce();
 });
 
+it("downloads the full archive list once across standalone tool calls and picks up newer snapshots", async () => {
+  const relay = keypair();
+  const events: BuzzEvent[] = [
+    ...community,
+    eventDto(
+      signed(relay, {
+        kind: 13535,
+        content: "",
+        created_at: 100,
+        tags: [["-"], ["p", bob]],
+      }),
+    ),
+  ];
+  const { client: base } = fake(events);
+  const client = {
+    ...base,
+    signingAuthority: relay.pubkey,
+    searchProfiles: vi.fn(async () => [
+      profile(alice, "Alice Smith"),
+      profile(bob, "Bob"),
+    ]),
+  };
+
+  expect(await callTool(client, {}, "users", { q: "b" })).toBe(
+    `${alice} "Alice Smith"`,
+  );
+  await expect(
+    callTool(client, { channel: "chan", root }, "send", {
+      text: "see this",
+      mentions: [bob],
+      audience: "everyone",
+    }),
+  ).rejects.toThrow(`Bob (${bob}) is archived. Nothing was posted.`);
+
+  const archiveFilters = vi
+    .mocked(client.query)
+    .mock.calls.flatMap(([filters]) => filters)
+    .filter((filter) =>
+      (filter.kinds as number[] | undefined)?.includes(13535),
+    );
+  expect(archiveFilters).toEqual([
+    { kinds: [13535], authors: [relay.pubkey], limit: 1 },
+    { kinds: [13535], authors: [relay.pubkey], since: 101, limit: 1 },
+  ]);
+
+  // A newly archived identity is caught immediately on the next conditional read.
+  events.push(
+    eventDto(
+      signed(relay, {
+        kind: 13535,
+        content: "",
+        created_at: 105,
+        tags: [["-"], ["p", bob], ["p", alice]],
+      }),
+    ),
+  );
+  await expect(
+    callTool(client, { channel: "chan", root }, "send", {
+      text: "see this",
+      mentions: [alice],
+      audience: "everyone",
+    }),
+  ).rejects.toThrow(`Alice Smith (${alice}) is archived. Nothing was posted.`);
+});
+
+it("uses the host's shared archive store without issuing its own kind 13535 query", async () => {
+  const { client: base } = fake(community);
+  const read = vi.fn(async () => ({
+    status: "ready" as const,
+    archived: Object.freeze([bob]),
+  }));
+  const searchProfiles = vi.fn(async () => [
+    profile(alice, "Alice Smith"),
+    profile(bob, "Bob"),
+  ]);
+  const client: BuzzClient = {
+    ...base,
+    archives: { supported: true, read },
+    searchProfiles,
+  };
+
+  expect(await callTool(client, {}, "users", { q: "b" })).toBe(
+    `${alice} "Alice Smith"`,
+  );
+  await expect(
+    callTool(client, { channel: "chan", root }, "send", {
+      text: "see this",
+      mentions: [bob],
+      audience: "everyone",
+    }),
+  ).rejects.toThrow(`Bob (${bob}) is archived. Nothing was posted.`);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(client.query).not.toHaveBeenCalledWith(
+    [expect.objectContaining({ kinds: [13535] })],
+    expect.anything(),
+  );
+
+  // An unsupported shared archive store means the relay advertises no self key.
+  const unsupported: BuzzClient = {
+    ...base,
+    archives: { supported: false, read: vi.fn() },
+    searchProfiles,
+  };
+  expect(await callTool(unsupported, {}, "users", { q: "b" })).toBe(
+    `${alice} "Alice Smith"\n${bob} "Bob"`,
+  );
+  expect(unsupported.archives?.read).not.toHaveBeenCalled();
+
+  // Host lifecycle / revocation rejections from client.archives.read() are not
+  // swallowed into unfiltered rows.
+  const retired: BuzzClient = {
+    ...base,
+    archives: {
+      supported: true,
+      read: vi.fn(async () => {
+        throw new Error("retired");
+      }),
+    },
+    searchProfiles,
+  };
+  await expect(callTool(retired, {}, "users", { q: "b" })).rejects.toThrow(
+    "retired",
+  );
+});
+
+it("falls back to the agent's own archive query when the shared archive store errors with time left", async () => {
+  const relay = keypair();
+  const snap = eventDto(
+    signed(relay, {
+      kind: 13535,
+      content: "",
+      created_at: 10,
+      tags: [["-"], ["p", bob]],
+    }),
+  );
+  const { client: base } = fake(community);
+  const sharedRead = vi.fn(async () => ({
+    status: "error" as const,
+    archived: Object.freeze([]),
+    error: "429",
+    transient: true as const,
+  }));
+  const query = vi.fn(async (filters: readonly Filter[], options) => {
+    if (filters.some((f) => (f.kinds as number[] | undefined)?.includes(13535)))
+      return [snap];
+    return base.query(filters, options);
+  });
+  const client: BuzzClient = {
+    ...base,
+    signingAuthority: relay.pubkey,
+    archives: { supported: true, read: sharedRead },
+    query,
+  };
+
+  await expect(
+    callTool(client, { channel: "chan", root }, "send", {
+      text: "see this",
+      mentions: [bob],
+      audience: "everyone",
+    }),
+  ).rejects.toThrow(`Bob (${bob}) is archived. Nothing was posted.`);
+  expect(sharedRead).toHaveBeenCalledTimes(1);
+  expect(query).toHaveBeenCalledWith(
+    [{ kinds: [13535], authors: [relay.pubkey], limit: 1 }],
+    expect.anything(),
+  );
+  expect(client.publish).not.toHaveBeenCalled();
+
+  // Without a fallback signing authority, a failed supported shared store still
+  // fails open with the unread warning instead of treating no one as archived.
+  const withoutAuthority: BuzzClient = {
+    ...base,
+    signingAuthority: null,
+    archives: { supported: true, read: sharedRead },
+  };
+  expect(
+    await callTool(withoutAuthority, { channel: "chan", root }, "send", {
+      text: "still warns",
+      mentions: [bob],
+      audience: "everyone",
+    }),
+  ).toMatch(/warning: the relay's archive list could not be read/);
+
+  // When the shared read consumes the full deadline, no fallback query starts.
+  vi.useFakeTimers();
+  try {
+    const queryAfterTimeout = vi.fn(base.query);
+    const slow: BuzzClient = {
+      ...base,
+      signingAuthority: relay.pubkey,
+      archives: {
+        supported: true,
+        read: vi.fn(
+          () =>
+            new Promise<{ status: "error"; archived: readonly string[] }>(
+              (resolve) => {
+                setTimeout(
+                  () =>
+                    resolve({
+                      status: "error",
+                      archived: Object.freeze([]),
+                    }),
+                  5_000,
+                );
+              },
+            ),
+        ),
+      },
+      query: queryAfterTimeout,
+    };
+    const sending = callTool(slow, { channel: "chan", root }, "send", {
+      text: "after deadline",
+      mentions: [bob],
+      audience: "everyone",
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await sending).toMatch(
+      /warning: the relay's archive list could not be read/,
+    );
+    expect(queryAfterTimeout).not.toHaveBeenCalledWith(
+      [expect.objectContaining({ kinds: [13535] })],
+      expect.anything(),
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("refuses send when the recipient is archived during an earlier in-flight archive read", async () => {
+  const relay = keypair();
+  let current = [
+    eventDto(
+      signed(relay, {
+        kind: 13535,
+        content: "",
+        created_at: 10,
+        tags: [["-"]],
+      }),
+    ),
+  ];
+  const held = gate<readonly BuzzEvent[]>();
+  let archiveReads = 0;
+  const { client: base } = fake(community);
+  const client: BuzzClient = {
+    ...base,
+    signingAuthority: relay.pubkey,
+    searchProfiles: vi.fn(async () => [
+      profile(alice, "Alice Smith"),
+      profile(bob, "Bob"),
+    ]),
+    query: vi.fn(async (filters: readonly Filter[], options) => {
+      if (
+        filters.some((f) => (f.kinds as number[] | undefined)?.includes(13535))
+      ) {
+        archiveReads++;
+        if (archiveReads === 2) return held.promise;
+        const since = filters[0]?.since as number | undefined;
+        return current.filter((event) =>
+          since === undefined ? true : event.created_at >= since,
+        );
+      }
+      return base.query(filters, options);
+    }),
+  };
+
+  // Seed head 10 with no one archived.
+  expect(await callTool(client, {}, "users", { q: "b" })).toContain(bob);
+
+  // Start a read that captures pre-archive state, then archive Bob before send.
+  const earlier = callTool(client, {}, "users", { q: "b" });
+  await vi.waitFor(() => expect(archiveReads).toBe(2));
+  current = [
+    eventDto(
+      signed(relay, {
+        kind: 13535,
+        content: "",
+        created_at: 11,
+        tags: [["-"], ["p", bob]],
+      }),
+    ),
+  ];
+  const sending = callTool(client, { channel: "chan", root }, "send", {
+    text: "see this",
+    mentions: [bob],
+    audience: "everyone",
+  });
+  const refused = expect(sending).rejects.toThrow(
+    `Bob (${bob}) is archived. Nothing was posted.`,
+  );
+  // Hold the earlier read until `send` is actively reading the archive list.
+  await vi.waitFor(() => expect(archiveReads).toBe(3));
+  await refused;
+  expect(client.publish).not.toHaveBeenCalled();
+  held.resolve([]);
+  await earlier;
+});
+
+it("does not let one stalled archive read block concurrent or subsequent sends and DMs", async () => {
+  vi.useFakeTimers();
+  try {
+    const relay = keypair();
+    const archivedBob = eventDto(
+      signed(relay, {
+        kind: 13535,
+        content: "",
+        created_at: 10,
+        tags: [["-"], ["p", bob]],
+      }),
+    );
+    let archiveReads = 0;
+    let firstAborted = false;
+    const { client: base } = fake(community);
+    const client: BuzzClient = {
+      ...base,
+      signingAuthority: relay.pubkey,
+      query: vi.fn(async (filters: readonly Filter[], options) => {
+        if (
+          filters.some((f) =>
+            (f.kinds as number[] | undefined)?.includes(13535),
+          )
+        ) {
+          archiveReads++;
+          if (archiveReads === 1) {
+            return new Promise<readonly BuzzEvent[]>((_, reject) => {
+              options?.signal?.addEventListener(
+                "abort",
+                () => {
+                  firstAborted = true;
+                  reject(options.signal?.reason);
+                },
+                { once: true },
+              );
+            });
+          }
+          return [archivedBob];
+        }
+        return base.query(filters, options);
+      }),
+    };
+
+    const first = callTool(client, { channel: "chan", root }, "send", {
+      text: "see this",
+      mentions: [bob],
+      audience: "everyone",
+    });
+    await vi.waitFor(() => expect(archiveReads).toBe(1));
+
+    // Concurrent send and DM started while the first archive read is stalled
+    // refuse immediately before anything is published.
+    await expect(
+      callTool(client, { channel: "chan", root }, "send", {
+        text: "concurrent send",
+        mentions: [bob],
+        audience: "everyone",
+      }),
+    ).rejects.toThrow(`Bob (${bob}) is archived. Nothing was posted.`);
+    await expect(callTool(client, {}, "dm", { to: [bob] })).rejects.toThrow(
+      `Bob (${bob}) is archived. No DM was opened.`,
+    );
+    expect(client.publish).not.toHaveBeenCalled();
+
+    // The stalled first read still aborts at its own 5s deadline.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await first).toMatch(
+      /warning: the relay's archive list could not be read/,
+    );
+    expect(firstAborted).toBe(true);
+    expect(client.publish).toHaveBeenCalledTimes(1);
+
+    // A subsequent call after the stall also refuses without publishing.
+    await expect(
+      callTool(client, { channel: "chan", root }, "send", {
+        text: "see this too",
+        mentions: [bob],
+        audience: "everyone",
+      }),
+    ).rejects.toThrow(`Bob (${bob}) is archived. Nothing was posted.`);
+    expect(client.publish).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("refuses send without publishing when reconnects or a cache clear interrupt a shared archive read", async () => {
+  const relay = keypair();
+  const snap = signed(relay, {
+    kind: 13535,
+    content: "",
+    created_at: 10,
+    tags: [["-"], ["p", bob]],
+  });
+  for (const interruption of ["reconnects", "clear"] as const) {
+    let reads = 0;
+    const held = gate<readonly RelayEvent[]>();
+    const store = createIdentityArchives(
+      {
+        async read(_filters, options) {
+          reads++;
+          if (reads === 1) {
+            return new Promise<readonly RelayEvent[]>((resolve, reject) => {
+              options?.signal?.addEventListener(
+                "abort",
+                () => reject(options.signal?.reason),
+                { once: true },
+              );
+              void held.promise.then(resolve, reject);
+            });
+          }
+          return [snap];
+        },
+      },
+      relay.pubkey,
+    );
+    const { client: base } = fake(community);
+    const client: BuzzClient = {
+      ...base,
+      archives: store.queries,
+    };
+    const sending = callTool(client, { channel: "chan", root }, "send", {
+      text: "see this",
+      mentions: [bob],
+      audience: "everyone",
+    });
+    await vi.waitFor(() => expect(reads).toBe(1));
+    if (interruption === "reconnects") {
+      store.stale();
+      store.stale();
+      held.resolve([snap]);
+    } else {
+      store.clear();
+    }
+    await expect(sending).rejects.toThrow(
+      `Bob (${bob}) is archived. Nothing was posted.`,
+    );
+    expect(client.publish).not.toHaveBeenCalled();
+    expect(reads).toBe(interruption === "clear" ? 2 : 1);
+    store.dispose();
+  }
+});
+
 it("refuses ids with q, and more than 100 ids", async () => {
   const { client } = fake(community);
   await expect(
@@ -6979,7 +7720,7 @@ it("validates creation inputs and reports hosts without agent creation", async (
   });
 });
 
-it("hands off between saved tasks in one source thread", async () => {
+it("hands off between saved routed subthreads in one source thread", async () => {
   const second = "3".repeat(64);
   const { client } = fake([
     event({ kind: 39000, tags: [["d", "chan"]] }),
@@ -6996,7 +7737,7 @@ it("hands off between saved tasks in one source thread", async () => {
   const handoff = vi.fn();
   Object.assign(client, {
     handoff,
-    isTaskThread: (_channel: string, id: string) => id === second,
+    isRoutedSubthread: (_channel: string, id: string) => id === second,
   });
   const context: import("./client").Context = {
     channel: "chan",
@@ -7315,6 +8056,85 @@ it.each(["send", "reply_in_subthread"])(
   },
 );
 
+it.each(["send", "reply_in_subthread"])(
+  "%s refuses an owner mention where agents' mentions of the owner stay quiet",
+  async (name) => {
+    const { client, published } = fake(community);
+    const asked: unknown[][] = [];
+    const quiet = {
+      ...client,
+      owner: alice,
+      quietOwnerMentions: (channel: string, rootId?: string) => {
+        asked.push([channel, rootId]);
+        return { hint: "Ask in the decision panel instead." };
+      },
+    };
+    const context = { channel: "chan", root };
+    const input = { audience: "everyone", parent: root };
+    const refused = callTool(quiet, context, name, {
+      ...input,
+      text: "@Alice Smith please approve",
+    });
+    await expect(refused).rejects.toThrow("would not notify them");
+    await expect(refused).rejects.toThrow("Ask in the decision panel instead.");
+    expect(published).toEqual([]);
+    expect(asked).toContainEqual(["chan", root]);
+
+    await callTool(quiet, context, name, { ...input, text: "@Bob run it" });
+    await callTool({ ...client, owner: alice }, context, name, {
+      ...input,
+      text: "@Alice Smith please approve",
+    });
+    expect(published.map((event) => event.content)).toEqual([
+      "@Bob run it",
+      "@Alice Smith please approve",
+    ]);
+  },
+);
+
+it("refuses an edit that adds an owner mention where it stays quiet, not one the message had", async () => {
+  const asked = "4".repeat(64);
+  const { client, published } = fake([
+    ...community,
+    event({
+      id: asked,
+      content: "@Alice Smith can you check this?",
+      tags: [
+        ["h", "chan"],
+        ["p", alice],
+      ],
+    }),
+  ]);
+  const quiet = {
+    ...client,
+    owner: alice,
+    quietOwnerMentions: () => ({ hint: "Example hint." }),
+  };
+  const context = { channel: "chan", root };
+  // Fifty other people named first don't push the owner out of the check.
+  const crowd = Array.from(
+    { length: 50 },
+    (_, index) => `nostr:${npubEncode(index.toString(16).padStart(64, "c"))}`,
+  ).join(" ");
+  for (const text of [
+    "@Alice Smith please approve",
+    // A name no one holds beside it doesn't hide the owner.
+    "@Alice Smith please check with @nobody-here",
+    `${crowd} @Alice Smith please approve`,
+    `${crowd} nostr:${npubEncode(alice)} please approve`,
+  ])
+    await expect(
+      callTool(quiet, context, "edit", { id: root, text }),
+    ).rejects.toThrow("would not notify them");
+  expect(published).toEqual([]);
+  // Fixing a typo keeps the mention the message already had.
+  await callTool(quiet, context, "edit", {
+    id: asked,
+    text: "@Alice Smith can you check this one?",
+  });
+  expect(published).toHaveLength(1);
+});
+
 it.each(["everyone", "agents"])(
   "replies under a thread's root as send does, for audience %s",
   async (audience) => {
@@ -7602,7 +8422,7 @@ it.each(["send", "reply_in_subthread"])(
       text: "attachment",
       audience: "everyone",
       ...(name === "send" ? { reply: nested } : { parent: nested }),
-      files: ["shot.png", "shot.png"],
+      files: ["shot.png", { path: "shot.png", name: "Chart.png" }],
     });
     expect(client.publish).toHaveBeenLastCalledWith(
       expect.objectContaining({ kind: 9 }),
@@ -7797,7 +8617,7 @@ it("preserves ordinary attachment sends when snapshot hashing is unavailable", a
   }
 });
 
-it("keeps ordinary routed sends in the task branch and preserves an explicit source reply", async () => {
+it("keeps ordinary routed sends in the subthread branch and preserves an explicit source reply", async () => {
   const { client, published } = fake(community);
   const context = { channel: "chan", root: nested, sourceRoot: root };
   await callTool(client, context, "send", {
@@ -7809,6 +8629,14 @@ it("keeps ordinary routed sends in the task branch and preserves an explicit sou
     text: "Source",
     reply: root,
   });
+  await expect(
+    callTool(client, context, "send", {
+      audience: "everyone",
+      text: "Wrong channel",
+      channel: "elsewhere",
+      reply: root,
+    }),
+  ).rejects.toThrow("The reply's parent is in a different channel.");
   expect(published.map((event) => event.tags)).toEqual([
     [
       ["h", "chan"],
@@ -7822,7 +8650,7 @@ it("keeps ordinary routed sends in the task branch and preserves an explicit sou
   ]);
 });
 
-it("reads nested task replies when their parents are on later pages", async () => {
+it("reads nested routed-subthread replies when their parents are on later pages", async () => {
   const parent = event({
     id: "3".repeat(64),
     content: "Task parent",
@@ -7887,7 +8715,7 @@ it("reads nested task replies when their parents are on later pages", async () =
   ).rejects.toThrow("different channel");
 });
 
-it("keeps an explicit flat reply to a nested task message in the task", async () => {
+it("keeps an explicit flat reply to a nested routed-subthread message in the subthread", async () => {
   const parent = event({
     id: "3".repeat(64),
     tags: [

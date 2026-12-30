@@ -17,7 +17,7 @@ test.use({
 test("Inbox opens the exact thread, shares read state, and fits the workspace", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const inboxButton = activityRow(page);
   await inboxButton.click();
@@ -286,9 +286,6 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
         (element) => element.scrollWidth <= element.clientWidth,
       ),
     ).toBe(true);
-    await page.screenshot({
-      path: testInfo.outputPath(`inbox-${mode}-${width}.png`),
-    });
   }
   await page.setViewportSize({ width: 1280, height: 900 });
   const expected = app.histories
@@ -372,9 +369,6 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
     await expect(
       thread.getByText("Unread reply 1", { exact: true }),
     ).toBeVisible();
-    await page.screenshot({
-      path: testInfo.outputPath(`inbox-selected-${mode}-${width}.png`),
-    });
   }
   await page.setViewportSize({ width: 1280, height: 900 });
   await expect(filter).toBeVisible();
@@ -388,8 +382,11 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
     row.getByRole("button", { name: /Mark as read|Mark as unread/ }),
   ).toHaveCount(0);
   await row.getByRole("button", { name: /^Open / }).click({ button: "right" });
-  // A read row offers only Mark unread.
-  await expect(page.getByRole("menuitem")).toHaveText(["Mark as unread"]);
+  // A read row offers Mark unread, not Mark as read.
+  await expect(page.getByRole("menuitem")).toHaveText([
+    "Mark as unread",
+    "Follow thread",
+  ]);
   await page.keyboard.press("Escape");
   await row.getByRole("button", { name: /^Open / }).focus();
   await page.keyboard.press("Shift+F10");
@@ -399,9 +396,14 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
   await action.click();
   await expect(row.getByRole("img", { name: "Unread" })).toBeVisible();
   await row.getByRole("button", { name: /^Open / }).click({ button: "right" });
-  // Marked unread, the row offers only Mark as read.
-  await expect(page.getByRole("menuitem")).toHaveText(["Mark as read"]);
-  await expect(page.getByRole("menuitem")).toBeEnabled();
+  // Marked unread, the row offers Mark as read instead.
+  await expect(page.getByRole("menuitem")).toHaveText([
+    "Mark as read",
+    "Follow thread",
+  ]);
+  await expect(
+    page.getByRole("menuitem", { name: "Mark as read" }),
+  ).toBeEnabled();
   await page.keyboard.press("Escape");
   // A re-click does not undo the user's mark; a new visit after another
   // conversation does.
@@ -439,6 +441,9 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
   await expect(direct.getByRole("form")).toHaveCount(1);
   await expect(
     direct.getByRole("textbox", { name: /^Message / }),
+  ).toBeVisible();
+  await expect(
+    direct.getByRole("region", { name: "Channel message history" }),
   ).toBeVisible();
   const geometry = await direct.evaluate((element) => {
     const history = element.querySelector(
@@ -653,10 +658,10 @@ test("narrow Inbox keeps a rejected read save and its captured Retry behind an o
       .filter({ hasText: "Synthetic read storage failure" });
     await expect(alert).toBeVisible();
     const retry = alert.getByRole("button", { name: "Retry activity" });
-    // Closing the pane uncovers the list and its Retry; the failure survives.
-    await inbox
-      .getByRole("button", { name: "Toggle tab pane", exact: true })
-      .click();
+    // Widening the window places the tab beside the list, uncovering its
+    // Retry while the conversation stays open; the failure survives. (Closing
+    // the tab would publish its read state and clear this Retry.)
+    await page.setViewportSize({ width: 1440, height: 900 });
     await expect
       .poll(async () => {
         await page.clock.runFor(16);

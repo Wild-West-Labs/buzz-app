@@ -6,6 +6,8 @@ import {
   QUIET_MS,
   SPACING_MS,
   step,
+  DONE_MS,
+  LONG_DONE_MS,
   STUCK_MS,
   type Feedback,
   type PullSnapshot,
@@ -30,7 +32,10 @@ const snap = (over: Partial<PullSnapshot> = {}): PullSnapshot => ({
   viewer: "baxen",
   head: "1111111111aaaa",
   settled: false,
+  // Checks that finished long ago, so done ones are done.
+  doneAt: -60 * 60_000,
   running: false,
+  waiting: [],
   failed: [],
   feedback: [],
   draft: false,
@@ -54,7 +59,7 @@ describe("step", () => {
   });
 
   it("wakes once per head and result when CI settles", () => {
-    const running = step(watch, snap({ failed: ["unit"] }), 0);
+    const running = step(watch, snap({ running: true }), 0);
     expect(running.wake).toBeUndefined();
     const failed = step(
       running.watch,
@@ -82,6 +87,205 @@ describe("step", () => {
       4 * T,
     );
     expect(news(pushed.wake)).toBe(`CI passed on 222222222 for ${url}.`);
+  });
+
+  it("tells a failure while other checks run, then only what is new", () => {
+    const pending = ["e2e", "lint"];
+    const early = snap({ running: true, pending, failed: ["unit"] });
+    const base = step(watch, snap({ running: true, pending }), 0).watch;
+    const failed = step(base, early, T);
+    expect(news(failed.wake)).toMatch(
+      /^CI failed on 111111111 .*\n> unit\n2 other checks are still pending\.$/,
+    );
+    // Another failure is told, though it waits its turn.
+    const more = { ...early, pending: ["e2e"], failed: ["unit", "lint"] };
+    const held = step(failed.watch, more, T + 1);
+    expect(held.wake).toBeUndefined();
+    expect(news(step(held.watch, more, 2 * T).wake)).toMatch(/> lint/);
+    // So does the same check failing again after a rerun.
+    const rerun = step(failed.watch, snap({ running: true }), 2 * T);
+    expect(news(step(rerun.watch, early, 3 * T).wake)).toMatch(/> unit/);
+    // Or another workflow's check of the same name, told once and then rerun.
+    const both = { ...early, failed: ["unit", "unit"] };
+    const second = step(failed.watch, both, 2 * T);
+    expect(news(second.wake)).toMatch(/: 2 checks failed, .*\n> unit\n> unit/);
+    expect(step(second.watch, both, 3 * T).wake).toBeUndefined();
+    const one = step(second.watch, early, 3 * T);
+    expect(one.wake).toBeUndefined();
+    expect(news(step(one.watch, both, 4 * T).wake)).toMatch(/: 2 checks/);
+  });
+
+  it("tells once that CI finished after a failure told early, though nothing else failed", () => {
+    const early = snap({ running: true, pending: ["e2e"], failed: ["gate"] });
+    const settled = snap({ settled: true, failed: ["gate"] });
+    const base = step(watch, snap({ running: true }), 0).watch;
+    const told = step(base, early, T).watch;
+    // It waits its turn, then is told once.
+    const held = step(told, settled, T + 1);
+    expect(held.wake).toBeUndefined();
+    const finished = step(held.watch, settled, 2 * T);
+    expect(news(finished.wake)).toBe(
+      `CI finished on 111111111 for ${url} with no new failures. 1 check still fails, as GitHub names them:\n> gate`,
+    );
+    expect(step(finished.watch, settled, 3 * T).wake).toBeUndefined();
+    // Another check failing last is a failure, and the end of CI too.
+    const more = { ...settled, failed: ["gate", "e2e"] };
+    const last = step(told, more, 2 * T);
+    expect(news(last.wake)).toMatch(/^CI failed .*\n> gate\n> e2e$/);
+    expect(step(last.watch, more, 3 * T).wake).toBeUndefined();
+    // One that fails while others still run leaves the end to tell.
+    const second = step(
+      told,
+      { ...more, settled: false, running: true },
+      2 * T,
+    );
+    expect(news(step(second.watch, more, 3 * T).wake)).toMatch(/^CI finished/);
+    // Another wake in between leaves the end to tell.
+    const conflict = step(told, { ...early, merge: "DIRTY" }, 2 * T);
+    expect(news(conflict.wake)).toMatch(/^Merge conflicts/);
+    const end = { ...settled, merge: "DIRTY" };
+    expect(news(step(conflict.watch, end, 3 * T).wake)).toMatch(/^CI finished/);
+    // So does one of two failures passing when run again.
+    const one = step(second.watch, early, 3 * T);
+    expect(one.wake).toBeUndefined();
+    expect(news(step(one.watch, settled, 4 * T).wake)).toMatch(/^CI finished/);
+    // A failure run again that passes is told as passed, once.
+    const rerun = step(told, snap({ running: true }), 2 * T).watch;
+    const green = step(rerun, snap({ settled: true }), 3 * T);
+    expect(news(green.wake)).toBe(`CI passed on 111111111 for ${url}.`);
+    expect(
+      step(green.watch, snap({ settled: true }), 4 * T).wake,
+    ).toBeUndefined();
+    // A push starts over: its own result is told, and only once.
+    const pushed = { ...settled, head: "2222222222" };
+    const fresh = step(told, pushed, 2 * T);
+    expect(news(fresh.wake)).toMatch(/^CI failed on 222222222/);
+    expect(step(fresh.watch, pushed, 3 * T).wake).toBeUndefined();
+    // An older build tells that and leaves what it does not know of behind.
+    const older = { ...fresh.watch, unfinished: told.unfinished };
+    expect(step(older, pushed, 3 * T).wake).toBeUndefined();
+    const passed = { ...green.watch, unfinished: told.unfinished };
+    expect(step(passed, snap({ settled: true }), 4 * T).wake).toBeUndefined();
+  });
+
+  it("takes CI as finished while only a person's check is pending, but not as ready to merge", () => {
+    const waiting = snap({
+      settled: true,
+      waiting: ["review-gate"],
+      decision: "APPROVED",
+      merge: "BLOCKED",
+    });
+    const base = step(watch, snap({ running: true }), 0).watch;
+    const passed = step(base, waiting, T);
+    expect(news(passed.wake)).toMatch(/^CI passed .*\n.*\n> review-gate$/);
+    expect(step(passed.watch, waiting, T + STUCK_MS).wake).toBeUndefined();
+    expect(
+      step(passed.watch, { ...waiting, merge: "BEHIND" }, 2 * T).wake,
+    ).toBeUndefined();
+    // Once the person acts, what is left to tell is that it is ready.
+    const ready = step(passed.watch, { ...waiting, waiting: [] }, 2 * T);
+    expect(news(ready.wake)).toMatch(/^\S+ looks ready to merge/);
+    // A check that fails late, then passes when run again, is told both times.
+    const late = step(passed.watch, { ...waiting, failed: ["unit"] }, 2 * T);
+    expect(news(late.wake)).toMatch(/^CI failed .*\n> unit\n/);
+    const running = { ...waiting, settled: false, running: true };
+    const rerun = step(late.watch, running, 3 * T);
+    expect(rerun.wake).toBeUndefined();
+    const recovered = step(rerun.watch, waiting, 4 * T);
+    expect(news(recovered.wake)).toMatch(/^CI passed/);
+    expect(step(recovered.watch, waiting, 5 * T).wake).toBeUndefined();
+  });
+
+  it("takes checks that just finished as done once two reads apart agree", () => {
+    const base = step(watch, snap({ running: true }), 0).watch;
+    const at = (readAt: number, doneAt = T) =>
+      snap({
+        settled: true,
+        decision: "APPROVED",
+        merge: "BLOCKED",
+        doneAt,
+        readAt,
+      });
+    const first = step(base, at(T), T);
+    expect(first.wake).toBeUndefined();
+    expect(first.watch.reported).toBeUndefined();
+    // Looking again later at the same read is not another read, however
+    // late, as after the computer slept.
+    expect(step(first.watch, at(T), T + DONE_MS).wake).toBeUndefined();
+    expect(step(first.watch, at(T), T + 2 * LONG_DONE_MS).wake).toBeUndefined();
+    expect(
+      step(first.watch, at(T + DONE_MS - 1), T + DONE_MS).wake,
+    ).toBeUndefined();
+    const told = step(first.watch, at(T + DONE_MS), T + DONE_MS);
+    expect(news(told.wake)).toMatch(/^CI passed .*\n\n.*looks ready to merge/);
+    // Another check finishing in between starts the wait again.
+    expect(
+      step(first.watch, at(T + DONE_MS, T + 10), T + DONE_MS).wake,
+    ).toBeUndefined();
+    // So does another check listed, or another head, finishing no later.
+    for (const changed of [{ listed: 9 }, { head: "2222222222bbbb" }]) {
+      const next = { ...at(T + DONE_MS), ...changed };
+      expect(step(first.watch, next, T + DONE_MS).wake).toBeUndefined();
+    }
+    // A clock set back during the wait starts it again from the new time.
+    const back = step(first.watch, at(0), 0);
+    expect(step(back.watch, at(DONE_MS), DONE_MS).wake).toBeDefined();
+    // A rerun that finished between reads leaves it ready, not ready anew.
+    expect(step(told.watch, at(3 * T, 3 * T), 3 * T).watch.ready).toBe(true);
+    // A clock behind GitHub's holds nothing for longer.
+    const ahead = step(base, at(T, 100 * T), T);
+    expect(step(ahead.watch, at(2 * T, 100 * T), 2 * T).wake).toBeDefined();
+    // Checks long done are told at once, unless the clock is only a bit fast.
+    expect(step(base, at(T, T - LONG_DONE_MS), T).wake).toBeDefined();
+    expect(step(base, at(T, T - DONE_MS), T).wake).toBeUndefined();
+  });
+
+  it("names what CI waits on when the only finished check just failed", () => {
+    const base = step(watch, snap({ running: true }), 0).watch;
+    const failed = snap({
+      settled: true,
+      alone: true,
+      failed: ["unit"],
+      waiting: ["review-gate"],
+      doneAt: T,
+      readAt: T,
+    });
+    const told = step(base, failed, T).wake;
+    expect(news(told)).toMatch(
+      /> unit\nStill waiting on a person:\n> review-gate$/,
+    );
+    expect(told).not.toContain("pending");
+  });
+
+  it("does not tell a lost approval ahead of the result of checks just done", () => {
+    const approved = step(
+      watch,
+      snap({ settled: true, decision: "APPROVED", merge: "BLOCKED" }),
+      0,
+    ).watch;
+    const dismissed = snap({
+      head: "2222222222",
+      settled: true,
+      decision: "REVIEW_REQUIRED",
+      merge: "BLOCKED",
+      doneAt: T,
+      readAt: T,
+    });
+    const early = step(approved, dismissed, T);
+    expect(early.wake).toBeUndefined();
+    const later = step(early.watch, { ...dismissed, readAt: 2 * T }, 2 * T);
+    expect(news(later.wake)).toMatch(/^CI passed .*\n\n.*no longer approved/);
+  });
+
+  it("does not repeat to a watch saved before the wait what it was told", () => {
+    const saved: Watch = {
+      ...watch,
+      seen: [],
+      merge: "CLEAN",
+      head: "1111111111aaaa",
+      reported: "1111111111aaaa:passed",
+    };
+    expect(step(saved, snap({ settled: true }), T).wake).toBeUndefined();
   });
 
   it("batches new feedback until it has been quiet", () => {
@@ -330,7 +534,11 @@ describe("step", () => {
     expect(news(step(base, behind, T).wake)).toBe(
       `${url} is approved and green, but must catch up with its base before it can merge.`,
     );
-    // Not before then, nor in the merge queue, which catches it up.
+    // Not before then, with checks only just done, nor in the merge queue,
+    // which catches it up.
+    expect(
+      step(base, { ...behind, doneAt: T, readAt: T }, T).wake,
+    ).toBeUndefined();
     expect(
       step(base, { ...behind, decision: "REVIEW_REQUIRED" }, T).wake,
     ).toBeUndefined();
@@ -599,9 +807,9 @@ describe("snapshotOf", () => {
     conflicts: false,
     head: "abc",
     settled: true,
-    failed: ["unit"],
     feedback: {
       viewer: "baxen",
+      checks: { failed: ["unit"] },
       ids: ["review/R1", "inline/C2", "comment/I3", "comment/I4"],
       items: [
         comment("review/R1", "wes", " "),
@@ -628,6 +836,7 @@ describe("snapshotOf", () => {
       state({
         feedback: {
           viewer: "baxen",
+          checks: { failed: [] },
           ids: ["review/R1", "inline/C2", "comment/I3", "comment/I4"],
           items: [wrapper, { ...comment("inline/C2"), path: "src/a.ts" }],
         },
@@ -648,6 +857,7 @@ describe("snapshotOf", () => {
         running: true,
         feedback: {
           viewer: "baxen",
+          checks: { failed: [] },
           ids: [],
           items: [],
           merge: "BEHIND",
@@ -683,6 +893,48 @@ describe("snapshotOf", () => {
     expect(news(step(start.watch, hanging, STUCK_MS).wake)).toBe(
       `CI has been pending on abc for over 3 hours on ${url}; a check may be stuck.`,
     );
+  });
+
+  it("tells a check that waits on a person from CI by the names it is given", () => {
+    const isManual = (name: string) => name === "review-gate";
+    const pending = (
+      finished: string[],
+      names: string[],
+      failed: string[] = [],
+    ) =>
+      snapshotOf(
+        state({
+          settled: false,
+          running: true,
+          feedback: {
+            viewer: "baxen",
+            ids: [],
+            items: [],
+            checks: { failed, finished, pending: names },
+          },
+        }),
+        [],
+        isManual,
+      );
+    expect(pending(["unit"], ["review-gate"])).toMatchObject({
+      settled: true,
+      running: false,
+      waiting: ["review-gate"],
+    });
+    expect(pending(["unit"], ["review-gate", "build"])).toMatchObject({
+      settled: false,
+      running: true,
+      pending: ["build"],
+    });
+    // Another workflow's check of the same name can fail while it waits.
+    const gate = ["review-gate"];
+    expect(pending(["unit", ...gate], gate, gate)).toMatchObject({
+      settled: true,
+      failed: gate,
+      waiting: gate,
+    });
+    // CI that has not reported yet has not passed, and may be stuck.
+    expect(pending([], gate)).toMatchObject({ settled: false, running: true });
   });
 
   it("needs the head and feedback, which only gh reads", () => {

@@ -3,8 +3,7 @@ import voiceNotesManifest from "./voice-notes/manifest.json";
 import * as voiceNotes from "./voice-notes";
 
 import draftsSentManifest from "./drafts-sent/manifest.json";
-import pairingManifest from "./pairing/manifest.json";
-import * as pairing from "./pairing";
+import groupsManifest from "./groups/manifest.json";
 import huddlesManifest from "./huddles/manifest.json";
 import * as huddles from "./huddles";
 import builderlabManifest from "./builderlab/manifest.json";
@@ -130,8 +129,9 @@ export const bundledPlugins: readonly BundledPlugin[] = [
     enabledByDefault: false,
   },
   {
-    manifest: { ...pairingManifest, apiVersion: 1 },
-    module: pairing,
+    manifest: { ...groupsManifest, apiVersion: 1 },
+    load: () => import("./groups"),
+    // On by default: the Groups page shows where the relay supports groups.
     enabledByDefault: true,
   },
   {

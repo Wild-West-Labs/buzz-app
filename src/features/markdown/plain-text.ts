@@ -1,10 +1,16 @@
 import { ByteLru } from "../relay/budget";
-import { scanMarkdown, visibleHtmlSource } from "../relay/message-content";
+import {
+  MAX_MARKDOWN_LENGTH,
+  scanMarkdown,
+  visibleHtmlSource,
+} from "../relay/message-content";
 import { preparedMarkdown } from "../messages/markdown-preparation";
 import { remarkSpoilers } from "../messages/remark-spoilers";
 import { messageLinkParts } from "../messages/message-link-parts";
 import { placeholderCharacters } from "../messages/placeholder-characters";
 import { parseGfm } from "./parse-cache";
+import { DOCUMENT_RENDER_CELLS } from "./document-profile";
+import { inlineWork, MAX_INLINE_WORK } from "./parse-cost";
 
 // An isolated surrogate is not valid Unicode; native JSON rejects it.
 const loneSurrogate =
@@ -34,11 +40,10 @@ type TextNode = {
   type: string;
   value?: string;
   url?: string;
+  identifier?: string;
   children?: TextNode[];
 };
-/** A link's text in place of a URL that reads as itself, or undefined to keep
- * the URL. */
-type LinkText = (url: string) => string | undefined;
+type LinkText = (url: string, label: string) => string | undefined;
 
 /** Each run of text between placeholder characters. */
 const placeholderRuns = new RegExp(`[^${placeholderCharacters}]+`, "g");
@@ -54,7 +59,7 @@ function textLinks(value: string, link: LinkText) {
       // Only a URL that reads as itself; a labelled or wrapped one keeps its
       // text.
       if (run.slice(start, end) !== url) return;
-      const text = link(url);
+      const text = link(url, url);
       if (text === undefined) return;
       result += value.slice(at, offset + start) + text;
       at = offset + end;
@@ -62,19 +67,29 @@ function textLinks(value: string, link: LinkText) {
   return result + value.slice(at);
 }
 
-function prose(node: TextNode, link?: LinkText): string {
-  if (node.type === "spoiler") return "[Spoiler]";
+function prose(
+  node: TextNode,
+  link?: LinkText,
+  footnotes?: Set<string>,
+): string {
+  if (node.type === "spoiler") return footnotes ? " " : "[Spoiler]";
+  if (footnotes && node.type === "footnoteDefinition") return "";
+  if (footnotes && node.type === "footnoteReference") {
+    if (node.identifier) footnotes.add(node.identifier.toUpperCase());
+    return "";
+  }
   if (node.type === "definition") return "";
   if (node.type === "html") return visibleHtmlSource(node.value ?? "");
-  if (node.type === "image" || node.type === "imageReference") return "[Image]";
+  if (node.type === "image" || node.type === "imageReference")
+    return footnotes ? " " : "[Image]";
   if (node.type === "break" || node.type === "thematicBreak") return " ";
   if (link && node.type === "text" && node.value !== undefined)
     return textLinks(node.value, link);
   if (node.value !== undefined) return node.value;
   if (link && (node.type === "link" || node.type === "linkReference")) {
-    // A label is its own text; only a link that reads as its URL resolves.
     const text = (node.children ?? []).map((child) => prose(child)).join("");
-    return (text === node.url && link(text)) || text;
+    // Forward notes and quotes can define the same reference differently.
+    return node.url ? (link(node.url, text) ?? text) : text;
   }
   const separator = [
     "paragraph",
@@ -89,7 +104,7 @@ function prose(node: TextNode, link?: LinkText): string {
     ? ""
     : " ";
   return (node.children ?? [])
-    .map((child) => prose(child, link))
+    .map((child) => prose(child, link, footnotes))
     .join(separator);
 }
 
@@ -203,12 +218,10 @@ export function gfmPlainText(
   });
 }
 
-function redactSpoilers(
+function protectSpoilerDelimiters(
   content: string,
-  tree: TextNode,
   offsets: readonly number[],
-  truncated: boolean,
-  gfmTree?: TextNode,
+  ...trees: TextNode[]
 ) {
   // Protect only authored spoiler delimiters, using the renderer's source
   // rules. A collision-free text token survives Markdown decoding without
@@ -216,8 +229,7 @@ function redactSpoilers(
   // The fixed-width nonce keeps expansion bounded, and angle brackets
   // preserve punctuation flanking around emphasis delimiters.
   const used = new Set<number>();
-  const inputs = [content, JSON.stringify(tree)];
-  if (gfmTree) inputs.push(JSON.stringify(gfmTree));
+  const inputs = [content, ...trees.map((tree) => JSON.stringify(tree))];
   for (const input of inputs) {
     for (const [, digits] of input.matchAll(/<\uE000([0-9a-f]{4})>/g))
       used.add(Number.parseInt(digits ?? "", 16));
@@ -233,7 +245,22 @@ function redactSpoilers(
     at = offset + 2;
   }
   pieces.push(content.slice(at));
-  const source = pieces.join("");
+  return { source: pieces.join(""), delimiter };
+}
+
+function redactSpoilers(
+  content: string,
+  tree: TextNode,
+  offsets: readonly number[],
+  truncated: boolean,
+  gfmTree?: TextNode,
+) {
+  const { source, delimiter } = protectSpoilerDelimiters(
+    content,
+    offsets,
+    tree,
+    ...(gfmTree ? [gfmTree] : []),
+  );
   if (gfmTree) {
     const common = scanMarkdown(source);
     const extended = parseGfm(source);
@@ -295,10 +322,82 @@ function redactedProse(
   truncated: boolean,
   link?: LinkText,
 ) {
+  return prose(spoilerTree(tree, delimiter, truncated), link);
+}
+
+function spoilerTree(tree: TextNode, delimiter: string, truncated: boolean) {
   // Never mutate the shared scanMarkdown or GFM tree in place.
   const mutable = cloneTextTree(tree);
   remarkSpoilers(delimiter, truncated)(mutable);
-  return prose(mutable, link);
+  return mutable;
+}
+
+function excerptProse(tree: TextNode) {
+  const referenced = new Set<string>();
+  const body = prose(tree, undefined, referenced);
+  if (!referenced.size) return body;
+  // GFM renders referenced notes after the body, in first-reference order.
+  const definitions = new Map<string, TextNode>();
+  const collect = (node: TextNode) => {
+    if (node.type === "footnoteDefinition" && node.identifier) {
+      const id = node.identifier.toUpperCase();
+      if (!definitions.has(id)) definitions.set(id, node);
+    }
+    node.children?.forEach(collect);
+  };
+  collect(tree);
+  const parts = [body];
+  // Visiting a referenced note can discover another note. Each is read once.
+  for (const id of referenced) {
+    const definition = definitions.get(id);
+    for (const child of definition?.children ?? [])
+      parts.push(prose(child, undefined, referenced));
+  }
+  return parts.join(" ");
+}
+
+/** A signed source label reads the complete GFM body, so definitions and
+ * spoiler boundaries stay valid even when the label itself is shortened. */
+export function threadExcerpt(content: string): string | undefined {
+  if (content.length > MAX_MARKDOWN_LENGTH) return undefined;
+  const key = `thread\0${content}`;
+  const cached = plainTextCache.get(key);
+  if (cached !== undefined) return cached || undefined;
+  if (inlineWork(content) > MAX_INLINE_WORK) return undefined;
+  const prepared = preparedMarkdown(content);
+  if (prepared.kind === "plain") return undefined;
+  const parsed = parseGfm(prepared.content);
+  if (parsed.tooDeep || parsed.tableCells > DOCUMENT_RENDER_CELLS)
+    return undefined;
+  let rangeIndex = 0;
+  const offsets = prepared.spoilerDelimiters.filter((offset) => {
+    while ((prepared.literalRanges[rangeIndex]?.end ?? Infinity) <= offset)
+      rangeIndex++;
+    return (
+      (prepared.literalRanges[rangeIndex]?.start ?? Infinity) >= offset + 2
+    );
+  });
+  let tree: TextNode = parsed.tree;
+  if (offsets.length) {
+    const { source, delimiter } = protectSpoilerDelimiters(
+      prepared.content,
+      offsets,
+      parsed.tree,
+    );
+    const protectedParse = parseGfm(source);
+    if (
+      protectedParse.tooDeep ||
+      protectedParse.tableCells > DOCUMENT_RENDER_CELLS
+    )
+      return undefined;
+    tree = spoilerTree(protectedParse.tree, delimiter, false);
+  }
+  const excerpt = shortText(
+    excerptProse(tree).replace(/(?:https?:\/\/|buzz:\/\/)\S+/g, " "),
+    64,
+  );
+  plainTextCache.set(key, excerpt, 100 + key.length + excerpt.length);
+  return excerpt || undefined;
 }
 
 /** Flattened, bounded prose of `source`, where `delimiter` stands for each
@@ -309,17 +408,17 @@ export function spoilerText(
   options: Readonly<{
     truncated?: boolean;
     limit?: number | undefined;
-    /** Text for a URL that reads as itself, outside code; the URL when
-     * undefined. */
+    /** Replace a link outside code, or return undefined to keep its label. */
     link?: LinkText | undefined;
   }> = {},
 ) {
   const { tree, tooDeep } = scanMarkdown(source);
   if (tooDeep) return "";
+  const { link } = options;
   if (!source.includes(delimiter))
-    return shortText(prose(tree, options.link), options.limit ?? 200);
+    return shortText(prose(tree, link), options.limit ?? 200);
   return shortText(
-    redactedProse(tree, delimiter, options.truncated ?? false, options.link),
+    redactedProse(tree, delimiter, options.truncated ?? false, link),
     options.limit ?? 200,
   );
 }

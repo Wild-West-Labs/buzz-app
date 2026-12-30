@@ -1,23 +1,16 @@
 import { sessionScope } from "../../features/agent-harness/session-scope";
 import { ModelDiscoveryRecovery } from "../../features/agents/ModelDiscoveryRecovery";
-import activityStyles from "../../features/agents/ActivityLayout.module.css";
-import { formatItemTimestamp } from "../../shared/datetime";
-import { useClockFormat } from "../../shared/clock-preference";
-import { InlineHeader } from "../../shared/design-system/ui/Header";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
-import {
-  AgentSaveButton,
-  ClearModelOverrides,
-} from "../../features/agents/AgentSaveButton";
+import { ClearModelOverrides } from "../../features/agents/AgentSaveButton";
 import { ProviderDialogActions } from "../../features/agents/ProviderDialogActions";
 // Claude's provider controls, New agent choices, and agent settings.
 import {
+  type ComponentType,
   Fragment,
   type ReactNode,
   useContext,
   useEffect,
   useRef,
-  useId,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -54,22 +47,25 @@ import {
   candidatesFor,
   followRecommended,
   offRecommended,
+  onAutomatic,
   onRecommended,
   type RecommendedRun,
   recommendedRun,
   withRecommended,
 } from "../../features/agents/recommended";
+import { AgentConversations } from "../../features/agents/AgentConversations";
+import { useOpenedSession } from "../../features/agents/OpenedConversation";
 import {
-  ConversationName,
-  OpenedConversation,
-  useOpenedSession,
-  useOpenTranscript,
-} from "../../features/agents/OpenedConversation";
+  COMMON_SETTINGS,
+  type Setting,
+  SettingConflict,
+  SettingsForm,
+  useSettingsForm,
+} from "../../features/agents/SettingsForm";
 import type {
   AgentCreateProps,
   AgentViewProps,
 } from "../../features/agents/service";
-import { PanelSubview } from "../../features/panels/PanelSubview";
 import {
   CircleNotchIcon,
   ClaudeLogoIcon,
@@ -92,20 +88,15 @@ import { Missing, PROTECTED_NEEDS, SignedIn, SignIn } from "./auth";
 import type { ClaudeModel } from "./claude";
 import type { ClaudeSetup } from "./setup";
 import type { ClaudeDefaults } from "./defaults";
-import {
-  settingLabels,
-  useSettingsDraft,
-  type SettingGroup,
-} from "./settings-draft";
 
 const message = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
 
-const label = ({ channelId, name, root, community }: SavedConversation) =>
-  community
-    ? "Community session"
-    : `${name || channelId.slice(0, 8)} · ${root ? `thread ${root.slice(0, 8)}` : "channel"}`;
-const CONVERSATION_LIMIT = 30;
+const SETTINGS = {
+  ...COMMON_SETTINGS,
+  // Automatic (Recommended) is a model choice too.
+  model: { label: "Model and thinking", keys: ["model", "effort", "preset"] },
+} as const satisfies Record<string, Setting<Config>>;
 
 const options = (choices: readonly (readonly [string, string])[]) => [
   { label: "", options: choices.map(([value, label]) => ({ value, label })) },
@@ -862,15 +853,44 @@ export function createTabs({
     );
   }
 
+  // `onSavingChange` is optional: a ready form without it still shows, its
+  // save untold.
+  const ReadyForm: ComponentType<{
+    setup: ClaudeSetup;
+    onSaved?: (() => void) | undefined;
+    onSavingChange?: ((saving: boolean) => void) | undefined;
+  }> = SignedIn;
+  /** Whether a Sign in again has yet to be shown ended: its dialog can go
+   * while it runs, and the next one says how. */
+  let signInUnseen = false;
+
   function ProviderDialogBody({ onClose }: { onClose(): void }) {
     const state = useSetupCatalog();
     const status = state.status;
-    const ready = status?.state === "ready" && !state.checking;
+    // A sign-in takes the dialog over even while Claude reads as ready: one
+    // whose sign-in expired still reads as signed in, so an auth that signs
+    // in interactively (`auth.signIn`) offers Sign in again there.
+    const reconnecting = state.running === "sign-in";
+    const ready = status?.state === "ready" && !state.checking && !reconnecting;
     const signingIn =
-      state.running === "sign-in" ||
-      (status?.state === "signed-out" && !state.running);
+      reconnecting || (status?.state === "signed-out" && !state.running);
     // Credentials pasted here, not an interactive sign-in.
     const keyEntry = !setup.auth.signIn;
+    const again = !!setup.auth.signIn && status?.state === "ready";
+    // Whether this dialog says how a Sign in again ended: one it started, or
+    // one no dialog has shown ended. Claude reads as ready before and after,
+    // so nothing else tells its end from its start.
+    const [tellsSignIn, setTellsSignIn] = useState(signInUnseen);
+    const ended =
+      tellsSignIn && ready && !state.running ? state.signIn : undefined;
+    const settled = !state.running && !state.checking;
+    useEffect(() => {
+      if (settled) signInUnseen = false;
+    }, [settled]);
+    // A save from the ready-only form, which Sign in again waits for: the
+    // sign-in would hide the form over it, and the save's end would close
+    // the dialog over the sign-in.
+    const [saving, setSaving] = useState(false);
     const line =
       !status || state.checking
         ? "Checking Claude…"
@@ -882,7 +902,11 @@ export function createTabs({
               ? `Claude ${status.version} ${setup.auth.needs}.`
               : status.state === "error"
                 ? status.message
-                : undefined;
+                : ended === "done"
+                  ? "Signed in again. Claude agents use the new sign-in from their next turn."
+                  : ended === "failed"
+                    ? "The sign-in didn't finish, so Claude keeps the sign-in it had."
+                    : undefined;
     const action =
       status?.state === "missing"
         ? ({ step: "install", label: "Install integration" } as const)
@@ -904,6 +928,18 @@ export function createTabs({
       const active = document.activeElement;
       if (!active || active === document.body) done.current?.focus();
     }, [refreshing]);
+    // So does a sign-in's end, which removes the controls it showed.
+    const reconnected = useRef(false);
+    useEffect(() => {
+      if (reconnecting) {
+        reconnected.current = true;
+        return;
+      }
+      if (!reconnected.current) return;
+      reconnected.current = false;
+      const active = document.activeElement;
+      if (!active || active === document.body) done.current?.focus();
+    }, [reconnecting]);
     const latestOutputLine = state.output
       .replaceAll("\r", "\n")
       .split("\n")
@@ -917,7 +953,7 @@ export function createTabs({
             {state.notice}
           </p>
         )}
-        <div className="grid gap-2" hidden={ready}>
+        <div className="grid gap-2" hidden={ready && !ended}>
           {/* A key's own form takes the dialog over: it says what is missing. */}
           {!state.running && !(keyEntry && status?.state === "signed-out") && (
             <p
@@ -949,7 +985,8 @@ export function createTabs({
               unaffected, and uses the same settings.
             </p>
           )}
-          {state.output && state.running !== "install" && (
+          {/* A sign-in that worked needs none of what it printed. */}
+          {state.output && state.running !== "install" && ended !== "done" && (
             <div
               role="log"
               aria-label="Setup output"
@@ -968,9 +1005,17 @@ export function createTabs({
         </div>
         {/* Kept through a routine check, so a paste or save goes on. Saving
             the key closes the dialog while the key is all it edits; once it
-            has other settings, saving should leave it open. */}
+            has other settings, saving should leave it open. A sign-in hides
+            it, with what was typed, so nothing else is saved meanwhile, and
+            waits for a save the form tells of. */}
         {status?.state === "ready" && (
-          <SignedIn setup={setup} onSaved={onClose} />
+          <div className="contents" hidden={reconnecting}>
+            <ReadyForm
+              setup={setup}
+              onSaved={onClose}
+              onSavingChange={setSaving}
+            />
+          </div>
         )}
         <ProviderDialogActions>
           {refreshing && (
@@ -988,6 +1033,23 @@ export function createTabs({
               onClick={() => void setup.check()}
             >
               Refresh
+            </Button>
+          )}
+          {/* Stays through its own sign-in, so focus does too. */}
+          {again && (
+            <Button
+              loading={reconnecting}
+              disabled={
+                !reconnecting && (!!state.running || state.checking || saving)
+              }
+              focusableWhenDisabled
+              onClick={() => {
+                signInUnseen = true;
+                setTellsSignIn(true);
+                void setup.run("sign-in");
+              }}
+            >
+              Sign in again
             </Button>
           )}
           <Button
@@ -1221,7 +1283,6 @@ export function createTabs({
     initialTranscript?: AgentViewProps<Config>["initialTranscript"];
     close?: AgentViewProps<Config>["close"];
   }) {
-    useClockFormat();
     const sessions = useSyncExternalStore(
       (listener) => runtime.subscribe(listener),
       () => runtime.sessions(agent.key),
@@ -1231,11 +1292,7 @@ export function createTabs({
       sessions.map((session) => [session.key, session.busy]),
     );
     const workspace = readConfig(agent.config).workspace;
-    const {
-      session: here,
-      searching,
-      error: lookupError,
-    } = useOpenedSession(
+    const opened = useOpenedSession(
       conversations,
       conversation,
       (place, signal) =>
@@ -1250,116 +1307,40 @@ export function createTabs({
       (channelId) => runtime.channelLabel(agent.key, channelId),
       readConfig(agent.config).scope,
     );
-    // Newest first, the opened conversation's channel above the rest.
-    const recent = conversations
-      .filter((item) => item.key !== here?.key)
-      .sort(
-        (a, b) =>
-          Number(b.channelId === conversation?.channelId) -
-          Number(a.channelId === conversation?.channelId),
-      )
-      .slice(0, CONVERSATION_LIMIT);
-    const activity = (key: string) => {
-      const running = busy.get(key);
-      return running === undefined ? undefined : running ? "Working" : "Idle";
-    };
-    const { open, show, back } = useOpenTranscript(
-      conversation,
-      label,
-      initialTranscript && { initial: here, searching, ...initialTranscript },
-      close,
-    );
     return (
-      <div className={activityStyles.activity}>
-        {conversation && (
-          <OpenedConversation
-            conversation={conversation}
-            harness="Claude"
-            session={here}
-            searching={searching}
-            error={lookupError}
-            status={here && activity(here.key)}
-            onView={() => here && show(here)}
+      <AgentConversations
+        harness="Claude"
+        conversation={conversation}
+        initialTranscript={initialTranscript}
+        close={close}
+        opened={opened}
+        rows={conversations}
+        status={({ key }) => {
+          const running = busy.get(key);
+          return running === undefined
+            ? undefined
+            : running
+              ? "Working"
+              : "Idle";
+        }}
+        empty="No other conversations saved in this app yet."
+        transcript={(row) => (
+          <TranscriptView
+            key={row.key}
+            agent={agent}
+            conversation={row}
+            working={busy.get(row.key) ?? false}
           />
         )}
-        <section className={activityStyles.section}>
-          <InlineHeader title="Recent conversations" />
-          <SettingsGroup layout="form">
-            {recent.length ? (
-              <ul className={activityStyles.list}>
-                {recent.map((item) => (
-                  <li key={item.key} className={activityStyles.entry}>
-                    <div className={activityStyles.row}>
-                      <span className={activityStyles.copy}>
-                        <ConversationName
-                          session={item}
-                          title={label(item)}
-                          className="text-label-sm"
-                        />
-                        <span className="block text-body-sm text-subtle">
-                          {[
-                            item.root
-                              ? `Thread ${item.root.slice(0, 8)}`
-                              : "Channel",
-                            activity(item.key),
-                            formatItemTimestamp(item.at / 1000, {
-                              withTime: true,
-                            }),
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </span>
-                      </span>
-                      <Button
-                        type="button"
-                        variant="subtle"
-                        size="sm"
-                        aria-label={`View transcript: ${label(item)}`}
-                        onClick={() => show(item)}
-                      >
-                        View transcript
-                      </Button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="m-0 text-body-sm text-subtle">
-                No other conversations saved in this app yet.
-              </p>
-            )}
-          </SettingsGroup>
-        </section>
-        {open && (
-          <PanelSubview
-            title={label(open)}
-            backLabel="Back to profile"
-            onBack={back}
-          >
-            <TranscriptView
-              key={open.key}
-              agent={agent}
-              conversation={
-                conversations.find((item) => item.key === open.key) ?? open
-              }
-              working={busy.get(open.key) ?? false}
-            />
-          </PanelSubview>
-        )}
-      </div>
+      />
     );
   }
 
   /** What the agent runs with. Saving restarts idle sessions with the change. */
-  function SettingsTab({
-    agent,
-    save,
-    settingsHost,
-    settingsSection,
-  }: AgentViewProps<Config>) {
-    const form = useId();
-    const saved = readConfig(agent.config);
-    const unavailable = !!agent.configProblem && !settingsHost?.pendingSave;
+  function SettingsTab(props: AgentViewProps<Config>) {
+    const { agent, settingsHost, settingsSection } = props;
+    const form = useSettingsForm(props, readConfig, SETTINGS);
+    const { draft, setDraft, saving } = form;
     const execution = useRemote(agent);
     const remote = execution?.remote === true;
     const setupState = useSetupCatalog(execution?.remote === false);
@@ -1368,34 +1349,12 @@ export function createTabs({
       defaults.snapshot,
       defaults.snapshot,
     );
-    const {
-      draft,
-      latest,
-      setDraft,
-      conflicts,
-      resolve,
-      submitted,
-      changed: configChanged,
-    } = useSettingsDraft(`${agent.key}:${agent.type}`, saved, !unavailable);
-    const [saving, setSaving] = useState(false);
-    const [error, setError] = useState("");
-    const saveErrorRef = useRef<HTMLParagraphElement>(null);
-    useEffect(() => {
-      if (error) saveErrorRef.current?.focus();
-    }, [error]);
-    const changed = configChanged || Boolean(settingsHost?.pendingSave);
-    const submit = async () => {
-      if (saving || conflicts.length || !changed || unavailable) return;
-      setSaving(true);
-      setError("");
-      const next = {
-        ...draft,
-        workspace: draft.workspace.trim() || "~/.buzz",
-      };
-      // A Custom agent's save drops a mark left from before, which a later
-      // blank synced model would otherwise turn back on.
-      const config = onRecommended(next) ? next : offRecommended(next);
-      try {
+    const submit = () =>
+      form.submit(async () => {
+        const config = {
+          ...draft,
+          workspace: draft.workspace.trim() || "~/.buzz",
+        };
         if (
           settingsHost?.proposedModelOrEffort &&
           !routeOf(config.model) &&
@@ -1421,16 +1380,8 @@ export function createTabs({
               "Choose a thinking level this Claude model supports or use Default.",
             );
         }
-        submitted(config);
-        // This draft incorporates the current props; revise that exact snapshot.
-        // The host routes staged provider changes through pendingSave instead.
-        await save(config, { base: agent.configBase ?? {} });
-      } catch (reason) {
-        setError(message(reason));
-      } finally {
-        setSaving(false);
-      }
-    };
+        return config;
+      });
     // Inert in a build that recommends nothing for Claude.
     const following =
       onRecommended(draft) && candidatesFor("claude-code").length > 0;
@@ -1451,78 +1402,21 @@ export function createTabs({
       setupState.models,
       draft.effort,
     );
-    const describe = (config: Config, group: SettingGroup) => {
-      if (group === "model") {
-        const model = config.model
-          ? (routeLabel("claude-code", config.model) ??
-            modelName(config.model, setupState.models))
-          : remote
-            ? "Target default"
-            : `${providerDefaultLabel(providerDefaults.model, setupState.models)} · Default`;
-        return routeOf(config.model)
-          ? model
-          : `${model} · ${config.effort ? effortLabel(config.effort) : "Automatic"} thinking`;
-      }
-      if (group === "scope")
-        return config.scope === "community"
-          ? "One session per community"
-          : config.scope === "channel"
-            ? "One session per channel"
-            : "One session per thread";
-      if (group === "compactAt")
-        return config.compactAt
-          ? `${Number(config.compactAt) / 1000}K tokens`
-          : "Harness default";
-      return config[group];
+    const describeModel = (config: Config) => {
+      if (onAutomatic(config, "claude-code")) return "Automatic";
+      const model = config.model
+        ? (routeLabel("claude-code", config.model) ??
+          modelName(config.model, setupState.models))
+        : remote
+          ? "Target default"
+          : `${providerDefaultLabel(providerDefaults.model, setupState.models)} · Default`;
+      return routeOf(config.model)
+        ? model
+        : `${model} · ${config.effort ? effortLabel(config.effort) : "Automatic"} thinking`;
     };
-    const conflict = (group: SettingGroup) =>
-      conflicts.includes(group) ? (
-        <fieldset
-          aria-label={`${settingLabels[group]} conflict`}
-          className="m-0 grid min-w-0 gap-2 border-0 px-0 py-3"
-        >
-          <p role="alert" className="m-0 text-body-sm text-warning">
-            {settingLabels[group]} changed elsewhere. Choose which changes to
-            keep.
-          </p>
-          {group === "instructions" ? (
-            <Accordion
-              items={[
-                {
-                  value: "latest-instructions",
-                  title: "View latest instructions",
-                  content: (
-                    <p className="m-0 whitespace-pre-wrap break-words text-body-sm">
-                      {latest.instructions || "No instructions"}
-                    </p>
-                  ),
-                },
-              ]}
-            />
-          ) : (
-            <div className="text-body-sm break-words">
-              <p className="m-0">Latest: {describe(latest, group)}</p>
-              <p className="m-0">Yours: {describe(draft, group)}</p>
-            </div>
-          )}
-          <div className="flex flex-wrap gap-2">
-            <Button
-              disabled={saving || unavailable}
-              onClick={() => resolve(group, true)}
-            >
-              Use latest
-            </Button>
-            <Button
-              disabled={saving || unavailable}
-              onClick={() => resolve(group, false)}
-            >
-              Keep mine
-            </Button>
-          </div>
-        </fieldset>
-      ) : null;
     const modelControl = (
       <>
+        {settingsHost?.typeControl?.(form.configChanged)}
         <ModelPicker
           harness={remote ? undefined : "claude-code"}
           allowCustomModel
@@ -1595,33 +1489,14 @@ export function createTabs({
       </>
     );
     return (
-      <form
-        id={form}
-        className="grid gap-4 [container-type:inline-size]"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submit();
-        }}
+      <SettingsForm
+        form={form}
+        onSubmit={submit}
+        disabled={execution?.remote === undefined}
       >
         {execution?.error && (
           <p role="alert" className="buzz-field-error">
             {execution.error}
-          </p>
-        )}
-        {unavailable && (
-          <p className="m-0 text-body-sm text-muted">
-            Your edits stay in this form. You can save them, including Workspace
-            changes, when configuration is available again.
-          </p>
-        )}
-        {error && (
-          <p
-            ref={saveErrorRef}
-            tabIndex={-1}
-            role="alert"
-            className="buzz-field-error"
-          >
-            {error}
           </p>
         )}
         {/* Protected launches never get the device list, so ordinary
@@ -1639,6 +1514,11 @@ export function createTabs({
         {settingsSection !== "runtime" && (
           <>
             <SettingsGroup>
+              <SettingConflict
+                form={form}
+                group="model"
+                describe={describeModel}
+              />
               {candidatesFor("claude-code").length ? (
                 <AISettings
                   automatic={following}
@@ -1667,16 +1547,10 @@ export function createTabs({
                     )
                   }
                 >
-                  {settingsHost?.typeControl?.(configChanged)}
-                  {conflict("model")}
                   {modelControl}
                 </AISettings>
               ) : (
-                <>
-                  {settingsHost?.typeControl?.(configChanged)}
-                  {conflict("model")}
-                  {modelControl}
-                </>
+                modelControl
               )}
               <CompactionField
                 value={agent.protection ? "" : draft.compactAt}
@@ -1687,56 +1561,46 @@ export function createTabs({
                 onChange={(value) => setDraft(withCompactAt(draft, value))}
               />
             </SettingsGroup>
-            {conflict("compactAt")}
-            <div className="grid gap-2">
-              {conflict("instructions")}
-              <AgentInstructions
-                value={draft.instructions}
-                disabled={false}
-                onChange={(instructions) =>
-                  setDraft({ ...draft, instructions })
-                }
-              />
-            </div>
+            <SettingConflict form={form} group="compactAt" />
+            <SettingConflict form={form} group="instructions" />
+            <AgentInstructions
+              value={draft.instructions}
+              disabled={false}
+              onChange={(instructions) => setDraft({ ...draft, instructions })}
+            />
           </>
         )}
         {settingsSection !== "identity" && (
           <>
-            <div className="grid gap-2">
-              {conflict("workspace")}
-              <Field
-                label="Workspace"
-                description={
-                  remote
-                    ? "The execution provider sets the remote workspace."
-                    : "The folder Claude works in. Use ~/ for your home folder."
-                }
-              >
-                <Input
-                  value={draft.workspace}
-                  disabled={execution?.remote !== false}
-                  onValueChange={(workspace) =>
-                    setDraft({ ...draft, workspace })
-                  }
-                />
-              </Field>
-            </div>
-            <div className="grid gap-2">
-              {conflict("scope")}
-              <Select
-                label="Session scope"
-                description="Choose how your agent uses sessions to keep context."
-                variant="preference"
-                value={draft.scope}
-                groups={SCOPES}
-                onValueChange={(value) =>
-                  setDraft({
-                    ...draft,
-                    scope: sessionScope(value),
-                  })
-                }
+            <SettingConflict form={form} group="workspace" />
+            <Field
+              label="Workspace"
+              description={
+                remote
+                  ? "The execution provider sets the remote workspace."
+                  : "The folder Claude works in. Use ~/ for your home folder."
+              }
+            >
+              <Input
+                value={draft.workspace}
+                disabled={execution?.remote !== false}
+                onValueChange={(workspace) => setDraft({ ...draft, workspace })}
               />
-            </div>
+            </Field>
+            <SettingConflict form={form} group="scope" />
+            <Select
+              label="Session scope"
+              description="Choose how your agent uses sessions to keep context."
+              variant="preference"
+              value={draft.scope}
+              groups={SCOPES}
+              onValueChange={(value) =>
+                setDraft({
+                  ...draft,
+                  scope: sessionScope(value),
+                })
+              }
+            />
           </>
         )}
         {settingsHost?.proposedModelOrEffort &&
@@ -1748,18 +1612,7 @@ export function createTabs({
               }
             />
           )}
-        <AgentSaveButton
-          form={form}
-          saving={saving}
-          dirty={changed}
-          disabled={
-            !changed ||
-            conflicts.length > 0 ||
-            unavailable ||
-            execution?.remote === undefined
-          }
-        />
-      </form>
+      </SettingsForm>
     );
   }
 

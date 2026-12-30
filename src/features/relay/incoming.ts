@@ -1,15 +1,32 @@
 import type { RelayEvent } from "./events";
-/** Verified live-route message only. Not an activity feed, replay, or read intent. */
+import type { TeamMention } from "./team-mentions";
+/** Verified live-route message only. Not an activity feed, replay, or read
+ * intent. Never the viewer's own, except one the viewer relayed for an agent
+ * (`own`). */
 export type IncomingMessage = Readonly<{
   channelId: string;
   messageId: string;
   createdAt: number;
   authorId: string;
   workflowOwnerId?: string | undefined;
-  /** At most 4,096 source characters for a preview, not the complete message. */
+  /** Source text for a preview, uncut so a plugin can decode it. Bound it
+   * before parsing. */
   previewContent: string;
+  /** The teams it tags and everyone it names, notified or not, so a preview
+   * can show a team by its name. Absent when it tags no team. */
+  teams?: Readonly<{
+    mentions: readonly string[];
+    teamMentions: readonly TeamMention[];
+  }>;
   /** Signed `audience` tag: `agents` is coordination between agents. */
   audience?: "agents";
+  /** A reply's marked thread root; absent for a top-level message. */
+  threadRootId?: string;
+  /** The agent a signed `relayed-from` tag names as the text's writer: a
+   * claim, verified only against the agent's attested owner. */
+  relayedFrom?: string;
+  /** The viewer signed it, relaying an agent's text. */
+  own?: true;
 }>;
 export type IncomingListener = (messages: readonly IncomingMessage[]) => void;
 /** Verified events from one delivery. `channelId` is the route's channel

@@ -801,6 +801,48 @@ test.describe("reply hold", () => {
       return opened;
     }, targets);
 
+  test("a nested reader keeps its own draft and waits for both holds before typing or sending", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    await select(page, {
+      channelId: "alpha",
+      hold: true,
+      embeddedChannel: "beta",
+    });
+    const outer = textbox(page, "Alpha");
+    const inner = textbox(page, "Beta");
+    const send = page
+      .locator("form[data-message-composer]")
+      .filter({ has: inner })
+      .getByRole("button", { name: "Send message" });
+    const sent = () =>
+      app.report.publications.filter(({ event }) => event.kind === 9).length;
+    const before = sent();
+    await outer.fill("Outer draft");
+    await inner.pressSequentially("Inner draft");
+    await inner.press("Enter");
+    await expect(send).toBeDisabled();
+    await page.getByRole("button", { name: "Confirm reader" }).click();
+    await inner.pressSequentially(" pending");
+    await inner.press("Enter");
+    await expect(send).toBeDisabled();
+    await expect(inner).toHaveJSProperty("value", "Inner draft pending");
+    expect(app.report.typingPublications).toEqual([]);
+    expect(sent()).toBe(before);
+    await hold(page, false);
+    await expect(outer).toHaveJSProperty("value", "Outer draft");
+    await expect(inner).toHaveJSProperty("value", "Inner draft pending");
+    await inner.pressSequentially(" now");
+    await expect
+      .poll(() => app.report.typingPublications.length)
+      .toBeGreaterThan(0);
+    await send.click();
+    await expect.poll(sent).toBe(before + 1);
+    await expect(outer).toHaveJSProperty("value", "Outer draft");
+  });
+
   test("a held workspace takes typing, sends nothing, and adds it to the saved draft on release", async ({
     page,
     app,
@@ -891,8 +933,10 @@ test.describe("reply hold", () => {
     await select(page, { channelId: "alpha" });
     await expect(alpha).toHaveJSProperty("value", "Alpha saved");
 
-    // A denied target shows no composer; another task never sees the text.
+    // A denied target shows no composer; another item never sees the text.
     await hold(page, true);
+    // The held box takes over after a render; text typed during it is lost.
+    await expect(alpha).toHaveJSProperty("value", "");
     await alpha.fill("Unconfirmed");
     await select(page, { channelId: "revoked" });
     await expect(
@@ -901,13 +945,15 @@ test.describe("reply hold", () => {
     await expect(
       page.locator("form[data-message-composer]:visible"),
     ).toHaveCount(0);
-    await select(page, { channelId: "alpha", task: "other" });
+    await select(page, { channelId: "alpha", item: "other" });
     await expect(alpha).toHaveJSProperty("value", "");
     await expect(sendButton(page)).toBeDisabled();
     await hold(page, false);
     await expect(alpha).toHaveJSProperty("value", "Alpha saved");
-    // The original task gets it back when it holds again.
+    // The original item gets it back when it holds again.
     await hold(page, true);
+    // Opening the item before this renders would release its held text.
+    await expect(alpha).toHaveJSProperty("value", "");
     await select(page, { channelId: "alpha" });
     await expect(alpha).toHaveJSProperty("value", "Unconfirmed");
     await expect(sendButton(page)).toBeDisabled();
