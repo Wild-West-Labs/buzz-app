@@ -1,12 +1,12 @@
 import {
   type CollisionDetection,
   DragOverlay,
-  PointerSensor,
   pointerWithin,
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
 import { DndContext } from "../../shared/DndContext";
+import { ReleasePointerSensor } from "../../shared/ReleasePointerSensor";
 import {
   createContext,
   useCallback,
@@ -198,7 +198,9 @@ export function CommunityPicker({
     if (onSelect) onSelect(id);
     else communities.select(id);
   };
-  const sensors = useSensors(useSensor(PointerSensor, pointerSensorOptions));
+  const sensors = useSensors(
+    useSensor(ReleasePointerSensor, pointerSensorOptions),
+  );
   const popupRef = useRef<HTMLDivElement>(null);
   // A row scrolled out of the switcher keeps its bounds past the edge. Only a
   // pointer inside the switcher is over a row that shows.
@@ -392,8 +394,9 @@ export function CommunityPicker({
               accessibility={{ container: document.body }}
               onDragStart={({ active }) => setDragging(String(active.id))}
               onDragCancel={() => setDragging(undefined)}
-              onDragEnd={({ active, over }) => {
+              onDragEnd={({ active, collisions }) => {
                 setDragging(undefined);
+                const over = collisions?.[0];
                 if (over)
                   communities.reorder(String(active.id), String(over.id));
               }}

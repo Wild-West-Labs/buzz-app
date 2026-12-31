@@ -1,8 +1,20 @@
 diff --git a/dist/core.esm.js b/dist/core.esm.js
-index 1577c253774e3c37eafa4f267f1944426deee405..dd619126ab37a55d3e9bbf7ee69a8558e0e07736 100644
+index 3cc765e96338bfac3d3d8ee540925833513af367..8e288a704e384d330ec31e2aaa718362788ee080 100644
 --- a/dist/core.esm.js
 +++ b/dist/core.esm.js
-@@ -2994,7 +2994,12 @@ const DndContext = /*#__PURE__*/memo(function DndContext(_ref) {
+@@ -1543,7 +1543,10 @@ class AbstractPointerSensor {
+         }
+ 
+         if (hasExceededDistance(delta, activationConstraint.distance)) {
+-          return this.handleStart();
++          this.handleStart();
++          // The drag starts from the press. The move that starts it may be the
++          // only one, so the item must follow that move too.
++          return onMove(coordinates);
+         }
+       }
+ 
+@@ -2994,7 +2997,12 @@ const DndContext = /*#__PURE__*/memo(function DndContext(_ref) {
    // window scroll delta
  
    const appliedTranslate = usesDragOverlay ? modifiedTranslate : add(modifiedTranslate, activeNodeScrollDelta);

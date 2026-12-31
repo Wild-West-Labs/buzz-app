@@ -7,7 +7,14 @@ import {
   useDndContext,
   useDndMonitor,
 } from "@dnd-kit/core";
-import { useEffect, useMemo, useState } from "react";
+import {
+  type Dispatch,
+  type SetStateAction,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 type Point = { x: number; y: number };
 
@@ -64,53 +71,54 @@ function AutoScroller({
   acceleration = 10,
   threshold: { x: bandX, y: bandY } = { x: 0.2, y: 0.2 },
 }: AutoScroll) {
-  const { activatorEvent, scrollableAncestors, scrollableAncestorRects } =
-    useDndContext();
-  const [drag, setDrag] = useState<Drag>();
-  const monitor = useMemo(
-    () => ({
-      onDragStart: ({ activatorEvent: event }: DragStartEvent) =>
-        setDrag(
-          event instanceof MouseEvent
-            ? {
-                pointer: { x: event.clientX, y: event.clientY },
-                moved: NO_MOVED,
-              }
-            : undefined,
-        ),
-      onDragEnd: () => setDrag(undefined),
-      onDragCancel: () => setDrag(undefined),
-    }),
-    [],
-  );
+  const {
+    active,
+    activatorEvent,
+    scrollableAncestors,
+    scrollableAncestorRects,
+  } = useDndContext();
+  const [started, setStarted] = useState<Drag>();
+  // dnd-kit reports no end for a drag let go before it rendered.
+  const drag = active ? started : undefined;
+  const stopStart = useRef<() => void>(undefined);
+  const monitor = useMemo(() => {
+    const end = () => {
+      stopStart.current?.();
+      setStarted(undefined);
+    };
+    return {
+      onDragStart: ({ activatorEvent: press }: DragStartEvent) => {
+        end();
+        if (!(press instanceof MouseEvent)) return;
+        setStarted({
+          pointer: { x: press.clientX, y: press.clientY },
+          moved: NO_MOVED,
+        });
+        // A drag starts while its sensor handles a move on the document, so a
+        // bubble listener added to the window now hears that same move next.
+        // It may be the only one, when the pointer goes straight to a list's
+        // edge and stays there. The capture listener below comes too late for
+        // it, and hears later moves that something stops from bubbling. A move
+        // both hear changes the drag once.
+        stopStart.current = trackPointer(press, setStarted, false);
+      },
+      onDragEnd: end,
+      onDragCancel: end,
+    };
+  }, []);
   useDndMonitor(monitor);
   const dragging = drag !== undefined;
   useEffect(() => {
     // Track the live pointer rather than active.rect.current so DndContext
     // modifiers and drags without a DragOverlay cannot skew auto-scroll.
     if (!dragging || !(activatorEvent instanceof MouseEvent)) return;
-    const view = activatorEvent.view ?? window;
-    const eventName =
-      activatorEvent.type === "pointerdown" ? "pointermove" : "mousemove";
-    const pointerId =
-      "pointerId" in activatorEvent &&
-      typeof activatorEvent.pointerId === "number"
-        ? activatorEvent.pointerId
-        : undefined;
-    const onMove = (event: MouseEvent) => {
-      if (
-        pointerId !== undefined &&
-        "pointerId" in event &&
-        event.pointerId !== pointerId
-      )
-        return;
-      setDrag(
-        (from) => from && follow(from, { x: event.clientX, y: event.clientY }),
-      );
-    };
-    view.addEventListener(eventName, onMove, { capture: true });
-    return () => view.removeEventListener(eventName, onMove, { capture: true });
+    return trackPointer(activatorEvent, setStarted, true);
   }, [dragging, activatorEvent]);
+  useEffect(() => {
+    // Every start sets a new drag, so this sees one that was already let go.
+    if (started && !dragging) stopStart.current?.();
+  }, [started, dragging]);
+  useEffect(() => () => stopStart.current?.(), []);
   useEffect(() => {
     // Only a drag begun by a pointer or mouse press has a pointer to follow.
     // dnd-kit does not auto-scroll a keyboard drag either.
@@ -146,6 +154,34 @@ function AutoScroller({
     bandY,
   ]);
   return null;
+}
+
+/** Moves the drag with the pointer behind `press`, until the returned function
+ * is called. */
+function trackPointer(
+  press: MouseEvent,
+  setDrag: Dispatch<SetStateAction<Drag | undefined>>,
+  capture: boolean,
+) {
+  const view = press.view ?? window;
+  const eventName = press.type === "pointerdown" ? "pointermove" : "mousemove";
+  const pointerId =
+    "pointerId" in press && typeof press.pointerId === "number"
+      ? press.pointerId
+      : undefined;
+  const onMove = (event: MouseEvent) => {
+    if (
+      pointerId !== undefined &&
+      "pointerId" in event &&
+      event.pointerId !== pointerId
+    )
+      return;
+    setDrag(
+      (from) => from && follow(from, { x: event.clientX, y: event.clientY }),
+    );
+  };
+  view.addEventListener(eventName, onMove, { capture });
+  return () => view.removeEventListener(eventName, onMove, { capture });
 }
 
 /** The drag after the pointer moves to `to`, or the same one if it has not. */

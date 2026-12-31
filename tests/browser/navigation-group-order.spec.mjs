@@ -484,3 +484,143 @@ test.describe("a list taller than the window", () => {
     await expect.poll(async () => (await scrolled()) - held).toBe(3);
   });
 });
+
+test.describe("a tall list that ends in groups", () => {
+  test.use({
+    largeSidebar: true,
+    sidebarIcons: false,
+    // A bare array of groups would be read as a [value, options] pair.
+    savedSidebar: [
+      Array.from({ length: 10 }, (_, i) => ({
+        id: `g${i}`,
+        name: `Group ${i}`,
+        order: i + 1,
+      })),
+      { scope: "test" },
+    ],
+    // Every DM is in a group, so no section of them follows the groups.
+    savedSidebarAssignments: Object.fromEntries(
+      Array.from({ length: 128 }, (_, i) => [
+        `dm-${String(i).padStart(3, "0")}`,
+        `g${Math.floor(i / 13)}`,
+      ]),
+    ),
+  });
+
+  test("a group dragged by one move to the list's edge lands under the pointer", async ({
+    page,
+    app,
+  }) => {
+    // Tall enough that the last group reaches into the edge band.
+    await page.setViewportSize({ width: 960, height: 1300 });
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    const list = page.getByRole("navigation", { name: "Subscribed channels" });
+    await expect(header(page, "g0")).toBeAttached();
+    const edges = await list.boundingBox();
+    const grip = await header(page, "g0").boundingBox();
+    const x = grip.x + grip.width / 2;
+    const y = edges.y + edges.height * 0.87;
+    await page.mouse.move(x, grip.y + grip.height / 2);
+    await page.mouse.down();
+    // One move both starts the drag and reaches the edge, and none follows.
+    await page.mouse.move(x, y);
+    await expect
+      .poll(() =>
+        list.evaluate(
+          (element) =>
+            element.scrollHeight - element.clientHeight - element.scrollTop,
+        ),
+      )
+      .toBeLessThanOrEqual(1);
+    const last = page.locator('[data-sidebar-section="group:g9"]');
+    const under = await last.boundingBox();
+    expect(y).toBeGreaterThan(under.y + under.height / 2);
+    expect(y).toBeLessThan(under.y + under.height);
+    await expect(last).toHaveAttribute("data-drop-edge", "after");
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await groups(page)).slice(-2))
+      .toEqual(["group:g9", "group:g0"]);
+    await expect
+      .poll(() => app.report.sidebarPublications?.length ?? 0)
+      .toBe(1);
+  });
+
+  test("a group dragged by one move shows and lands under the pointer", async ({
+    page,
+    app,
+  }) => {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    await expect(header(page, "g1")).toBeAttached();
+    const grip = await header(page, "g0").boundingBox();
+    const target = await header(page, "g1").boundingBox();
+    const x = grip.x + grip.width / 2;
+    await page.mouse.move(x, grip.y + grip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, target.y + target.height * 0.75);
+    await expect(
+      page.locator('[data-sidebar-section="group:g1"]'),
+    ).toHaveAttribute("data-drop-edge", "after");
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await groups(page)).slice(0, 3))
+      .toEqual(["group:work", "group:g1", "group:g0"]);
+  });
+
+  for (const [name, back, landed] of [
+    ["lands where it was let go", false, ["group:g1", "group:g0"]],
+    [
+      "stays put when it is let go back at its start",
+      true,
+      ["group:g0", "group:g1"],
+    ],
+  ])
+    test(`a group flicked past the drag's next render ${name}`, async ({
+      page,
+      app,
+    }) => {
+      await page.goto(app.origin);
+      await openPage(page, "Messages");
+      await expect(header(page, "g1")).toBeAttached();
+      const grip = await header(page, "g0").boundingBox();
+      const target = await header(page, "g1").boundingBox();
+      const x = grip.x + grip.width / 2;
+      const start = grip.y + grip.height / 2;
+      const end = target.y + target.height * 0.75;
+      await page.mouse.move(x, start);
+      await page.mouse.down();
+      if (back) {
+        await page.mouse.move(x, end);
+        await expect(
+          page.locator('[data-sidebar-section="group:g1"]'),
+        ).toHaveAttribute("data-drop-edge", "after");
+      }
+      // The last move and the release in one task: nothing renders between.
+      await page.evaluate(
+        ({ x, y }) => {
+          for (const type of ["pointermove", "pointerup"])
+            document.dispatchEvent(
+              new PointerEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                isPrimary: true,
+                pointerId: 1,
+                clientX: x,
+                clientY: y,
+              }),
+            );
+        },
+        { x, y: back ? start : end },
+      );
+      await expect(page.locator("[data-card-drag-preview]")).toHaveCount(0);
+      await page.mouse.up();
+      if (!back)
+        await expect
+          .poll(() => app.report.sidebarPublications?.length ?? 0)
+          .toBe(1);
+      expect((await groups(page)).slice(1, 3)).toEqual(landed);
+      expect(app.report.sidebarPublications?.length ?? 0).toBe(back ? 0 : 1);
+    });
+});

@@ -87,6 +87,69 @@ test("dragging a community reorders the switcher, its numbered shortcuts and the
   await expect(communitySwitcher(page, "Primary")).toBeVisible();
 });
 
+for (const [name, release, expected] of [
+  ["lands where it was let go", "there", ["Secondary", "Primary"]],
+  ["stays put when let go back at its start", "back", ["Primary", "Secondary"]],
+  [
+    "stays put when another finger moves and lets go",
+    "other",
+    ["Primary", "Secondary"],
+  ],
+])
+  test(`a quickly released community ${name}`, async ({ page, app }) => {
+    await open(page, app);
+    const picker = await openCommunityPicker(page);
+    await expect.poll(() => order(picker)).toEqual(["Primary", "Secondary"]);
+    const from = await centre(rows(picker).nth(1));
+    const to = await centre(rows(picker).nth(0));
+    const touch = (events) =>
+      // One task per call: nothing renders between its events.
+      page.evaluate((events) => {
+        for (const [type, [x, y], pointerId] of events)
+          document.elementFromPoint(x, y).dispatchEvent(
+            new PointerEvent(type, {
+              bubbles: true,
+              cancelable: true,
+              pointerType: "touch",
+              pointerId,
+              isPrimary: pointerId === 10,
+              clientX: x,
+              clientY: y,
+            }),
+          );
+      }, events);
+    await touch([["pointerdown", from, 10]]);
+    if (release === "there")
+      await touch([
+        ["pointermove", to, 10],
+        ["pointerup", to, 10],
+      ]);
+    else {
+      const held = release === "back" ? to : [from[0] + 20, from[1]];
+      await touch([["pointermove", held, 10]]);
+      await expect(picker.locator("[data-dragging]")).toHaveCount(1);
+      if (release === "back") {
+        await expect(picker.locator("[data-drop-edge]")).toHaveCount(1);
+        await touch([
+          ["pointermove", from, 10],
+          ["pointerup", from, 10],
+        ]);
+      } else {
+        await touch([
+          ["pointerdown", to, 11],
+          ["pointermove", [to[0] + 2, to[1]], 11],
+        ]);
+        await expect(picker.locator("[data-drop-edge]")).toHaveCount(1);
+        await touch([
+          ["pointerup", to, 11],
+          ["pointerup", held, 10],
+        ]);
+      }
+    }
+    await expect(picker.locator("[data-dragging]")).toHaveCount(0);
+    await expect.poll(() => order(picker)).toEqual(expected);
+  });
+
 test.describe("a switcher too tall for its window", () => {
   // The congestion fixture is the one with more than two saved communities;
   // twelve more in a short window make the switcher scroll.

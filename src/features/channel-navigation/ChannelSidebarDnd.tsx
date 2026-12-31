@@ -1,6 +1,5 @@
 import {
   DragOverlay,
-  PointerSensor,
   type CollisionDetection,
   type PointerSensorProps,
   type Modifier,
@@ -13,6 +12,7 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import { DndContext } from "../../shared/DndContext";
+import { ReleasePointerSensor } from "../../shared/ReleasePointerSensor";
 import {
   createContext,
   useContext,
@@ -126,7 +126,7 @@ const channelsRowKinds = sidebarDropRowKinds("channels");
  * drifts a few pixels as the button goes down still selects it instead of
  * starting a move. Other rows and cards keep the shorter pull.
  */
-class SidebarPointerSensor extends PointerSensor {
+class SidebarPointerSensor extends ReleasePointerSensor {
   constructor(props: PointerSensorProps) {
     super(
       channelsRowKinds.includes(props.activeNode.data.current?.rowKind)
@@ -206,9 +206,10 @@ export function ChannelSidebarDnd({
         setDragging(undefined);
         onDraggingChange?.(false);
       }}
-      onDragEnd={({ active, over }) => {
+      onDragEnd={({ active, collisions }) => {
         setDragging(undefined);
         onDraggingChange?.(false);
+        const over = collisions?.[0];
         if (!over) return;
         if (active.data.current?.group) {
           if (over.id !== active.id)

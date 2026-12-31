@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { useDraggable } from "@dnd-kit/core";
+import {
+  PointerSensor,
+  type PointerSensorProps,
+  useDraggable,
+  useSensor,
+  useSensors,
+} from "@dnd-kit/core";
 import {
   act,
   cleanup,
@@ -8,6 +14,7 @@ import {
   screen,
 } from "@testing-library/react";
 import type { ComponentProps } from "react";
+import { flushSync } from "react-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { DndContext } from "./DndContext";
 
@@ -29,6 +36,28 @@ function Card() {
   );
 }
 
+/** Starts a drag after a pull of 6 px, as the sidebar does. */
+function PulledDndContext(props: ComponentProps<typeof DndContext>) {
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+  );
+  return <DndContext {...props} sensors={sensors} />;
+}
+
+/** Renders the start before the move that caused it reaches the window. */
+class SyncPointerSensor extends PointerSensor {
+  constructor(props: PointerSensorProps) {
+    super({ ...props, onStart: (at) => flushSync(() => props.onStart(at)) });
+  }
+}
+
+function SyncDndContext(props: ComponentProps<typeof DndContext>) {
+  const sensors = useSensors(
+    useSensor(SyncPointerSensor, { activationConstraint: { distance: 6 } }),
+  );
+  return <DndContext {...props} sensors={sensors} />;
+}
+
 /** A 200 by 400 list at the window's corner, holding 2000 px of rows. */
 function list(
   options: Pick<
@@ -36,13 +65,14 @@ function list(
     "autoScroll" | "modifiers"
   > = {},
   width = 200,
+  Context = DndContext,
 ) {
   render(
-    <DndContext {...options}>
+    <Context {...options}>
       <div data-testid="list" style={{ overflow: "auto" }}>
         <Card />
       </div>
-    </DndContext>,
+    </Context>,
   );
   const element = screen.getByTestId("list");
   // jsdom lays nothing out.
@@ -159,6 +189,76 @@ it("tracks the live pointer even when a DndContext modifier clamps transform", (
   });
   press(100, 385);
   move(100, 390);
+  step();
+  expect(element.scrollTop).toBe(9);
+});
+
+it.each([
+  ["later", PulledDndContext],
+  ["at once", SyncDndContext],
+])(
+  "scrolls when the one move that starts a drag also reaches the edge, rendering it %s",
+  (_, Context) => {
+    const element = list({}, 200, Context);
+    press(100, 200);
+    // The pointer then rests there.
+    move(100, 390);
+    step();
+    expect(element.scrollTop).toBe(9);
+    step();
+    expect(element.scrollTop).toBe(18);
+  },
+);
+
+it.each([
+  ["release", () => fireEvent.pointerUp(document, { pointerId: 1 })],
+  ["pointercancel", () => fireEvent.pointerCancel(document, { pointerId: 1 })],
+  ["Escape", () => fireEvent.keyDown(document, { code: "Escape" })],
+])("ignores an ended drag's pointer in the next drag, after %s", (_, end) => {
+  const element = list({}, 200, PulledDndContext);
+  const point = (type: string, pointerId: number, clientY: number) =>
+    fireEvent(
+      type === "pointerdown" ? screen.getByRole("button") : document,
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        isPrimary: true,
+        button: 0,
+        pointerId,
+        clientX: 100,
+        clientY,
+      }),
+    );
+  // One drag ends before its first render, the other after it.
+  point("pointerdown", 1, 200);
+  act(() => {
+    point("pointermove", 1, 390);
+    end();
+  });
+  step();
+  expect(element.scrollTop).toBe(0);
+  point("pointerdown", 1, 200);
+  point("pointermove", 1, 210);
+  end();
+  // The next drag rests mid-list while the first pointer goes to the edge.
+  point("pointerdown", 2, 200);
+  point("pointermove", 2, 210);
+  point("pointermove", 1, 390);
+  step();
+  expect(element.scrollTop).toBe(0);
+  point("pointermove", 2, 390);
+  step();
+  expect(element.scrollTop).toBe(9);
+});
+
+it("hears a move whose propagation something under the pointer stops", () => {
+  const element = list({}, 200, PulledDndContext);
+  press(100, 200);
+  move(100, 390);
+  step();
+  expect(element.scrollTop).toBe(9);
+  element.addEventListener("pointermove", (event) => event.stopPropagation());
+  fireEvent.pointerMove(element, { clientX: 100, clientY: 200 });
   step();
   expect(element.scrollTop).toBe(9);
 });
