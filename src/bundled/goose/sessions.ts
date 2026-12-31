@@ -245,18 +245,34 @@ export function localSessions(
   };
   const list = (saved: Record<string, SavedConversation> = {}) =>
     Object.entries(saved).sort(([, a], [, b]) => b.at - a.at);
+  /** Writes `saved` for `key`: whether it was. */
+  const write = (key: string, saved: SavedConversation) => {
+    const all = readAll();
+    const kept = list({ ...all[agent], [key]: saved }).slice(0, SAVED_LIMIT);
+    all[agent] = Object.fromEntries(kept);
+    try {
+      storage.setItem(name, JSON.stringify(all));
+      return true;
+    } catch (error) {
+      console.warn("goose sessions were not saved", error);
+      return false;
+    }
+  };
+  const get = (key: string) => readAll()[agent]?.[key];
   return {
     list: () => list(readAll()[agent]),
-    get: (key) => readAll()[agent]?.[key],
-    set: (key, saved) => {
-      const all = readAll();
-      const kept = list({ ...all[agent], [key]: saved }).slice(0, SAVED_LIMIT);
-      all[agent] = Object.fromEntries(kept);
-      try {
-        storage.setItem(name, JSON.stringify(all));
-      } catch (error) {
-        console.warn("goose sessions were not saved", error);
-      }
+    get,
+    set: (key, saved) => void write(key, saved),
+    mark: (key, clean) => {
+      const saved = get(key);
+      if (!saved) return clean === undefined;
+      const { clean: _old, ...rest } = saved;
+      // Written, and read back so: a storage that keeps a failed write in
+      // memory never passes on the read alone.
+      return (
+        write(key, clean ? { ...rest, clean } : rest) &&
+        JSON.stringify(get(key)?.clean) === JSON.stringify(clean)
+      );
     },
   };
 }

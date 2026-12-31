@@ -120,6 +120,9 @@ export class AcpSession {
   overridden: Overridden = { model: false, effort: false };
   /** A prompt in it has succeeded. */
   private succeeded = false;
+  /** Its last prompt ended the turn as done (`end_turn`, or Buzz's own
+   * cancel after a final send), unstopped and within its limits. */
+  cleanly = false;
   /** The harness's id for the running turn, which a steer must name. */
   private runId: string | undefined;
   /** Steers waiting for the running turn's id, which the harness sends just
@@ -539,10 +542,10 @@ export class AcpSession {
   }
 
   /** Ends the session's work with `error`; nothing more is sent to it. */
-  fail(error: string) {
+  fail(error: string, undelivered = false) {
     this.closed = true;
     this.queue.length = 0;
-    this.settle({ ok: false, error });
+    this.settle({ ok: false, error, ...(undelivered && { undelivered }) });
   }
 
   private async steer(
@@ -791,6 +794,7 @@ export class AcpSession {
           };
           this.running = running;
           const lead = this.preamble;
+          this.cleanly = false;
           const { stopReason } = (await this.prompt(
             lead ? `${lead}\n\n${prompt}` : prompt,
           )) as { stopReason?: string };
@@ -820,6 +824,10 @@ export class AcpSession {
           // A stop wins over the answer, whatever it says.
           // Buzz's own cancel after a final send ends the turn as done.
           const ended = stopReason === "cancelled" && this.ending === true;
+          this.cleanly =
+            (stopReason === "end_turn" || ended) &&
+            !this.stopped &&
+            !running.limit;
           if ((SUCCESS.has(stopReason ?? "") || ended) && !this.stopped) {
             this.succeeded = true;
             const next = running.limit && limited ? limited : through;
@@ -1095,7 +1103,11 @@ export class AcpSession {
       resolve(
         resolve === owner
           ? settled
-          : { ok: settled.ok, ...(settled.stopped ? { stopped: true } : {}) },
+          : {
+              ok: settled.ok,
+              ...(settled.stopped ? { stopped: true } : {}),
+              ...(settled.undelivered ? { undelivered: true } : {}),
+            },
       );
     this.wake();
   }

@@ -1,3 +1,4 @@
+import type { AcpProcess } from "../../features/agent-harness/acp/process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type Choice,
@@ -42,7 +43,9 @@ const setup = (
     fingerprint = (settings: Launch) =>
       JSON.stringify([settings.workspace, settings.systemPrompt]),
     compactAt,
+    reopens,
   }: Readonly<{
+    reopens?: SessionsOptions["reopens"];
     pool?: ServerPool;
     started?: SessionsOptions["started"];
     tags?: SessionsOptions["tags"];
@@ -65,6 +68,8 @@ const setup = (
     hold,
     ...(silent && { silent }),
     providers: [{ providerId: "openai", defaultModel: "gpt-default" }],
+    // As goose does, so a clean session can reopen.
+    ...(reopens && { load: true }),
   });
   const process = new AgentProcess(
     wrap ? { ...fake, spawn: wrap(fake.spawn) } : fake,
@@ -96,6 +101,7 @@ const setup = (
       }),
       ...(started && { started }),
       ...(tags && { tags }),
+      ...(reopens && { reopens }),
       launch: async () => {
         const asked = settings;
         await delay?.();
@@ -2130,4 +2136,502 @@ it("asks for the variables of the local agent it runs, and none for no agent", a
   expect(fake.geese[0]?.options.envAgent).toBe(agent.pubkey);
   await own.shutdown();
   await none.shutdown();
+});
+
+/** Storage that, like the browser's, keeps nothing a failed write wrote. */
+const storageOf = () => {
+  const items = new Map<string, string>();
+  const storage = {
+    failing: false,
+    /** Like the server's file storage: memory changes, then the disk fails. */
+    lagging: false,
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      if (storage.lagging) items.set(key, value);
+      if (storage.failing || storage.lagging) throw new Error("disk full");
+      items.set(key, value);
+    },
+  };
+  return storage;
+};
+
+describe("AgentSessions reopening a clean session", () => {
+  const reopening = (
+    storage = storageOf(),
+    loads: (id: string, process: AcpProcess) => Promise<boolean> = async () =>
+      true,
+    silent?: readonly string[],
+  ) => {
+    let setup$ = "setup-1";
+    const store = localSessions(storage as unknown as Storage, "agent");
+    const made = setup({}, false, {
+      store,
+      reopens: { setup: () => setup$, loads },
+      ...(silent && { silent }),
+    });
+    return {
+      ...made,
+      storage,
+      store,
+      setSetup: (next: string) => (setup$ = next),
+    };
+  };
+
+  it("reopens a quiet conversation's session, shown only what came after", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions, store } = reopening();
+    await sessions.deliver("a", "one", 5);
+    await flush();
+    expect(store.get("a")?.clean).toEqual({
+      id: "session-1",
+      covered: 5,
+      setup: "setup-1",
+    });
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    expect(fake.geese[0]?.closed).toEqual(["session-1"]);
+    const refresh = async (fresh?: boolean) => `two ${fresh}`;
+    await sessions.deliver("a", "two", 6, { refresh });
+    const [goose] = fake.geese;
+    expect(goose?.loaded).toEqual(["session-1"]);
+    expect(goose?.opened).toHaveLength(1);
+    expect(goose?.turns.at(-1)).toMatchObject({
+      sessionId: "session-1",
+      text: "two false",
+    });
+    expect(sessions.seen("a")).toBe(6);
+  });
+
+  it("reopens a session on the model chosen while it was open", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions, choose } = reopening();
+    await sessions.deliver("a", "one", 1);
+    choose({ provider: "openai", model: "gpt-4.1" });
+    await sessions.deliver("a", "two", 2);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const [goose] = fake.geese;
+    expect(goose?.closed).toEqual(["session-1"]);
+    const configured = goose?.configured.length ?? 0;
+    await sessions.deliver("a", "three", 3);
+    expect(goose?.loaded).toEqual(["session-1"]);
+    expect(goose?.turns.at(-1)?.sessionId).toBe("session-1");
+    expect(goose?.configured.slice(configured)).toContain(
+      "session-1 model=gpt-4.1",
+    );
+  });
+
+  it("reopens a session its route put on a level, when the next route names one", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions, store } = reopening();
+    await sessions.deliver("a", "one", 1, {
+      route: async () => ({ effort: "high" }),
+    });
+    await flush();
+    expect(store.get("a")?.clean?.effort).toBe("high");
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    await sessions.deliver("a", "two", 2, {
+      route: async () => ({ effort: "low" }),
+    });
+    await flush();
+    const [goose] = fake.geese;
+    expect(goose?.loaded).toEqual(["session-1"]);
+    expect(goose?.turns.at(-1)?.sessionId).toBe("session-1");
+    expect(store.get("a")?.clean?.effort).toBe("low");
+  });
+
+  it("opens a new session when the next route names no level, as an idle one does", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions, store } = reopening();
+    await sessions.deliver("a", "one", 1, {
+      route: async () => ({ effort: "high" }),
+    });
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    await sessions.deliver("a", "two", 2, { route: async () => ({}) });
+    await flush();
+    const [goose] = fake.geese;
+    expect(goose?.loaded).toEqual([]);
+    expect(goose?.turns.at(-1)?.sessionId).not.toBe("session-1");
+    expect(store.get("a")?.clean?.effort).toBeUndefined();
+  });
+
+  it("opens nothing and keeps the mark when a message stops while its route is chosen", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions, store } = reopening();
+    await sessions.deliver("a", "one", 1, {
+      route: async () => ({ effort: "high" }),
+    });
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const clean = store.get("a")?.clean;
+    let chosen!: () => void;
+    const delivered = sessions.deliver("a", "two", 2, {
+      route: () =>
+        new Promise((resolve) => {
+          chosen = () => resolve({ effort: "high" });
+        }),
+    });
+    await flush();
+    await sessions.interrupt("a");
+    chosen();
+    await expect(delivered).resolves.toMatchObject({ undelivered: true });
+    const [goose] = fake.geese;
+    expect(goose?.loaded).toEqual([]);
+    expect(goose?.opened).toHaveLength(1);
+    expect(store.get("a")?.clean).toEqual(clean);
+  });
+
+  it("chooses each first message's route once and opens one session for two at once", async () => {
+    const { fake, sessions } = setup();
+    const route = async () => ({ effort: "high" });
+    await Promise.all([
+      sessions.deliver("a", "one", 1, { route }),
+      sessions.deliver("a", "two", 2, { route }),
+    ]);
+    await flush();
+    const [goose] = fake.geese;
+    expect(fake.geese).toHaveLength(1);
+    expect(goose?.opened).toHaveLength(1);
+    expect(goose?.turns.map((turn) => [turn.sessionId, turn.text])).toEqual([
+      ["session-1", "one"],
+      ["session-1", "two"],
+    ]);
+    expect(goose?.configured).toContain("session-1 thinking_effort=high");
+  });
+
+  it("opens a new session when an unrouted turn goes back to goose's own level", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions } = reopening();
+    await sessions.deliver("a", "one", 1, {
+      route: async () => ({ effort: "high" }),
+    });
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    await sessions.deliver("a", "two", 2);
+    expect(fake.geese[0]?.loaded).toEqual([]);
+  });
+
+  it("reopens a session another run saved, as after a restart", async () => {
+    const storage = storageOf();
+    const before = reopening(storage);
+    await before.sessions.deliver("a", "one", 1);
+    await flush();
+    before.sessions.dispose();
+    await before.process.shutdown();
+    const after = reopening(storage);
+    await after.sessions.deliver("a", "two", 2);
+    expect(after.fake.geese[0]?.loaded).toEqual(["session-1"]);
+  });
+
+  it("shows the whole thread when the workspace changes while a reopen loads", async () => {
+    const storage = storageOf();
+    const before = reopening(storage);
+    await before.sessions.deliver("a", "one", 5);
+    await flush();
+    before.sessions.dispose();
+    await before.process.shutdown();
+    let change = (_next: Partial<Launch>, _reconfigure?: boolean) => {};
+    const after = reopening(storage, async () => {
+      change({ workspace: "~/other" }, false);
+      return true;
+    });
+    change = after.change;
+    const refresh = async (fresh?: boolean) =>
+      fresh || after.sessions.seen("a") === 0
+        ? "the whole thread"
+        : "only what's new";
+    await after.sessions.deliver("a", "two", 6, { refresh });
+    const [goose] = after.fake.geese;
+    expect(goose?.loaded).toEqual(["session-1"]);
+    // The reopened session closes, and a new one opens.
+    expect(goose?.closed).toEqual(["session-1"]);
+    expect(goose?.opened).toHaveLength(1);
+    expect(goose?.turns.map((turn) => turn.text)).toEqual(["the whole thread"]);
+  });
+
+  it("consumes the mark before loading, so a crash after it never loads again", async () => {
+    const { sessions, store } = reopening();
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    expect(sessions.consume("a")?.id).toBe("session-1");
+    expect(store.get("a")?.clean).toBeUndefined();
+    expect(sessions.consume("a")).toBeUndefined();
+  });
+
+  it("clears the mark before a turn's work, and leaves none while it runs", async () => {
+    const storage = storageOf();
+    const store = localSessions(storage as unknown as Storage, "agent");
+    const { fake, sessions } = setup({}, true, {
+      store,
+      reopens: { setup: () => "s", loads: async () => true },
+    });
+    const one = sessions.deliver("a", "one", 1);
+    await vi.waitFor(() => expect(fake.geese[0]?.turns).toHaveLength(1));
+    fake.geese[0]?.turns[0]?.finish();
+    await one;
+    await flush();
+    expect(store.get("a")?.clean?.id).toBe("session-1");
+    const two = sessions.deliver("a", "two", 2);
+    await vi.waitFor(() => expect(fake.geese[0]?.turns).toHaveLength(2));
+    // Running, as a crash or force-quit would leave it.
+    expect(store.get("a")?.clean).toBeUndefined();
+    fake.geese[0]?.turns[1]?.finish();
+    await two;
+  });
+
+  it.each([
+    ["Stop", "stop"],
+    ["a limit", "max_tokens"],
+    ["a refusal", "refusal"],
+  ])("marks nothing after %s", async (_name, end) => {
+    const storage = storageOf();
+    const store = localSessions(storage as unknown as Storage, "agent");
+    const { fake, sessions } = setup({}, true, {
+      store,
+      reopens: { setup: () => "s", loads: async () => true },
+    });
+    const one = sessions.deliver("a", "one", 1);
+    await vi.waitFor(() => expect(fake.geese[0]?.turns).toHaveLength(1));
+    if (end === "stop") await sessions.interrupt("a");
+    else fake.geese[0]?.turns[0]?.finish(end);
+    await one;
+    await flush();
+    expect(store.get("a")?.clean).toBeUndefined();
+  });
+
+  it.each([
+    ["marks a turn Buzz cancels after its final send", false, "session-1"],
+    [
+      "marks nothing when Stop ends a turn after its final send",
+      true,
+      undefined,
+    ],
+  ])("%s", async (_name, stop, clean) => {
+    const storage = storageOf();
+    const store = localSessions(storage as unknown as Storage, "agent");
+    const { fake, sessions } = setup({}, true, {
+      store,
+      reopens: { setup: () => "s", loads: async () => true },
+    });
+    const one = sessions.deliver("a", "one", 1);
+    await vi.waitFor(() => expect(fake.geese[0]?.turns).toHaveLength(1));
+    const [goose] = fake.geese;
+    await goose?.mcp("session-1", "tools/call", {
+      name: "send",
+      arguments: { content: "hi", final: true },
+      _meta: { "agent-tool-call-request-id": "t1" },
+    });
+    await expect(one).resolves.toEqual({ ok: true, answered: true });
+    if (goose) goose.holdCancel = true;
+    goose?.update("session-1", {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "t1",
+      status: "completed",
+    });
+    await vi.waitFor(() => expect(goose?.cancelled).toEqual(["session-1"]));
+    // Stopped while Buzz's own cancel finishes the turn.
+    if (stop) await sessions.interrupt("a");
+    goose?.turns[0]?.finish("cancelled");
+    await flush();
+    expect(store.get("a")?.clean?.id).toBe(clean);
+  });
+
+  it("opens voice on a quiet conversation anew, so an unanswered check stops no other turn", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions } = reopening(
+      storageOf(),
+      (_id, process) =>
+        process
+          .request("session/list", {}, REQUEST_TIMEOUT_MS)
+          .then(() => true),
+      ["session/list"],
+    );
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const [goose] = fake.geese;
+    if (goose) goose.hold = true;
+    const working = sessions.deliver("b", "busy", 2);
+    await vi.waitFor(() => expect(goose?.turns).toHaveLength(2));
+    const seat = sessions.retain("a", new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    goose?.turns[1]?.finish();
+    await expect(working).resolves.toEqual({ ok: true });
+    expect(goose?.killed).toBe(false);
+    const held = await seat;
+    expect(goose?.loaded).toEqual([]);
+    held.release();
+  });
+
+  it("opens a new session on another setup, a request that was cut off, or New session", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions, store, setSetup } = reopening();
+    const quiet = async (text: string, seen: number, options = {}) => {
+      await sessions.deliver("a", text, seen, options);
+      await flush();
+      await vi.advanceTimersByTimeAsync(IDLE_MS);
+    };
+    await quiet("one", 1);
+    setSetup("setup-2");
+    await quiet("two", 2);
+    await quiet("three", 3, { reopen: false });
+    const saved = store.get("a");
+    if (saved) store.set("a", { ...saved, next: "new" });
+    await quiet("four", 4);
+    expect(fake.geese[0]?.loaded).toEqual([]);
+    expect(fake.geese[0]?.opened).toHaveLength(4);
+  });
+
+  it("opens a new session when goose can't load it, or its MCP servers changed", async () => {
+    vi.useFakeTimers();
+    let loadable = false;
+    const loads = async () => loadable;
+    const { fake, sessions } = reopening(storageOf(), loads);
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    await expect(sessions.deliver("a", "two", 2)).resolves.toEqual({
+      ok: true,
+    });
+    const [goose] = fake.geese;
+    expect(goose?.loaded).toEqual([]);
+    expect(goose?.turns.at(-1)?.sessionId).toBe("session-2");
+    if (goose) goose.loadError = "no such session";
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    loadable = true;
+    await expect(sessions.deliver("a", "three", 3)).resolves.toEqual({
+      ok: true,
+    });
+    expect(goose?.turns.at(-1)?.sessionId).toBe("session-3");
+  });
+
+  it("never runs on a session whose mark it can't clear", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions, storage } = reopening();
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    storage.failing = true;
+    await sessions.deliver("a", "two", 2);
+    expect(fake.geese[0]?.loaded).toEqual([]);
+    expect(fake.geese[0]?.turns.at(-1)?.sessionId).toBe("session-2");
+  });
+
+  it("opens one session for messages that arrive while it reopens", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions } = reopening();
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    await Promise.all([
+      sessions.deliver("a", "two", 2),
+      sessions.deliver("a", "three", 3),
+    ]);
+    const [goose] = fake.geese;
+    expect(goose?.loaded).toEqual(["session-1"]);
+    expect(goose?.opened).toHaveLength(1);
+    expect(
+      goose?.turns.slice(1).map((turn) => [turn.sessionId, turn.text]),
+    ).toEqual([
+      ["session-1", "two"],
+      ["session-1", "three"],
+    ]);
+  });
+
+  it("shows a new session the whole conversation once when the load fails", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions } = reopening();
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const [goose] = fake.geese;
+    if (goose) goose.loadError = "no such session";
+    const refresh = async (fresh?: boolean) =>
+      fresh ? "the whole thread" : "only what's new";
+    await sessions.deliver("a", "two", 2, { refresh });
+    expect(goose?.turns).toHaveLength(2);
+    expect(goose?.turns.at(-1)).toMatchObject({
+      sessionId: "session-2",
+      text: "the whole thread",
+    });
+  });
+
+  it("retires an open session whose mark it can't clear, though memory says it did", async () => {
+    const { fake, sessions, storage, store } = reopening();
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    expect(store.get("a")?.clean?.id).toBe("session-1");
+    storage.lagging = true;
+    await expect(sessions.deliver("a", "two", 2)).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringContaining(
+        "could not save this conversation's session",
+      ),
+      undelivered: true,
+    });
+    const [goose] = fake.geese;
+    expect(goose?.turns.map((turn) => turn.text)).toEqual(["one"]);
+    await vi.waitFor(() => expect(goose?.closed).toEqual(["session-1"]));
+    storage.lagging = false;
+    await sessions.deliver("a", "three", 3);
+    expect(goose?.loaded).toEqual([]);
+    expect(goose?.turns.at(-1)?.sessionId).toBe("session-2");
+  });
+
+  it("opens a new session in a new goose when a load times out", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions } = reopening(storageOf(), undefined, [
+      "session/load",
+    ]);
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const two = sessions.deliver("a", "two", 2);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    await expect(two).resolves.toEqual({ ok: true });
+    expect(fake.geese).toHaveLength(2);
+    expect(fake.geese[1]?.turns.map((turn) => turn.text)).toEqual(["two"]);
+  });
+
+  it("asks a goose whose session list never answers only once", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions } = reopening(
+      storageOf(),
+      (_id, process) =>
+        process
+          .request("session/list", {}, REQUEST_TIMEOUT_MS)
+          .then(() => true),
+      ["session/list"],
+    );
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const two = sessions.deliver("a", "two", 2);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    await expect(two).resolves.toEqual({ ok: true });
+    expect(fake.geese).toHaveLength(2);
+    expect(fake.geese[1]?.loaded).toEqual([]);
+    expect(fake.geese[1]?.turns.map((turn) => turn.text)).toEqual(["two"]);
+  });
+
+  it("opens a new session in a new goose when goose exits during a load", async () => {
+    vi.useFakeTimers();
+    const { fake, sessions } = reopening(storageOf(), undefined, [
+      "session/load",
+    ]);
+    await sessions.deliver("a", "one", 1);
+    await flush();
+    await vi.advanceTimersByTimeAsync(IDLE_MS);
+    const two = sessions.deliver("a", "two", 2);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.geese[0]?.received.map((message) => message.method)).toContain(
+      "session/load",
+    );
+    fake.geese[0]?.exit(1, "crashed");
+    await expect(two).resolves.toEqual({ ok: true });
+    expect(fake.geese).toHaveLength(2);
+    expect(fake.geese[1]?.loaded).toEqual([]);
+    expect(fake.geese[1]?.turns.map((turn) => turn.text)).toEqual(["two"]);
+  });
 });

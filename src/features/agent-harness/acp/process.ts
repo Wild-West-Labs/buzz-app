@@ -705,7 +705,10 @@ export class AcpProcess {
     };
   }
 
+  /** Asked to stop: it may still run until it exits. */
+  stopping = false;
   kill() {
+    this.stopping = true;
     return this.process.kill();
   }
 

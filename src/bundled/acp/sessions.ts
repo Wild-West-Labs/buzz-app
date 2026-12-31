@@ -18,7 +18,7 @@ type All = Record<string, Record<string, SavedConversation>>;
 export function localSessions(
   storage: Storage,
   agent: string,
-): Required<SessionStore> & {
+): Required<Omit<SessionStore, "mark">> & {
   /** Saved conversations, most recently used first. */
   list(): [string, SavedConversation][];
   /** Adds a session opened for `key` to its history, newest first. The

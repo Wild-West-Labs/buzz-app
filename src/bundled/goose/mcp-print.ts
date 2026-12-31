@@ -114,6 +114,8 @@ export async function mcpPrint(
   on: readonly string[],
   /** Whether Goose's `summon` subagent extension is enabled for this session. */
   subagents = false,
+  /** The protection policy state it runs under, if protected. */
+  protection = "",
 ): Promise<string> {
   const own =
     strict || !on.length ? "[]" : printOn(await nativeDefinitions(goose), on);
@@ -123,6 +125,7 @@ export async function mcpPrint(
     own,
     mcpGeneration(agent),
     ...(subagents ? [true] : []),
+    ...(protection ? [protection] : []),
   ]);
   const hash = await crypto.subtle.digest(
     "SHA-256",

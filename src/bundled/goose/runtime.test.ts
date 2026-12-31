@@ -168,9 +168,14 @@ function setup(
     extensionErrors?: Readonly<Record<string, string>>;
     /** Why the agent config's list is paused. */
     mcpPaused?: string;
+    /** Another run's storage, as after a restart. */
+    storage?: Storage;
+    /** Sessions goose saved in another run. */
+    history?: NonNullable<Parameters<typeof fakeSpawn>[0]>["history"];
   }> = {},
 ) {
   const fake = fakeSpawn({
+    ...(options.history && { history: options.history }),
     ...(options.extensions && { extensions: options.extensions }),
     ...(options.plugins && { plugins: options.plugins }),
     ...(options.extensionErrors && {
@@ -192,6 +197,7 @@ function setup(
           updatedAt: "2026-10-29T00:00:00Z",
           conversation: [],
         },
+        ...(options.history ?? []),
       ],
     }),
     ...(options.thinking ? { thinking: options.thinking } : {}),
@@ -297,10 +303,12 @@ function setup(
   } as unknown as RelayData;
   const core = vi.fn(async () => options.core);
   const data = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => void data.set(key, value),
-  } as Storage;
+  const storage =
+    options.storage ??
+    ({
+      getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => void data.set(key, value),
+    } as Storage);
   /** Agent storage. */
   const agentStore: AgentStore = options.agentStore ?? memoryStorage();
   const runtime = new GooseRuntime(
@@ -2796,6 +2804,214 @@ describe("GooseRuntime", () => {
       ]);
     },
   );
+
+  it.each([
+    ["reopens its saved session after a restart", false],
+    ["opens a new session after a restart once goose's defaults changed", true],
+  ])("for an agent on goose's defaults, %s", async (_name, changed) => {
+    const before = setup();
+    const inherit = (f: ReturnType<typeof setup>) =>
+      f.runtime.sync([
+        {
+          ...f.agent,
+          config: { ...DEFAULT_CONFIG, provider: "" },
+        } as unknown as Agent,
+      ]);
+    inherit(before);
+    const first = message("1", "@Gander first");
+    await before.deliver(first);
+    await vi.waitFor(() =>
+      expect(
+        localSessions(before.storage, self).list()[0]?.[1].clean,
+      ).toBeDefined(),
+    );
+    if (changed) before.runtime.defaultsChanged();
+    before.runtime.dispose();
+    const after = setup({
+      storage: before.storage,
+      history: before.fake.created,
+    });
+    inherit(after);
+    try {
+      await after.deliver(
+        message("2", "@Gander next", {
+          tags: [
+            ["h", channel],
+            ["e", first.id, "", "reply"],
+            ["p", self],
+          ],
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(after.fake.geese[0]?.turns).toHaveLength(1),
+      );
+      expect(after.fake.geese[0]?.loaded).toEqual(changed ? [] : ["session-1"]);
+    } finally {
+      after.runtime.dispose();
+    }
+  });
+
+  it.each([
+    ["reopens its saved session on a new model", "model"],
+    [
+      "opens a new session when goose gave its ID to another conversation",
+      "recycled",
+    ],
+  ])("after a restart, %s", async (_name, change) => {
+    const before = setup();
+    const first = message("1", "@Gander first");
+    await before.deliver(first);
+    await vi.waitFor(() =>
+      expect(
+        localSessions(before.storage, self).list()[0]?.[1].clean,
+      ).toBeDefined(),
+    );
+    before.runtime.dispose();
+    const history = before.fake.created.map((session) =>
+      change === "recycled"
+        ? {
+            ...session,
+            tags: { ...session.tags, "buzz.conversation": "other" },
+          }
+        : session,
+    );
+    const after = setup({ storage: before.storage, history });
+    if (change === "model")
+      after.runtime.sync([
+        {
+          ...after.agent,
+          config: { ...DEFAULT_CONFIG, model: "another-model" },
+        } as unknown as Agent,
+      ]);
+    try {
+      await after.deliver(
+        message("2", "@Gander next", {
+          tags: [
+            ["h", channel],
+            ["e", first.id, "", "reply"],
+            ["p", self],
+          ],
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(after.fake.geese[0]?.turns).toHaveLength(1),
+      );
+      expect(after.fake.geese[0]?.loaded).toEqual(
+        change === "model" ? ["session-1"] : [],
+      );
+    } finally {
+      after.runtime.dispose();
+    }
+  });
+
+  it.each([
+    ["reopens a protected agent's session on the same policy", "same"],
+    ["opens a new session once the protection policy changed", "revised"],
+    ["opens a new session once a paused agent became protected", "protected"],
+  ])("after a restart, %s", async (_name, change) => {
+    const policy = (
+      stateKey: string,
+      f: () => ReturnType<typeof setup>,
+    ): AgentProtection => ({ ...protection("policy-1", f), stateKey });
+    const before: ReturnType<typeof setup> = setup(
+      change === "protected"
+        ? { mcpPaused: "paused" }
+        : { protection: policy("revision-1", () => before) },
+    );
+    const first = message("1", "@Gander first");
+    await before.deliver(first);
+    await vi.waitFor(() =>
+      expect(
+        localSessions(before.storage, self).list()[0]?.[1].clean,
+      ).toBeDefined(),
+    );
+    before.runtime.dispose();
+    const after: ReturnType<typeof setup> = setup({
+      storage: before.storage,
+      history: before.fake.created,
+      ...(change === "protected" && { mcpPaused: "paused" }),
+      protection: policy(
+        change === "same" ? "revision-1" : "revision-2",
+        () => after,
+      ),
+    });
+    try {
+      await after.deliver(
+        message("2", "@Gander next", {
+          tags: [
+            ["h", channel],
+            ["e", first.id, "", "reply"],
+            ["p", self],
+          ],
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(after.fake.geese[0]?.turns).toHaveLength(1),
+      );
+      expect(after.fake.geese[0]?.loaded).toEqual(
+        change === "same" ? ["session-1"] : [],
+      );
+    } finally {
+      after.runtime.dispose();
+    }
+  });
+
+  it("shows a second message that arrives during a reopen only what is new", async () => {
+    const before = setup();
+    const first = message("1", "@Gander first ALPHA");
+    await before.deliver(first);
+    await vi.waitFor(() =>
+      expect(
+        localSessions(before.storage, self).list()[0]?.[1].clean,
+      ).toBeDefined(),
+    );
+    before.runtime.dispose();
+    const after = setup({
+      storage: before.storage,
+      history: before.fake.created,
+    });
+    const reply = (id: string, content: string) =>
+      message(id, content, {
+        tags: [
+          ["h", channel],
+          ["e", first.id, "", "reply"],
+          ["p", self],
+        ],
+      });
+    const two = reply("2", "@Gander second BRAVO");
+    const three = reply("3", "@Gander third CHARLIE");
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    after.read.mockImplementationOnce(async () => [first, two]);
+    after.read.mockImplementationOnce(async () => {
+      await held;
+      return [first, two, three];
+    });
+    after.read.mockImplementation(async () => [first, two, three]);
+    try {
+      const delivered = [after.deliver(two), after.deliver(three)];
+      await vi.waitFor(() =>
+        expect(after.fake.geese[0]?.turns).toHaveLength(1),
+      );
+      release();
+      await Promise.all(delivered);
+      await vi.waitFor(() =>
+        expect(after.fake.geese[0]?.turns).toHaveLength(2),
+      );
+      const [goose] = after.fake.geese;
+      expect(goose?.loaded).toEqual(["session-1"]);
+      const texts = goose?.turns.map((turn) => turn.text) ?? [];
+      expect(texts[0]).toContain("BRAVO");
+      expect(texts[0]).not.toContain("ALPHA");
+      expect(texts[1]).toContain("CHARLIE");
+      expect(texts[1]).not.toContain("ALPHA");
+      expect(texts[1]).not.toContain("BRAVO");
+    } finally {
+      after.runtime.dispose();
+    }
+  });
 
   describe("on Recommended", () => {
     // Synthetic candidates, best first, both for goose.
@@ -6639,6 +6855,115 @@ describe("goose turns through the agent gateway", () => {
     }
   });
 
+  it("forwards a conversation in a new session when its direct session has no clean mark", async () => {
+    const g = gateway();
+    const f = setup({ forwarding: g.forwarding, provider: "databricks" });
+    try {
+      const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+      const place = { channelId: channel, root: root.id };
+      await f.deliver(root);
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      const store = localSessions(f.storage, self);
+      await vi.waitFor(() => expect(store.get(key)?.clean).toBeDefined());
+      // As Stop, a crash mid-turn, or a forwarded turn that crashed after
+      // consuming the mark but before keeping the session leave it.
+      expect(store.mark?.(key, undefined)).toBe(true);
+      await f.deliver(
+        message("2", "Again", {
+          tags: [
+            ["h", channel],
+            ["e", root.id, "", "reply"],
+          ],
+        }),
+        dispatched(),
+      );
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      const forwarded = f.fake.geese[1];
+      expect(forwarded?.loaded).toEqual([]);
+      expect(forwarded?.opened).toHaveLength(1);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("forwards a conversation in a new session once the protection its direct session ran under is removed", async () => {
+    const g = gateway();
+    const f: ReturnType<typeof setup> = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      mcpPaused: "paused",
+      protection: protection("policy-1", () => f),
+    });
+    try {
+      const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+      const place = { channelId: channel, root: root.id };
+      await f.deliver(root);
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      const store = localSessions(f.storage, self);
+      await vi.waitFor(() => expect(store.get(key)?.clean).toBeDefined());
+      delete (f.agent as { protection?: AgentProtection }).protection;
+      await f.deliver(
+        message("2", "Again", {
+          tags: [
+            ["h", channel],
+            ["e", root.id, "", "reply"],
+          ],
+        }),
+        dispatched(),
+      );
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      const forwarded = f.fake.geese.at(-1);
+      expect(forwarded?.loaded).toEqual([]);
+      expect(forwarded?.opened).toHaveLength(1);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("shows the whole thread to a forwarded session that replaced a direct one and failed before its prompt", async () => {
+    const g = gateway();
+    const f = setup({ forwarding: g.forwarding, provider: "databricks" });
+    const reply = (id: string, text: string) =>
+      message(id, text, {
+        tags: [
+          ["h", channel],
+          ["e", root.id, "", "reply"],
+        ],
+      });
+    try {
+      const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+      const place = { channelId: channel, root: root.id };
+      await f.deliver(root);
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      const store = localSessions(f.storage, self);
+      await vi.waitFor(() => expect(store.get(key)?.clean).toBeDefined());
+      // goose no longer lists the direct session as this conversation's.
+      f.fake.created.length = 0;
+      vi.mocked(g.native.associate).mockRejectedValueOnce(new Error("gone"));
+      const again = reply("2", "Again");
+      f.read.mockImplementation(async () => [root, again]);
+      await f.deliver(again, dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      expect(f.fake.geese[1]?.loaded).toEqual([]);
+      expect(f.fake.geese[1]?.turns).toEqual([]);
+      const third = reply("3", "Third");
+      f.read.mockImplementation(async () => [root, again, third]);
+      await f.deliver(third, dispatched());
+      await vi.waitFor(() =>
+        expect(f.fake.geese.at(-1)?.turns).toHaveLength(1),
+      );
+      expect(f.fake.geese.at(-1)?.turns[0]?.text).toContain(root.content);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
   it("resumes the session an ordinary turn saved once the conversation forwards, until New session", async () => {
     const g = gateway();
     const f = setup({ forwarding: g.forwarding, provider: "databricks" });
@@ -6712,6 +7037,177 @@ describe("goose turns through the agent gateway", () => {
         g.opens[0]?.inference[headers.launcher_session],
       );
       expect(f.published).toEqual([]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it.each([
+    [
+      "opens a new session with the whole thread when goose gave its ID to another conversation",
+      "other",
+    ],
+    [
+      "fails, keeping its session, when goose can't list its sessions",
+      "failed",
+    ],
+  ])("for a conversation the gateway keeps, %s", async (_name, owner) => {
+    const g = gateway();
+    const f = setup({ forwarding: g.forwarding, provider: "databricks" });
+    const reply = (id: string, text: string) =>
+      message(id, text, {
+        tags: [
+          ["h", channel],
+          ["e", root.id, "", "reply"],
+        ],
+      });
+    try {
+      const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+      const place = { channelId: channel, root: root.id };
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      const saved = localSessions(f.storage, self).get(key);
+      expect(saved?.binding).toBeDefined();
+      if (owner === "other")
+        f.fake.created.splice(
+          0,
+          Infinity,
+          ...f.fake.created.map((session) => ({
+            ...session,
+            tags: { ...session.tags, "buzz.conversation": "other" },
+          })),
+        );
+      else f.fake.lists.error = "goose is busy";
+      // Compacting never opens a blank session in its place.
+      await expect(f.runtime.session(agent, place, "compact")).rejects.toThrow(
+        owner === "other"
+          ? "goose has no session to compact for this conversation"
+          : "goose could not list its sessions",
+      );
+      expect(f.fake.geese.slice(1).flatMap((goose) => goose.opened)).toEqual(
+        [],
+      );
+      expect(localSessions(f.storage, self).get(key)).toEqual(saved);
+      const again = reply("2", "Again");
+      f.read.mockImplementation(async () => [root, again]);
+      const before = f.published.length;
+      await f.deliver(again, dispatched());
+      if (owner === "other") {
+        await vi.waitFor(() =>
+          expect(f.fake.geese.at(-1)?.turns).toHaveLength(1),
+        );
+        const goose = f.fake.geese.at(-1);
+        expect(goose?.loaded).toEqual([]);
+        expect(goose?.opened).toHaveLength(1);
+        expect(goose?.turns[0]?.text).toContain(root.content);
+        return;
+      }
+      await vi.waitFor(() => expect(f.published).toHaveLength(before + 1));
+      expect(f.published.at(-1)?.content).toContain(
+        "goose could not list its sessions",
+      );
+      expect(localSessions(f.storage, self).get(key)).toEqual(saved);
+      // Once goose lists again, the next message resumes it.
+      delete f.fake.lists.error;
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      await f.deliver(reply("3", "Third"), dispatched());
+      await vi.waitFor(() =>
+        expect(f.fake.geese.at(-1)?.turns).toHaveLength(1),
+      );
+      expect(f.fake.geese.at(-1)?.loaded).toEqual([saved?.sessions?.[0]]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("resumes a conversation the gateway keeps in another folder", async () => {
+    const g = gateway();
+    const f = setup({ forwarding: g.forwarding, provider: "databricks" });
+    try {
+      const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+      const place = { channelId: channel, root: root.id };
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      const [saved] = localSessions(f.storage, self).get(key)?.sessions ?? [];
+      const moved = {
+        ...DEFAULT_CONFIG,
+        scope: "thread",
+        provider: "databricks",
+        workspace: "~/elsewhere",
+      };
+      f.runtime.sync([{ ...f.agent, config: moved } as unknown as Agent]);
+      await f.deliver(
+        message("2", "Again", {
+          tags: [
+            ["h", channel],
+            ["e", root.id, "", "reply"],
+          ],
+        }),
+        { ...dispatched(), config: moved } as unknown as Partial<Delivery>,
+      );
+      await vi.waitFor(() => expect(g.calls).toContain("close 2"));
+      const goose = f.fake.geese.at(-1);
+      expect(goose?.loaded).toEqual([saved]);
+      const load = goose?.received.find(
+        (request) => request.method === "session/load",
+      );
+      expect(load?.params).toMatchObject({
+        sessionId: saved,
+        cwd: "/home/test/elsewhere",
+      });
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("refuses to compact a conversation the gateway keeps once its MCP servers changed, then opens anew", async () => {
+    const g = gateway();
+    const f = setup({ forwarding: g.forwarding, provider: "databricks" });
+    try {
+      const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+      const place = { channelId: channel, root: root.id };
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      const saved = localSessions(f.storage, self).get(key);
+      const [id] = saved?.sessions ?? [];
+      // As if it had opened on other servers.
+      f.storage.setItem(
+        "buzz.goose.mcp-prints.v1",
+        JSON.stringify([[id, "other servers"]]),
+      );
+      await expect(f.runtime.session(agent, place, "compact")).rejects.toThrow(
+        "goose has no session to compact for this conversation",
+      );
+      expect(f.fake.geese.slice(1).flatMap((goose) => goose.opened)).toEqual(
+        [],
+      );
+      expect(localSessions(f.storage, self).get(key)).toEqual(saved);
+      const again = message("2", "Again", {
+        tags: [
+          ["h", channel],
+          ["e", root.id, "", "reply"],
+        ],
+      });
+      f.read.mockImplementation(async () => [root, again]);
+      await f.deliver(again, dispatched());
+      await vi.waitFor(() =>
+        expect(f.fake.geese.at(-1)?.turns).toHaveLength(1),
+      );
+      const goose = f.fake.geese.at(-1);
+      expect(goose?.loaded).toEqual([]);
+      expect(goose?.opened).toHaveLength(1);
+      expect(goose?.turns[0]?.text).toContain(root.content);
     } finally {
       f.runtime.dispose();
     }

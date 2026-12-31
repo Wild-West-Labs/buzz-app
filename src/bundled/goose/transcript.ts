@@ -373,6 +373,26 @@ export const sessionTags = (agent: string, conversation?: string) => ({
   "buzz.agent": agent,
   ...(conversation ? { "buzz.conversation": conversation } : {}),
 });
+/** Whose session `id` is, by the tags goose lists it under in any folder:
+ * `owned` under every one of `tags`, `other` when it isn't (goose gives a
+ * deleted session's id to its next), `failed` when goose couldn't say. */
+export async function sessionOwner(
+  goose: GooseProcess,
+  tags: Readonly<Record<string, string>>,
+  id: string,
+): Promise<"owned" | "other" | "failed"> {
+  try {
+    let cursor: string | undefined;
+    do {
+      const { rows, next } = await page(goose, undefined, cursor, tags);
+      if (rows.some((row) => row.sessionId === id)) return "owned";
+      cursor = next;
+    } while (cursor);
+    return "other";
+  } catch {
+    return "failed";
+  }
+}
 const conversationOf = (place: Place) =>
   place.community
     ? "@community"
@@ -391,14 +411,15 @@ type Listed = {
  * keeps those opened with every one of them, an index lookup. */
 async function page(
   goose: GooseProcess,
-  cwd: string,
+  /** Every folder's when undefined. */
+  cwd: string | undefined,
   cursor?: string,
   tags?: Readonly<Record<string, string>>,
 ) {
   const { sessions, nextCursor } = (await goose.request(
     "session/list",
     {
-      cwd,
+      ...(cwd !== undefined ? { cwd } : {}),
       ...(cursor ? { cursor } : {}),
       _meta: { types: ["acp"], ...(tags ? { tags } : {}) },
     },

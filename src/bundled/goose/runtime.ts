@@ -144,7 +144,7 @@ import {
   type ToolServer,
 } from "./goose";
 import { forwardedTurn, type GatewayProvider } from "./forwarded";
-import { marked, sessionTags, unforged } from "./transcript";
+import { marked, sessionOwner, sessionTags, unforged } from "./transcript";
 import { reportReplies } from "./usage";
 import { abortable } from "../../shared/abortable";
 import {
@@ -214,6 +214,9 @@ export const running = (
 ): Config => followRecommended(value, config(value), candidate);
 
 const TITLE_LIMIT = 80;
+/** Changes each time goose's defaults are saved: an inheriting agent's
+ * saved session reopens only on the same. */
+const DEFAULTS_KEY = "buzz.goose.defaults-saved.v1";
 
 /** A watch's or timer's prompt, after a context naming the agent as a
  * conversation's first prompt does, so its session is listed as the agent's. */
@@ -697,6 +700,12 @@ export class GooseRuntime {
   /** Reopen inherited sessions on their next idle turn after Goose defaults save. */
   defaultsChanged() {
     this.defaultsRevision++;
+    // Kept across restarts, so a saved session never reopens on old defaults.
+    try {
+      this.storage.setItem(DEFAULTS_KEY, crypto.randomUUID());
+    } catch {
+      // Unsaved, sessions saved before still match: the same as a restart.
+    }
     for (const entry of this.agents.values())
       if (!entry.config.provider.trim()) entry.sessions.reconfigure();
   }
@@ -1095,6 +1104,7 @@ export class GooseRuntime {
         key: shown.key,
         dm: where.dm,
         shown: shown.shown,
+        since: shown.since,
         place: where.name
           ? `#${where.name}`
           : where.dm
@@ -1222,11 +1232,12 @@ export class GooseRuntime {
         if (gateway) {
           const forwardTurn = {
             ...options,
+            resumed,
             activity: { ...activity, current: valid },
-            prompt: async (fresh: boolean) => {
+            prompt: async (fresh: boolean, rebuild = false) => {
               if (!valid()) return undefined;
               // A wake is rebuilt as it is sent, as a refresh would be.
-              if (!fresh && !wake) return { text, shown };
+              if (!fresh && !wake && !rebuild) return { text, shown };
               const rebuilt = await prompt(fresh, key, valid);
               return {
                 text: this.review(
@@ -1278,6 +1289,8 @@ export class GooseRuntime {
         const waited = this.waits(entry, key);
         delivered = entry.sessions.deliver(key, text, shown, {
           ...options,
+          // A request that was cut off starts anew, as it always has.
+          reopen: !resumed,
           ...(chooseModel ? { route: chooseModel } : {}),
           ...activity,
           ...(wake ? { current } : {}),
@@ -1291,7 +1304,11 @@ export class GooseRuntime {
               JSON.stringify(this.installed(entry, channel, key) ?? null) ===
               built.choices;
             const ready =
-              wake || fresh || !same ? await prompt(fresh, key, valid) : built;
+              // A session reopened meanwhile was shown more than this was
+              // built for.
+              wake || fresh || !same || entry.sessions.seen(key) !== built.since
+                ? await prompt(fresh, key, valid)
+                : built;
             const text = this.review(
               entry,
               ready.text,
@@ -1640,7 +1657,7 @@ export class GooseRuntime {
       agent.key,
       key,
       { route, turn, settings },
-      { prompt: async () => ({ text: "/compact" }), signal },
+      { prompt: async () => ({ text: "/compact" }), saved: true, signal },
       held,
     );
     // goose ends the turn either way, and says which in its text.
@@ -1704,6 +1721,9 @@ export class GooseRuntime {
     const { desktop } = this;
     const workspace = () =>
       absolute(desktop.resolveDirectory, entry.config.workspace);
+    // A request that was cut off loads no direct session.
+    const direct = held?.covered !== undefined;
+    const load = direct && turn.resumed ? undefined : held?.saved;
     // The agent owns the turn from here until its process has exited and
     // native has closed its generation: retiring the agent ends it and waits
     // for that. One that could not be confirmed stays, failing every
@@ -1802,17 +1822,33 @@ export class GooseRuntime {
         conversation: key,
         tags: sessionTags(agent, held ? key : undefined),
         ...(turn.title ? { title: turn.title } : {}),
-        ...(held?.saved
+        ...(load
           ? {
-              load: held.saved,
-              resumes: async () =>
-                !!printed &&
-                !!held.saved &&
-                startedOn(this.storage, held.saved, printed),
+              load,
+              resumes: async (goose: GooseProcess) => {
+                // goose reuses a deleted session's ID. A direct session opens
+                // anew when its owner is unknown; one the gateway keeps is
+                // kept, and this message fails. One on other MCP servers is
+                // not this one's to resume.
+                const owner =
+                  printed && startedOn(this.storage, load, printed)
+                    ? await sessionOwner(goose, sessionTags(agent, key), load)
+                    : "other";
+                if (owner === "failed" && !direct)
+                  throw new Error("goose could not list its sessions");
+                if (owner === "other" && turn.saved)
+                  throw new Error(
+                    "goose has no session to compact for this conversation",
+                  );
+                return owner === "owned";
+              },
             }
           : {}),
         prompt: async (fresh) => {
-          const prompt = await turn.prompt(fresh);
+          // The direct session it loaded was shown what its clean mark covers.
+          if (direct && !fresh && held.covered !== undefined)
+            held.shown(held.covered);
+          const prompt = await turn.prompt(fresh, direct && !fresh);
           shown = prompt?.shown;
           return prompt?.text;
         },
@@ -2075,6 +2111,8 @@ export class GooseRuntime {
       .join("\n\n");
     return {
       key,
+      /** What the session was taken to have been shown, before the read. */
+      since: seen,
       event,
       scope,
       topLevel,
@@ -2267,6 +2305,40 @@ export class GooseRuntime {
       tools,
       process: { get },
       store: localSessions(this.storage, agent),
+      reopens: {
+        setup: (launch, cwd) =>
+          JSON.stringify([
+            cwd,
+            launch.subagents ?? false,
+            entry.config.provider.trim()
+              ? ""
+              : (this.storage.getItem(DEFAULTS_KEY) ?? ""),
+            mcpId(entry),
+            addedKey(this.added()),
+          ]),
+        // goose starts a loaded session's saved extensions: only on the same.
+        loads: async (id, goose, conversation) =>
+          startedOn(
+            this.storage,
+            id,
+            await mcpPrint(
+              goose as GooseProcess,
+              pubkeyOf(agent),
+              mcpId(entry),
+              strictMcp(entry),
+              startList(entry.config).enabledInherited,
+              this.subagents(entry),
+              entry.handle?.protection?.stateKey,
+            ),
+          ) &&
+          // goose gives a deleted session's id to its next: only this
+          // conversation's own loads.
+          (await sessionOwner(
+            goose as GooseProcess,
+            sessionTags(agent, conversation),
+            id,
+          )) === "owned",
+      },
       started: (
         session,
         text,
@@ -2286,6 +2358,7 @@ export class GooseRuntime {
             strictMcp(entry),
             startList(entry.config).enabledInherited,
             launched?.subagents ?? false,
+            entry.handle?.protection?.stateKey,
           ).then(
             (print) => savePrint(this.storage, session, print),
             () => undefined,
@@ -2424,7 +2497,13 @@ type ForwardTurn = Readonly<{
   /** The turn's text, and the created_at of the newest event it shows. */
   prompt(
     fresh: boolean,
+    /** Built again: a direct session it loads was shown more. */
+    rebuild?: boolean,
   ): Promise<Readonly<{ text: string; shown?: number }> | undefined>;
+  /** A request that was cut off, which loads no direct session. */
+  resumed?: boolean;
+  /** Runs only in its saved session, as `/compact`: never in a new one. */
+  saved?: true;
   title?: string;
   /** The delivery's or control's: it ends the turn's open, and a one-off
    * turn whole. */
