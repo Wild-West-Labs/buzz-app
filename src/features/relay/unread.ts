@@ -4548,6 +4548,21 @@ export function createUnread({
     )
       return first;
   }
+  function markThroughEvent(
+    target: ReadTarget,
+    id: string,
+    channelValid: () => boolean,
+  ) {
+    if (
+      target.kind === "channel" ||
+      (target.kind === "thread" && target.rootId === id) ||
+      (target.kind === "message" && target.messageId === id)
+    ) {
+      const first = heldDeletedThreadFirst(target.channelId, id);
+      if (first && channelValid()) return first;
+    }
+    return requireMessage(target, id);
+  }
   /** Coordination between agents has no unread state, so no unread intent
    * may be saved for it. */
   /** The message marks an explicit read of `target` through `cut` reads:
@@ -5138,7 +5153,9 @@ export function createUnread({
       });
     },
     async markThrough(target, id) {
-      const event = requireMessage(target, id),
+      targetKey(target);
+      const channelValid = channelIntentValid(target.channelId),
+        event = markThroughEvent(target, id, channelValid),
         generation = epoch,
         clicked = reads.revision();
       return serialize(target.channelId, () =>
@@ -5148,7 +5165,8 @@ export function createUnread({
           () =>
             !closed &&
             generation === epoch &&
-            requireMessage(target, id) === event,
+            channelValid() &&
+            markThroughEvent(target, id, channelValid) === event,
           true,
           [
             targetKey(target),

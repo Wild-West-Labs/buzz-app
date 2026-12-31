@@ -29,7 +29,14 @@ import {
   threadRow,
   totals,
 } from "../relay/activity-relay-fixture";
-import { flush, keypair, message, metadata, roster } from "../relay/testing";
+import {
+  flush,
+  keypair,
+  message,
+  metadata,
+  roster,
+  signed,
+} from "../relay/testing";
 import {
   decodeReadState,
   signReadState,
@@ -3229,6 +3236,264 @@ it("includes root-message unread state and acknowledgement in thread-only row in
         messageId: rootB.id,
       }).observedCount,
     ).toBe(0);
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("marks a remotely unread root read when it is deleted during the sidebar save", async () => {
+  const viewer = keypair();
+  const relay = keypair();
+  const alice = keypair();
+  const communityOrigin = "https://relay.example";
+  const scope = relayPartition(communityOrigin, viewer.pubkey);
+  const now = 5_000_000;
+  vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+  let journal = newReadJournal();
+  let incoming: (events: readonly RelayEvent[]) => void = () => {};
+  let nextSaveGate: { started(): void; wait: Promise<void> } | undefined;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      query: async () => [],
+      media: () => undefined,
+      readState: {
+        decode: async (events) => decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async () => {},
+      },
+      subscribe(callbacks) {
+        incoming = callbacks.receive;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      readStateFloor: () => 0,
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        async update(change) {
+          const held = nextSaveGate;
+          nextSaveGate = undefined;
+          if (held) {
+            held.started();
+            await held.wait;
+          }
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+        close() {},
+      },
+      readPublisherLock: async (_signal, work) => work(),
+    },
+  );
+  const holdNextSave = () => {
+    let release = () => {};
+    let signalStarted = () => {};
+    const started = new Promise<void>((resolve) => {
+      signalStarted = resolve;
+    });
+    const wait = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    nextSaveGate = { started: signalStarted, wait };
+    return { started, release };
+  };
+  try {
+    const channelId = "alpha";
+    const rootA = message(
+      alice,
+      channelId,
+      "Mentioning you in root A",
+      now - 60,
+      [["p", viewer.pubkey]],
+    );
+    const replyA = message(alice, channelId, "Follow-up reply in A", now - 55, [
+      ["e", rootA.id, "", "reply"],
+      ["p", viewer.pubkey],
+    ]);
+    const rootB = message(
+      alice,
+      channelId,
+      "Mentioning you in root B",
+      now - 50,
+      [["p", viewer.pubkey]],
+    );
+    const remoteUnread = await signReadState(
+      {
+        slot: "b".repeat(32),
+        createdAt: now,
+        blob: {
+          v: 2,
+          client_id: "peer",
+          contexts: {
+            [channelId]: now - 120,
+            [`ov_s:${channelId}`]: now,
+            [`ov_c:${channelId}`]: 0,
+            [`ov_b:${channelId}`]: now - 120,
+          },
+        },
+      },
+      viewer.secret,
+      now,
+    );
+    incoming([
+      roster(relay, channelId, [viewer.pubkey, alice.pubkey], now - 100),
+      metadata(relay, channelId, channelId, now - 100),
+      rootA,
+      replyA,
+      rootB,
+      remoteUnread,
+    ]);
+    await owner.session.unread.ensure();
+
+    const rootTarget = {
+      kind: "message" as const,
+      channelId,
+      messageId: rootA.id,
+    };
+    const threadTarget = {
+      kind: "thread" as const,
+      channelId,
+      rootId: rootA.id,
+    };
+    const channelTarget = { kind: "channel" as const, channelId };
+    await waitFor(() =>
+      expect(owner.session.unread.snapshot(channelTarget)).toMatchObject({
+        coverage: "observed",
+        manual: "remote",
+      }),
+    );
+    expect(owner.session.unread.snapshot(rootTarget)).toMatchObject({
+      coverage: "observed",
+      observedCount: 1,
+    });
+    expect(owner.session.unread.snapshot(threadTarget)).toMatchObject({
+      manual: "none",
+      observedCount: 1,
+    });
+    expect(owner.session.unread.attention(channelId, rootA.id).unread).toBe(
+      true,
+    );
+    expect(owner.session.unread.attention(channelId, rootB.id).unread).toBe(
+      true,
+    );
+
+    const host: SidebarCardConversationHost = {
+      session: owner.session as unknown as RelaySession,
+      channels: [{ id: channelId, name: "alpha", channelType: "stream" }],
+      dmProfiles: new Map(),
+      dmAgents: new Map(),
+      workingChannels: new Set(),
+    };
+    const entry: RegisteredSidebarCard = {
+      id: "root-mentions",
+      title: "Root mentions",
+      key: "fixture/root-mentions-race",
+      pluginId: "fixture",
+      revision: "one",
+      component: ({ Row }: SidebarCardBodyProps) => (
+        <>
+          <Row
+            label="Thread A with reply"
+            conversation={{ channelId, threadRootId: rootA.id }}
+          />
+          <Row
+            label="Root-only Thread B"
+            conversation={{ channelId, threadRootId: rootB.id }}
+          />
+        </>
+      ),
+    };
+    const current: OpenTarget = { version: 1, kind: "home" };
+    render(
+      <nav aria-label="Subscribed channels">
+        <ChannelSidebarDnd
+          writable={false}
+          onMove={() => {}}
+          onReorder={() => {}}
+          overlay={() => null}
+        >
+          <SidebarCard
+            entry={entry}
+            registry={{ snapshot: () => [entry] }}
+            scope={scope}
+            navigator={navigatorAt(current)}
+            target={current}
+            open
+            onToggle={() => {}}
+            groupIndex={0}
+            reorderable={false}
+            move={{}}
+            conversationHost={host}
+          />
+        </ChannelSidebarDnd>
+      </nav>,
+    );
+
+    const threadAButton = screen.getByRole("button", {
+      name: /^Thread A with reply/,
+    });
+    const threadBButton = screen.getByRole("button", {
+      name: /^Root-only Thread B/,
+    });
+    expect(
+      threadAButton.querySelector("[data-channel-needs-you]"),
+    ).not.toBeNull();
+    expect(
+      threadBButton.querySelector("[data-channel-needs-you]"),
+    ).not.toBeNull();
+
+    const held = holdNextSave();
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Actions for Thread A with reply" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Mark as read" }),
+    );
+    try {
+      await held.started;
+      incoming([
+        signed(alice, {
+          kind: 5,
+          content: "",
+          created_at: rootA.created_at + 1,
+          tags: [
+            ["h", channelId],
+            ["e", rootA.id],
+            ["k", `${rootA.kind}`],
+          ],
+        }),
+      ]);
+      await flush();
+      await waitFor(() =>
+        expect(owner.session.unread.snapshot(rootTarget).observedCount).toBe(0),
+      );
+      expect(owner.session.unread.snapshot(threadTarget).observedCount).toBe(1);
+    } finally {
+      held.release();
+    }
+
+    await waitFor(() =>
+      expect(
+        threadAButton.querySelector("[data-channel-needs-you]"),
+      ).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(journal.state.frontiers[`msg:${rootA.id}`]).toBe(rootA.created_at),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(owner.session.unread.attention(channelId, rootA.id).unread).toBe(
+      false,
+    );
+    expect(
+      threadBButton.querySelector("[data-channel-needs-you]"),
+    ).not.toBeNull();
+    expect(
+      within(threadBButton).getByRole("img", { name: "1 unread" }),
+    ).toBeInTheDocument();
   } finally {
     owner.dispose();
   }

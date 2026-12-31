@@ -5160,6 +5160,238 @@ function deleteHeldMessage(
   });
 }
 
+it("markThrough reads a deleted thread root after a remote channel mark unread", async () => {
+  const h = setup();
+  h.grant("room");
+  const now = 5_000_000;
+  clock(now);
+  const root = message(h.alice, "room", "root", now - 60);
+  h.emit([root]);
+  const peerUnread = await signReadState(
+    {
+      slot: "b".repeat(32),
+      createdAt: now,
+      blob: {
+        v: 2,
+        client_id: "peer",
+        contexts: {
+          room: now - 120,
+          "ov_s:room": now,
+          "ov_c:room": 0,
+          "ov_b:room": now - 120,
+        },
+      },
+    },
+    h.viewer.secret,
+    now,
+  );
+  h.emit([peerUnread]);
+
+  await vi.waitFor(() =>
+    expect(h.session.unread.snapshot(h.target)).toMatchObject({
+      coverage: "observed",
+      manual: "remote",
+    }),
+  );
+  expect(
+    h.session.unread.snapshot({
+      kind: "thread",
+      channelId: "room",
+      rootId: root.id,
+    }).manual,
+  ).toBe("none");
+  expect(h.session.unread.attention("room", root.id).unread).toBe(true);
+
+  h.emit([deleteHeldMessage(h.alice, root)]);
+  const rootSnapshot = h.session.unread.snapshot(h.target);
+  expect(rootSnapshot).toMatchObject({
+    coverage: "observed",
+    observedCount: 0,
+    manual: "remote",
+  });
+
+  const rootTarget = {
+    kind: "message" as const,
+    channelId: "room",
+    messageId: root.id,
+  };
+  await h.session.unread.markThrough(rootTarget, root.id);
+  expect(h.session.unread.snapshot(rootTarget).manual).toBe("none");
+  expect(h.session.unread.attention("room", root.id).unread).toBe(false);
+  expect(h.journal()?.state.frontiers[`msg:${root.id}`]).toBe(root.created_at);
+
+  let reloadEvents: (events: readonly RelayEvent[]) => void = () => {};
+  const reloaded = createRelaySession(
+    {
+      viewer: h.viewer.pubkey,
+      relayAuthor: h.relay.pubkey,
+      query: h.query,
+      media: () => undefined,
+      readState: h.host,
+      subscribe(callbacks) {
+        reloadEvents = callbacks.receive;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      readStateFloor: () => 0,
+      readStateStorage: h.storage,
+      readPublisherLock: async (_signal, work) => work(),
+    },
+  );
+  owners.push(reloaded);
+  await reloaded.session.unread.ensure();
+  reloadEvents([
+    roster(h.relay, "room", [h.viewer.pubkey], 10),
+    metadata(h.relay, "room", "room", 10),
+    root,
+  ]);
+  reloadEvents([deleteHeldMessage(h.alice, root)]);
+  reloadEvents([peerUnread]);
+  await vi.waitFor(() =>
+    expect(reloaded.session.unread.snapshot(h.target)).toMatchObject({
+      coverage: "observed",
+      manual: "remote",
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(reloaded.session.unread.snapshot(rootTarget)).toMatchObject({
+      observedCount: 0,
+      manual: "none",
+    }),
+  );
+  expect(reloaded.session.unread.attention("room", root.id).unread).toBe(false);
+});
+
+it("markThrough reads a held deleted first message for a thread target", async () => {
+  const h = setup();
+  h.grant("room");
+  const root = message(h.alice, "room", "root", 11);
+  const target = {
+    kind: "thread" as const,
+    channelId: "room",
+    rootId: root.id,
+  };
+  h.emit([root]);
+  await h.session.unread.markUnreadLocal(target);
+  h.emit([deleteHeldMessage(h.alice, root)]);
+
+  await h.session.unread.markThrough(target, root.id);
+
+  expect(h.session.unread.snapshot(target).manual).toBe("none");
+});
+
+it("markThrough still reads a non-deleted first message", async () => {
+  const h = setup();
+  h.grant("room");
+  const root = message(h.alice, "room", "root", 11);
+  h.emit([root]);
+  const target = {
+    kind: "message" as const,
+    channelId: "room",
+    messageId: root.id,
+  };
+
+  await h.session.unread.markThrough(target, root.id);
+
+  expect(h.journal()?.state.frontiers[`msg:${root.id}`]).toBe(root.created_at);
+});
+
+it("markThrough refuses a held deleted first message from another channel", async () => {
+  const h = setup();
+  h.grant("room");
+  h.grant("other");
+  const root = message(h.alice, "other", "root", 11);
+  h.emit([root, deleteHeldMessage(h.alice, root, "other")]);
+  const target = {
+    kind: "message" as const,
+    channelId: "room",
+    messageId: root.id,
+  };
+
+  await expect(h.session.unread.markThrough(target, root.id)).rejects.toThrow(
+    "Verified readable message evidence unavailable",
+  );
+});
+
+it("markThrough refuses a held deleted first message from another thread in the same channel", async () => {
+  const h = setup();
+  h.grant("room");
+  const rootA = message(h.alice, "room", "root A", 11);
+  const rootB = message(h.alice, "room", "root B", 12);
+  const targetA = {
+    kind: "thread" as const,
+    channelId: "room",
+    rootId: rootA.id,
+  };
+  h.emit([rootA, rootB, deleteHeldMessage(h.alice, rootB)]);
+
+  await expect(h.session.unread.markThrough(targetA, rootB.id)).rejects.toThrow(
+    "Verified readable message evidence unavailable",
+  );
+});
+
+it("markThrough refuses a held deleted first message after channel access is lost", async () => {
+  const h = setup();
+  h.grant("room");
+  const root = message(h.alice, "room", "root", 11);
+  h.emit([root, deleteHeldMessage(h.alice, root)]);
+  h.emit([roster(h.relay, "room", [], 20)]);
+  const target = {
+    kind: "message" as const,
+    channelId: "room",
+    messageId: root.id,
+  };
+
+  await expect(h.session.unread.markThrough(target, root.id)).rejects.toThrow(
+    "Verified readable message evidence unavailable",
+  );
+});
+
+it("markThrough cancels a held deleted first-message read if access is lost while saving", async () => {
+  const h = setup();
+  h.grant("room");
+  const root = message(h.alice, "room", "root", 11);
+  h.emit([root, deleteHeldMessage(h.alice, root)]);
+  const held = h.holdSaveStarted();
+  const target = {
+    kind: "message" as const,
+    channelId: "room",
+    messageId: root.id,
+  };
+  const pending = h.session.unread.markThrough(target, root.id);
+  const result = expect(pending).rejects.toThrow("Reading observation expired");
+
+  try {
+    await held.started;
+    h.emit([roster(h.relay, "room", [], 20)]);
+  } finally {
+    held.release();
+  }
+  await result;
+
+  expect(h.journal()?.state.frontiers[`msg:${root.id}`]).toBeUndefined();
+});
+
+it("markThrough refuses a deleted reply instead of treating it as the thread first message", async () => {
+  const h = setup();
+  h.grant("room");
+  const root = message(h.alice, "room", "root", 11);
+  const reply = message(h.alice, "room", "reply", 12, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const target = {
+    kind: "message" as const,
+    channelId: "room",
+    messageId: reply.id,
+  };
+  h.emit([root, reply, deleteHeldMessage(h.alice, reply)]);
+
+  await expect(h.session.unread.markThrough(target, reply.id)).rejects.toThrow(
+    "Verified readable message evidence unavailable",
+  );
+});
+
 it("clearUnreadLocal accepts a held deleted thread first message", async () => {
   const h = setup();
   h.grant("room");
