@@ -1440,6 +1440,23 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
   item.focus();
   expect(item).toHaveFocus();
 
+  // Scrolling the mark out of view hides the card, which would drop its focus
+  // to the page body. The mark takes it instead.
+  const scroller = requireElement<HTMLElement>("[data-message-scroller]");
+  const scrollerRect = vi
+    .spyOn(scroller, "getBoundingClientRect")
+    .mockReturnValue(new DOMRect(0, 0, 800, 600));
+  const markRect = vi
+    .spyOn(mark, "getBoundingClientRect")
+    .mockReturnValue(new DOMRect(0, 900, 20, 20));
+  fireEvent.scroll(scroller);
+  expect(mark).toHaveFocus();
+  scrollerRect.mockRestore();
+  markRect.mockRestore();
+  fireEvent.scroll(scroller);
+  item.focus();
+  expect(item).toHaveFocus();
+
   // Hiding the document unmounts the focused card directly. The mark must
   // receive focus before closing the native popover can reset it.
   const visibility = vi.spyOn(document, "visibilityState", "get");

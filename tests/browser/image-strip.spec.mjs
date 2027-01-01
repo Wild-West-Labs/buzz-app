@@ -1,6 +1,6 @@
 import { test, expect } from "./playwright-test.mjs";
 import react from "@vitejs/plugin-react";
-import { createServer } from "./vite-server.mjs";
+import { createServer, warmUp } from "./vite-server.mjs";
 import { readFile } from "node:fs/promises";
 import { seedThreadPlacement } from "./thread-placement.mjs";
 
@@ -170,6 +170,7 @@ test("a video beside photos plays in its masonry tile, and the photos open the g
   });
   await server.listen();
   try {
+    await warmUp(server, "/tests/fixtures/relay-composer.html");
     await page.goto(
       `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/relay-composer.html?attachments`,
     );
@@ -288,6 +289,7 @@ test("posted photos beside documents lay out in a masonry that keeps every one r
   });
   await server.listen();
   try {
+    await warmUp(server, "/tests/fixtures/relay-composer.html");
     await page.goto(
       `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/relay-composer.html?attachments&dimensions`,
     );

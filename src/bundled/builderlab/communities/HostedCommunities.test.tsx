@@ -16,6 +16,10 @@ import { npubEncode } from "nostr-tools/nip19";
 import { HostedCommunities } from "./HostedCommunities";
 import { Dialog } from "../../../shared/design-system/ui/Dialog";
 import { brokerApi } from "./api";
+import {
+  ToastNotice,
+  ToastProvider,
+} from "../../../shared/design-system/ui/Toast";
 import { deferred } from "../test-helpers";
 
 const local = "a".repeat(64);
@@ -345,6 +349,76 @@ it.each([false, true])(
       expect(calls.some(([url]) => url.endsWith("legacy-unbind"))).toBe(true),
     );
     expect(calls.map(([url]) => url)).not.toContain("/api/builderlab/unbind");
+  },
+);
+
+it.each(["the page behind", "a notice", "a dialog above"])(
+  "handles focus taken by %s while creation loads",
+  async (taker) => {
+    const started = deferred<void>();
+    const ready = deferred<void>();
+    const reply = routes["/api/builderlab/list"];
+    routes["/api/builderlab/list"] = async (body) => {
+      started.resolve();
+      await ready.promise;
+      return reply?.(body);
+    };
+    // Stands for Settings, whose own opening focus can land after the form's.
+    const behind = document.body.appendChild(document.createElement("button"));
+    try {
+      render(
+        <ToastProvider>
+          <ToastNotice title="Saved" reachableOverModal onDismiss={() => {}} />
+          <HostedCommunities
+            api={brokerApi}
+            active={() => true}
+            initialCreate
+          />
+        </ToastProvider>,
+      );
+      let input: HTMLElement;
+      let taken: Element | null;
+      try {
+        await act(async () => started.promise);
+        input = await screen.findByRole("textbox", {
+          name: "Community address",
+        });
+        expect(input).toBeDisabled();
+        // Base UI's opening attempt on the disabled field runs next frame.
+        await act(
+          () =>
+            new Promise<void>((done) => requestAnimationFrame(() => done())),
+        );
+        if (taker === "the page behind") behind.focus();
+        else if (taker === "a notice")
+          fireEvent.keyDown(document.body, { key: "F6", code: "F6" });
+        else {
+          render(
+            <Dialog open onOpenChange={() => {}} title="Above">
+              <input aria-label="Above field" />
+            </Dialog>,
+          );
+          // Let the new dialog's own opening focus run before moving it.
+          await act(
+            () =>
+              new Promise<void>((done) => requestAnimationFrame(() => done())),
+          );
+          screen.getByRole("textbox", { name: "Above field" }).focus();
+          expect(
+            screen.getByRole("textbox", { name: "Above field" }),
+          ).toHaveFocus();
+        }
+        taken = document.activeElement;
+        expect(taken).not.toBe(document.body);
+      } finally {
+        await act(() => ready.resolve());
+      }
+      await waitFor(() => expect(input).toBeEnabled());
+      if (taker === "the page behind") expect(input).toHaveFocus();
+      else expect(taken).toHaveFocus();
+    } finally {
+      behind.remove();
+    }
   },
 );
 

@@ -182,6 +182,10 @@ export function GutterArrivalCallout({
         (anchorRect.bottom < scrollerRect.top + 2 ||
           anchorRect.top > scrollerRect.bottom + 8))
     ) {
+      // Hiding the card drops its focus to the page body, before any dismissal
+      // can hand it on. Give it to the mark first.
+      if (card.contains(document.activeElement))
+        anchor.focus({ preventScroll: true });
       positioner.dataset.anchorHidden = "";
       return;
     }

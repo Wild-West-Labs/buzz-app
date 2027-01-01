@@ -1,6 +1,6 @@
 import { hoverMessage } from "./message-actions.mjs";
 import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
+import { createServer, warmUp } from "./vite-server.mjs";
 import react from "@vitejs/plugin-react";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -246,6 +246,7 @@ test("adds custom emoji through the production broker, then uses, replaces, retr
       ],
     });
     await server.listen();
+    await warmUp(server, "/tests/fixtures/custom-emoji.html");
     const errors = watchPageErrors(page);
     const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
     await page.goto(`${origin}/tests/fixtures/custom-emoji.html`);

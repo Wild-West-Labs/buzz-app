@@ -115,6 +115,15 @@ async function saved(page, app, publications, moves = 1) {
   await expect
     .poll(() => app.report.sidebarPublications?.length ?? 0)
     .toBe(publications);
+  // The relay holds a Star publication before the page hears back. Until the
+  // page counts it too, the move's first read alone looks like a confirmed move.
+  await expect
+    .poll(() => state.published)
+    .toBe(
+      app.report.sidebarPublications.filter(
+        ({ coordinate }) => coordinate === "channel-stars",
+      ).length,
+    );
   await expect
     .poll(() => state.queries - state.published - state.failedSigns)
     .toBe(state.expected);

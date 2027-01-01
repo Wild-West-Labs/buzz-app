@@ -34,6 +34,7 @@ import { npubEncode } from "nostr-tools/nip19";
 import { AlertDialog } from "../../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../../shared/design-system/ui/Button";
 import { Dialog } from "../../../shared/design-system/ui/Dialog";
+import { behindModal } from "../../../shared/design-system/overlayLayer";
 import { EmptyState } from "../../../shared/design-system/ui/EmptyState";
 import { InlineHeader } from "../../../shared/design-system/ui/Header";
 import { Field } from "../../../shared/design-system/ui/Field";
@@ -1229,17 +1230,22 @@ function CreateCommunity({
 }) {
   const formId = useId();
   const addressInput = useRef<HTMLInputElement>(null);
-  const deferredFocus = useRef<Element | null>(null);
+  const focusDeferred = useRef(false);
   useEffect(() => {
-    if (!open) deferredFocus.current = null;
-    else if (enabled && !busy) {
-      // Only finish the opening focus attempt if the user has not moved it.
+    if (!open) focusDeferred.current = false;
+    else if (enabled && !busy && focusDeferred.current) {
+      focusDeferred.current = false;
+      const input = addressInput.current;
+      // Settings behind this modal may take focus after the opening attempt.
+      // Leave focus the user can have moved: in this modal, on a notice (F6
+      // reaches one over a modal), or in a modal above this one.
+      const active = document.activeElement;
       if (
-        deferredFocus.current &&
-        deferredFocus.current === document.activeElement
+        !behindModal(input) &&
+        !input?.closest('[role="dialog"]')?.contains(active) &&
+        !active?.closest("[data-sonner-toast]")
       )
-        addressInput.current?.focus();
-      deferredFocus.current = null;
+        input?.focus();
     }
   }, [open, enabled, busy]);
   const availability = useCallback(
@@ -1266,7 +1272,7 @@ function CreateCommunity({
       footerGap="compact"
       initialFocus={() => {
         const input = addressInput.current;
-        deferredFocus.current = input?.disabled ? document.activeElement : null;
+        focusDeferred.current = Boolean(input?.disabled);
         return input ?? false;
       }}
       preventClose={creating}

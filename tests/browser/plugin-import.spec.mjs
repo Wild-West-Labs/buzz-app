@@ -1010,6 +1010,8 @@ publisherTest(
     );
     await expect(product).toBeVisible();
     await button(product, "Close").click();
+    // As below: let Close's step back through history land first.
+    await expect(page).not.toHaveURL(/slug/);
     await search.fill("Counter playground");
     await expect(publisherListing).toBeHidden();
     await expect(communityListing).toHaveCount(0);
@@ -1055,7 +1057,19 @@ publisherTest(
       "https://plugins.example/publisher-listing/source",
     );
     const copied = () => page.evaluate(() => window.lastCopy);
-    await button(product, "Copy link").click();
+    const demo = listing.getByRole("region", {
+      name: "Example publisher plugin demo",
+    });
+    // The demo takes its video's shape when the metadata arrives, which moves
+    // the header from under a click already aimed at it. The same metadata
+    // turns its seek bar on.
+    const copyLink = async () => {
+      await expect(
+        demo.getByRole("slider", { name: "Video progress" }),
+      ).toBeEnabled();
+      await button(product, "Copy link").click();
+    };
+    await copyLink();
     await expect.poll(copied).toBe(link);
     await expect(
       product.getByRole("status").filter({ hasText: "Copied" }),
@@ -1064,9 +1078,6 @@ publisherTest(
     await expect(listing.getByText("Sign in to the example CLI")).toHaveCount(
       0,
     );
-    const demo = listing.getByRole("region", {
-      name: "Example publisher plugin demo",
-    });
     const media = listing.getByRole("region", {
       name: "Example publisher plugin media",
     });
@@ -1209,7 +1220,7 @@ publisherTest(
       window.dispatchEvent(new Event("buzz:history-forward")),
     );
     await expect(listing.getByText("Read the plugin guide.")).toBeVisible();
-    await button(product, "Copy link").click();
+    await copyLink();
     await expect.poll(copied).toBe(installLink);
     await button(listing, "Install").click();
     await expect(button(review, sha256)).toBeVisible();
@@ -1278,7 +1289,7 @@ publisherTest(
     await expect(moreActions).toBeFocused();
     await expect(button(listing, "Update")).toBeVisible();
     await expect(listing.getByRole("note")).toHaveCount(0);
-    await button(product, "Copy link").click();
+    await copyLink();
     await expect.poll(copied).toBe(installLink);
     await button(listing, "View more").click();
     await expect(
@@ -1314,6 +1325,9 @@ publisherTest(
     await button(product, "Close").click();
     await expect(product).toBeHidden();
     await expect(publisherListing).toBeFocused();
+    // Close hides the dialog before its step back through history lands, and a
+    // step that lands after the link opens would take the page off the link.
+    await expect(page).not.toHaveURL(/slug/);
     await page.evaluate((link) => window.deliverPluginLink(link), installLink);
     await button(listing, "Update").click();
     await expect(button(update, catalogRevision)).toBeVisible();
