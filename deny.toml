@@ -45,6 +45,14 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant via zbus 5 (Buzz, tauri-plugin-opener, tauri-plugin-single-instance); unmaintained, not vulnerable" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names via zbus 5 (Buzz, tauri-plugin-opener, tauri-plugin-single-instance); unmaintained, not vulnerable" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via zbus 5 (Buzz, tauri-plugin-opener, tauri-plugin-single-instance); unmaintained, not vulnerable" },
+    # zbus 5.19.2 can deadlock a D-Bus service that registers, unregisters or
+    # looks up objects while answering a call. Linux only. Clients only: Buzz,
+    # tauri-plugin-opener, and secret-service as used by mesh-llm-identity
+    # (keyring 4.2.0). The one service is tauri-plugin-single-instance: its
+    # method passes launch arguments to the deep-link handler, where Buzz
+    # queues accepted links, then focuses the main window. None of that touches
+    # D-Bus objects. Temporary: remove when zbus moves to 5.19.3.
+    { id = "RUSTSEC-2026-0752", reason = "temporary until zbus 5.19.3: no zbus 5 user registers, unregisters or looks up objects while answering a call" },
     # mach 0.1.2/0.3.2 — unmaintained, not vulnerable. macOS only: user-idle 0.6
     # → mach, and user-idle → IOKit-sys/CoreFoundation-sys → mach.
     # Remove when user-idle moves to mach2 or buzz-app replaces user-idle.
