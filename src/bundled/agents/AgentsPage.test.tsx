@@ -36,7 +36,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { agentAvatars } from "../../features/agents/avatar-packs";
 import type {
   Agent,
@@ -2122,6 +2122,9 @@ it("keeps importing the rest after one fails, and clears the failure on a retry"
 });
 
 it("tells same-named agents to import apart by their last run, else their keys", async () => {
+  // A date's label gains its year once that year is over.
+  vi.setSystemTime(new Date(2026, 7, 20, 12));
+  onTestFinished(() => void vi.useRealTimers());
   const user = userEvent.setup();
   const { agents } = setup([]);
   agents.portable.mockResolvedValue({
