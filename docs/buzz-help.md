@@ -223,7 +223,7 @@ if that desktop app is up and running.
   - **Community admin**: **Membership** for owners and admins: members,
     roles and, on relays that support it, **Make maintainer**.
   - **Moderation** (desktop only, relay staff only): **Reports**, **Feedback**
-    and **Communities**, plus **Staff** and **Backfills** for operators. They
+    and **Communities**, plus **Staff**, **Backfills** and **Backups** for operators. They
     show only when the relay says you're staff and its admin host answers. If
     they're missing, check that you can reach the admin host (it may need a
     VPN), then reopen Settings. Where the relay's admin sign-in is turned off,

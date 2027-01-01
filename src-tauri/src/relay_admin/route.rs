@@ -196,6 +196,17 @@ pub(crate) enum StaffRequest {
         action: BackfillAction,
         request_id: String,
     },
+    ListBackups {
+        cursor: Option<String>,
+    },
+    GetBackup {
+        id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    VerifyBackup {
+        id: String,
+        request_id: String,
+    },
 }
 
 /// A fully built admin call: exactly what is signed and sent.
@@ -236,6 +247,16 @@ pub(super) fn backfill_id(value: &str) -> Result<&str> {
     (first && rest && value.len() <= BACKFILL_ID_MAX)
         .then_some(value)
         .ok_or_else(|| "Invalid backfill ID".into())
+}
+
+/// A backup ID: exactly the UTC timestamp `YYYYMMDDTHHMMSSZ` that names its
+/// folder.
+pub(super) fn backup_id(value: &str) -> Result<&str> {
+    let b = value.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    (b.len() == 16 && digits(0..8) && b[8] == b'T' && digits(9..15) && b[15] == b'Z')
+        .then_some(value)
+        .ok_or_else(|| "Invalid backup ID".into())
 }
 
 fn text(value: &str, max: usize, what: &str) -> Result<()> {
@@ -314,6 +335,8 @@ impl StaffRequest {
                 | Self::GetMember { .. }
                 | Self::GetEvent { .. }
                 | Self::ListBackfills {}
+                | Self::ListBackups { .. }
+                | Self::GetBackup { .. }
         )
     }
 
@@ -323,7 +346,8 @@ impl StaffRequest {
             Self::ResolveReport { request_id, .. }
             | Self::ReopenReport { request_id, .. }
             | Self::DirectAction { request_id, .. }
-            | Self::ControlBackfill { request_id, .. } => Some(request_id),
+            | Self::ControlBackfill { request_id, .. }
+            | Self::VerifyBackup { request_id, .. } => Some(request_id),
             _ => None,
         }
     }
@@ -532,6 +556,29 @@ impl StaffRequest {
             } => (
                 "POST",
                 format!("/backfills/{}/{}", backfill_id(id)?, enum_text(action)),
+                Some(json!({ "requestId": request_id })),
+                SUCCESS_CAP,
+            ),
+            Self::ListBackups { cursor: c } => {
+                cursor(c)?;
+                put("cursor", c.clone());
+                ("GET", "/backups".into(), None, SUCCESS_CAP)
+            }
+            Self::GetBackup { id } => (
+                "GET",
+                format!("/backups/{}", backup_id(id)?),
+                None,
+                SUCCESS_CAP,
+            ),
+            // The relay refuses a nil request ID.
+            Self::VerifyBackup { request_id, .. }
+                if uuid(request_id)? == uuid::Uuid::nil().to_string() =>
+            {
+                return Err("The request ID must not be nil".into())
+            }
+            Self::VerifyBackup { id, request_id } => (
+                "POST",
+                format!("/backups/{}/verify", backup_id(id)?),
                 Some(json!({ "requestId": request_id })),
                 SUCCESS_CAP,
             ),

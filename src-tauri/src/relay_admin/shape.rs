@@ -346,6 +346,98 @@ struct Backfills {
     backfills: Vec<Backfill>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum VerifyState {
+    Never,
+    Running,
+    Passed,
+    Failed,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Verify {
+    state: VerifyState,
+    request_id: Option<uuid::Uuid>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    error: Option<String>,
+}
+
+/// A backup ID the relay returned, valid as the folder name that copied
+/// shell commands embed.
+#[derive(PartialEq)]
+struct BackupId(String);
+
+impl<'de> Deserialize<'de> for BackupId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let id = String::deserialize(d)?;
+        super::route::backup_id(&id).map_err(serde::de::Error::custom)?;
+        Ok(Self(id))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Backup {
+    id: BackupId,
+    created_at: String,
+    buzz_version: String,
+    postgres_version: String,
+    size_bytes: u64,
+    object_count: u64,
+    location: String,
+    verify: Verify,
+}
+
+#[derive(Deserialize)]
+struct Backups {
+    backups: Vec<Backup>,
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Finding {
+    kind: String,
+    detail: String,
+}
+
+#[derive(Deserialize)]
+struct Findings {
+    findings: Vec<Finding>,
+    truncated: bool,
+}
+
+/// Flat string and number values, plus `keepSeparately`: the secrets the
+/// backup leaves out.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ManifestValue {
+    Text(String),
+    Number(serde_json::Number),
+    List(Vec<String>),
+}
+
+/// A backup with its manifest; its `verify` also carries the findings.
+#[derive(Deserialize)]
+struct BackupDetail {
+    #[serde(flatten)]
+    backup: Backup,
+    manifest: std::collections::BTreeMap<String, ManifestValue>,
+}
+
+/// A verify answer must echo the request that was sent.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyEcho {
+    id: BackupId,
+    request_id: uuid::Uuid,
+    outcome: String,
+    replayed: bool,
+    backup: Option<Backup>,
+}
+
 /// The fields every control answer carries, refusals included. They must
 /// echo the request that was sent.
 #[derive(Deserialize)]
@@ -426,6 +518,18 @@ pub(super) fn valid(request: &StaffRequest, status: u16, body: Option<&Value>) -
         R::ControlBackfill { action, .. } => {
             status == 200 && control(request, v).is_some_and(|c| settled(*action, &c.outcome))
         }
+        R::ListBackups { .. } => is::<Backups>(v),
+        R::GetBackup { id } => {
+            BackupDetail::deserialize(v).is_ok_and(|d| d.backup.id.0 == *id)
+                && v.get("verify").is_some_and(is::<Findings>)
+        }
+        R::VerifyBackup { id, request_id } => VerifyEcho::deserialize(v).is_ok_and(|e| {
+            e.id.0 == *id
+                && uuid::Uuid::parse_str(request_id).ok() == Some(e.request_id)
+                // A verify the relay accepts only ever starts a run.
+                && e.outcome == "started"
+                && e.backup.is_none_or(|b| b.id.0 == *id)
+        }),
     }
 }
 
@@ -495,10 +599,28 @@ pub(super) fn rejection(
     body: &[u8],
 ) -> Option<(String, String)> {
     let control = matches!(request, Some(StaffRequest::ControlBackfill { .. }));
+    let verify = matches!(request, Some(StaffRequest::VerifyBackup { .. }));
     let ErrorBody { code, message, .. } = match serde_json::from_slice::<Envelope>(body) {
         // A control's 404 and 409 are refusals, which always echo the
         // request; a bare envelope there is not the relay's answer.
         Ok(_) if control && matches!(status, 404 | 409) => return None,
+        // A verify settles only on the relay's documented refusals.
+        Ok(Envelope { error })
+            if verify
+                && matches!(status, 404 | 409)
+                && !matches!(
+                    (status, error.code.as_str()),
+                    (404, "backup_not_found")
+                        | (
+                            409,
+                            "backup_verify_running"
+                                | "request_id_reused"
+                                | "backups_not_configured"
+                        )
+                ) =>
+        {
+            return None
+        }
         Ok(envelope) => envelope.error,
         Err(_) => refusal(request?, status, body)?,
     };

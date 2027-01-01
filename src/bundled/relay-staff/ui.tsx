@@ -67,6 +67,26 @@ export function Row({
   );
 }
 
+/** A labelled value in a summary strip. */
+export function Fact({
+  label,
+  children,
+  mono,
+}: {
+  label: string;
+  children: ReactNode;
+  mono?: boolean;
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <span className="text-caption text-secondary">{label}</span>
+      <span className={`text-body-sm ${mono ? "break-all font-mono" : ""}`}>
+        {children}
+      </span>
+    </div>
+  );
+}
+
 export function Loading() {
   return (
     <p className="flex items-center gap-2 text-body-sm text-secondary">

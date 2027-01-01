@@ -2392,6 +2392,7 @@ it("opening Settings sends one probe and shows each role its entries before any 
     "Communities",
     "Staff",
     "Backfills",
+    "Backups",
   ]);
   expect(sent("probe")).toHaveLength(1);
   for (const card of cards(operator, (node) => node))
@@ -4072,4 +4073,493 @@ it("Send again keeps focus and the last result while its resend is in flight", a
   expect(screen.getByRole("button", { name: "Discard" })).toBeDisabled();
   await resend.release(controlAnswer(first as StaffRequest, "applied"));
   expect(await screen.findByText("Pause notes.v1: done.")).toBeInTheDocument();
+});
+
+const backupRow = (patch: Record<string, unknown> = {}) => ({
+  id: "20261229T224500Z",
+  createdAt: "2026-12-29T22:45:00Z",
+  buzzVersion: "1.2.3",
+  postgresVersion: "17.2",
+  sizeBytes: 2048,
+  objectCount: 12,
+  location: "20261229T224500Z",
+  verify: { state: "never" },
+  ...patch,
+});
+const verifyAnswer = (request: StaffRequest, replayed = false) => {
+  const { id, requestId } = request as Extract<
+    StaffRequest,
+    { route: "verifyBackup" }
+  >;
+  return ok({
+    id,
+    requestId,
+    outcome: "started",
+    replayed,
+    backup: backupRow({ verify: { state: "running", requestId } }),
+  });
+};
+const backupDetail = (verify: Record<string, unknown>) =>
+  ok({
+    ...backupRow({ verify }),
+    manifest: { buzzVersion: "1.2.3" },
+    verify: { ...verify, findings: [], truncated: false },
+  });
+const requestIdOf = (request: StaffRequest) =>
+  (request as Extract<StaffRequest, { route: "verifyBackup" }>).requestId;
+
+async function openBackups() {
+  routes.probe = () => probe({ role: "operator", canStaff: true });
+  mount();
+  fireEvent.click(await screen.findByRole("tab", { name: "Backups" }));
+}
+
+it("Backups is for operators and shows each backup with the create commands", async () => {
+  mount();
+  await screen.findByRole("tab", { name: "Reports" });
+  expect(
+    screen.queryByRole("tab", { name: "Backups" }),
+  ).not.toBeInTheDocument();
+  cleanup();
+  routes.listBackups = () => ok({ backups: [backupRow()] });
+  await openBackups();
+  expect(await screen.findByText("not verified")).toBeInTheDocument();
+  expect(screen.getByText("2.0 KB")).toBeInTheDocument();
+  expect(screen.getByText("17.2")).toBeInTheDocument();
+  expect(screen.getByLabelText("Create Compose command")).toHaveValue(
+    "./run.sh backup",
+  );
+  expect(
+    screen.getByRole("button", { name: "Copy Create Helm command" }),
+  ).toBeInTheDocument();
+});
+
+it("Backups explains a relay without a backup folder instead of an empty list", async () => {
+  routes.listBackups = () =>
+    fail({
+      status: 409,
+      code: "backups_not_configured",
+      message: "backups are not configured",
+    });
+  await openBackups();
+  expect(await screen.findByText(/Set BUZZ_BACKUP_DIR/)).toBeInTheDocument();
+  expect(screen.queryByText(/No backups yet/)).not.toBeInTheDocument();
+  expect(screen.getByText("Create a backup")).toBeInTheDocument();
+});
+
+it("Backups hides the create commands on a relay without backup routes, even on Retry", async () => {
+  routes.listBackups = () => routeMissing;
+  await openBackups();
+  expect(
+    await screen.findByText("This relay doesn't support backups yet."),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("Create a backup")).not.toBeInTheDocument();
+  let release = () => {};
+  routes.listBackups = () =>
+    new Promise((resolve) => {
+      release = () => resolve(routeMissing);
+    });
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(sent("listBackups")).toHaveLength(2));
+  expect(screen.queryByText("Create a backup")).not.toBeInTheDocument();
+  release();
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Retry" })).not.toHaveAttribute(
+      "aria-busy",
+      "true",
+    ),
+  );
+  expect(
+    screen.getByText("This relay doesn't support backups yet."),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("Create a backup")).not.toBeInTheDocument();
+});
+
+const manyBackups = (verify: Record<string, unknown> = { state: "never" }) =>
+  Array.from({ length: 20 }, (_, n) => {
+    const id = `202612${String(29 - n).padStart(2, "0")}T224500Z`;
+    return backupRow({ id, location: id, verify });
+  });
+const lowest = "20261210T224500Z";
+
+it("a lost verify reply on a low row moves focus from its Verify to Send again", async () => {
+  routes.listBackups = () => ok({ backups: manyBackups() });
+  routes.verifyBackup = () =>
+    fail({ category: "ambiguous", status: 502, message: "" });
+  await openBackups();
+  const verify = await screen.findByRole("button", {
+    name: `Verify ${lowest}`,
+  });
+  verify.focus();
+  fireEvent.click(verify);
+  const sendAgain = await screen.findByRole("button", { name: "Send again" });
+  await waitFor(() => expect(sendAgain).toHaveFocus());
+});
+
+it("a lost verify reply after a click that focused nothing moves focus to Send again", async () => {
+  routes.listBackups = () => ok({ backups: manyBackups() });
+  routes.verifyBackup = () =>
+    fail({ category: "ambiguous", status: 502, message: "" });
+  await openBackups();
+  // A WebKit click leaves focus on an ancestor such as the body.
+  fireEvent.click(
+    await screen.findByRole("button", { name: `Verify ${lowest}` }),
+  );
+  expect(document.activeElement).toBe(document.body);
+  const sendAgain = await screen.findByRole("button", { name: "Send again" });
+  await waitFor(() => expect(sendAgain).toHaveFocus());
+});
+
+it("a lost verify reply leaves focus alone once it moved on", async () => {
+  let reply = () => {};
+  routes.listBackups = () => ok({ backups: manyBackups() });
+  routes.verifyBackup = () =>
+    new Promise((resolve) => {
+      reply = () =>
+        resolve(fail({ category: "ambiguous", status: 502, message: "" }));
+    });
+  await openBackups();
+  const verify = await screen.findByRole("button", {
+    name: `Verify ${lowest}`,
+  });
+  verify.focus();
+  fireEvent.click(verify);
+  await waitFor(() => expect(sent("verifyBackup")).toHaveLength(1));
+  const details = screen.getByRole("button", {
+    name: `Details for ${lowest}`,
+  });
+  details.focus();
+  reply();
+  await screen.findByRole("button", { name: "Send again" });
+  expect(details).toHaveFocus();
+});
+
+it("a lost verify reply keeps Send again and Discard when the list refresh fails", async () => {
+  let reads = 0;
+  routes.listBackups = () =>
+    reads++ === 0
+      ? ok({ backups: [backupRow()] })
+      : fail({ category: "rejected", status: 400, message: "list down" });
+  routes.verifyBackup = () =>
+    fail({ category: "ambiguous", status: 502, message: "" });
+  await openBackups();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Verify 20261229T224500Z" }),
+  );
+  expect(await screen.findByText("list down")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Send again" }));
+  await waitFor(() => expect(sent("verifyBackup")).toHaveLength(2));
+  const [a, b] = sent("verifyBackup");
+  expect(a).toEqual(b);
+  fireEvent.click(await screen.findByRole("button", { name: "Discard" }));
+  expect(
+    screen.queryByRole("button", { name: "Send again" }),
+  ).not.toBeInTheDocument();
+});
+
+it("a started verify keeps focus on its Verify", async () => {
+  let reply = () => {};
+  let verify: Record<string, unknown> = { state: "never" };
+  routes.listBackups = () => ok({ backups: manyBackups(verify) });
+  routes.verifyBackup = (request) =>
+    new Promise((resolve) => {
+      reply = () => {
+        verify = { state: "running", requestId: requestIdOf(request) };
+        resolve(verifyAnswer(request));
+      };
+    });
+  await openBackups();
+  const button = await screen.findByRole("button", {
+    name: `Verify ${lowest}`,
+  });
+  button.focus();
+  fireEvent.click(button);
+  await waitFor(() => expect(sent("verifyBackup")).toHaveLength(1));
+  expect(button).toHaveFocus();
+  reply();
+  expect(
+    await screen.findByText(
+      `Verify ${lowest}: started. Refresh to see the result.`,
+    ),
+  ).toBeInTheDocument();
+  // The list's answer to the start shows it running, so Verify is disabled.
+  await waitFor(() => expect(sent("listBackups")).toHaveLength(2));
+  expect(await screen.findAllByText("verifying")).toHaveLength(20);
+  // jsdom keeps focus on a disabled button; a browser drops it to the body.
+  expect(button).toHaveAttribute("aria-disabled", "true");
+  expect(button).not.toHaveAttribute("disabled");
+  expect(button).toHaveFocus();
+});
+
+it("Refresh clears a started verify's message", async () => {
+  routes.listBackups = () => ok({ backups: [backupRow()] });
+  routes.verifyBackup = (request) => verifyAnswer(request);
+  await openBackups();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Verify 20261229T224500Z" }),
+  );
+  await screen.findByText(/Verify 20261229T224500Z: started/);
+  // The refresh the start runs itself leaves the message showing.
+  await waitFor(() => expect(sent("listBackups")).toHaveLength(2));
+  expect(
+    screen.getByText(/Verify 20261229T224500Z: started/),
+  ).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() =>
+    expect(
+      screen.queryByText(/Verify 20261229T224500Z: started/),
+    ).not.toBeInTheDocument(),
+  );
+});
+
+it("Backups shows no create commands after a first read fails, until a list answers", async () => {
+  routes.listBackups = () =>
+    fail({ category: "rejected", status: 502, message: "bad gateway" });
+  await openBackups();
+  expect(
+    await screen.findByRole("button", { name: "Retry" }),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("Create a backup")).not.toBeInTheDocument();
+  routes.listBackups = () => ok({ backups: [backupRow()] });
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("Create a backup")).toBeInTheDocument();
+});
+
+it("Refresh keeps the create commands on a relay without a backup folder", async () => {
+  const refused = () =>
+    fail({
+      status: 409,
+      code: "backups_not_configured",
+      message: "backups are not configured",
+    });
+  routes.listBackups = refused;
+  await openBackups();
+  await screen.findByText(/Set BUZZ_BACKUP_DIR/);
+  let release = () => {};
+  routes.listBackups = () =>
+    new Promise((resolve) => {
+      release = () => resolve(refused());
+    });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(sent("listBackups")).toHaveLength(2));
+  expect(screen.getByText("Create a backup")).toBeInTheDocument();
+  release();
+  await waitFor(() =>
+    expect(screen.getByText("Create a backup")).toBeInTheDocument(),
+  );
+});
+
+it("a started verify settles at once and leaves Verify free for other backups", async () => {
+  const older = "20261228T224500Z";
+  routes.listBackups = () =>
+    ok({ backups: [backupRow(), backupRow({ id: older, location: older })] });
+  routes.verifyBackup = (request) => verifyAnswer(request);
+  await openBackups();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Verify 20261229T224500Z" }),
+  );
+  expect(
+    await screen.findByText(/Verify 20261229T224500Z: started/),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Send again" }),
+  ).not.toBeInTheDocument();
+  const [sentVerify] = sent("verifyBackup");
+  expect(requestIdOf(sentVerify as StaffRequest)).toMatch(/^[0-9a-f-]{36}$/);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: `Verify ${older}` }),
+    ).not.toHaveAttribute("aria-disabled", "true"),
+  );
+});
+
+it("an unconfirmed verify is sent again with the same request id and replays", async () => {
+  let verify: Record<string, unknown> = { state: "never" };
+  routes.listBackups = () => ok({ backups: [backupRow({ verify })] });
+  // No read confirms it, so only the replayed answer settles it.
+  routes.getBackup = () => backupDetail({ state: "never" });
+  let first = true;
+  routes.verifyBackup = (request) => {
+    verify = { state: "running", requestId: requestIdOf(request) };
+    if (!first) return verifyAnswer(request, true);
+    first = false;
+    return fail({ category: "ambiguous", status: 502, message: "" });
+  };
+  await openBackups();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Verify 20261229T224500Z" }),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Send again" }));
+  expect(
+    await screen.findByText(/started.*This repeats an earlier answer/),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Send again" }),
+  ).not.toBeInTheDocument();
+  const [a, b] = sent("verifyBackup");
+  expect(a).toEqual(b);
+});
+
+it("a lost verify reply settles once a read shows that run finished", async () => {
+  let verify: Record<string, unknown> = { state: "never" };
+  routes.listBackups = () => ok({ backups: [backupRow({ verify })] });
+  routes.getBackup = () => backupDetail(verify);
+  routes.verifyBackup = (request) => {
+    verify = { state: "passed", requestId: requestIdOf(request) };
+    return fail({ category: "ambiguous", status: 502, message: "" });
+  };
+  await openBackups();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Verify 20261229T224500Z" }),
+  );
+  await screen.findByRole("button", { name: "Send again" });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Send again" }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(sent("verifyBackup")).toHaveLength(1);
+});
+
+it("an unconfirmed verify settles only on a read showing its own request, even running", async () => {
+  let verify: Record<string, unknown> = { state: "never" };
+  routes.listBackups = () => ok({ backups: [backupRow({ verify })] });
+  routes.getBackup = () => backupDetail(verify);
+  let accepted = "";
+  routes.verifyBackup = (request) => {
+    accepted = requestIdOf(request);
+    return fail({ category: "ambiguous", status: 502, message: "" });
+  };
+  await openBackups();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Verify 20261229T224500Z" }),
+  );
+  await screen.findByRole("button", { name: "Send again" });
+  // Another request's run proves nothing about ours: still held.
+  verify = { state: "failed", requestId: crypto.randomUUID() };
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText("verify failed");
+  expect(screen.getByRole("button", { name: "Send again" })).toBeEnabled();
+  verify = { state: "running", requestId: accepted };
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Send again" }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(sent("verifyBackup")).toHaveLength(1);
+});
+
+it("Refresh reloads open pages in place, and old findings never show beside a newer run", async () => {
+  const older = "20261228T224500Z";
+  let verify: Record<string, unknown> = {
+    state: "failed",
+    requestId: crypto.randomUUID(),
+  };
+  routes.listBackups = (request) =>
+    "cursor" in request && request.cursor
+      ? ok({ backups: [backupRow({ id: older, location: older, verify })] })
+      : ok({ backups: [backupRow({ verify })], cursor: "next" });
+  const detail = () =>
+    ok({
+      ...backupRow({ id: older, location: older, verify }),
+      manifest: { buzzVersion: "1.2.3" },
+      verify: {
+        ...verify,
+        findings: [{ kind: "pointer", detail: "repo a has no pointer" }],
+        truncated: false,
+      },
+    });
+  let release = () => {};
+  routes.getBackup = () => {
+    const answer = detail();
+    if (sent("getBackup").length === 1) return answer;
+    return new Promise((resolve) => {
+      release = () => resolve(answer);
+    });
+  };
+  await openBackups();
+  fireEvent.click(await screen.findByRole("button", { name: "Show older" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: `Details for ${older}` }),
+  );
+  expect(await screen.findByText("repo a has no pointer")).toBeInTheDocument();
+  expect(sent("getBackup")[0]).toMatchObject({ id: older });
+  // A newer run passed; the second detail read is still on its way.
+  verify = { state: "passed", requestId: crypto.randomUUID() };
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(screen.getAllByText("verified")).toHaveLength(2));
+  await waitFor(() => expect(sent("getBackup")).toHaveLength(2));
+  expect(screen.queryByText("repo a has no pointer")).not.toBeInTheDocument();
+  expect(screen.getByText(/Restore this backup/)).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: `Details for ${older}` }),
+  ).toHaveAttribute("aria-expanded", "true");
+  // Collapsing before the reread lands keeps the list's newer run.
+  fireEvent.click(screen.getByRole("button", { name: `Details for ${older}` }));
+  release();
+  expect(screen.getAllByText("verified")).toHaveLength(2);
+});
+
+it("a backup's row shows Details' newer verify until the list answers again", async () => {
+  let listed: Record<string, unknown> = { state: "passed" };
+  routes.listBackups = () => ok({ backups: [backupRow({ verify: listed })] });
+  routes.getBackup = () =>
+    backupDetail({ state: "failed", error: "a pack is missing" });
+  await openBackups();
+  expect(await screen.findByText("verified")).toBeInTheDocument();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Details for 20261229T224500Z" }),
+  );
+  expect(await screen.findByText("verify failed")).toBeInTheDocument();
+  expect(screen.getByText("a pack is missing")).toBeInTheDocument();
+  // Collapsing keeps it; a later list answer replaces it.
+  fireEvent.click(
+    screen.getByRole("button", { name: "Details for 20261229T224500Z" }),
+  );
+  expect(screen.getByText("verify failed")).toBeInTheDocument();
+  listed = { state: "running", requestId: crypto.randomUUID() };
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("verifying")).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Verify 20261229T224500Z" }),
+  ).toHaveAttribute("aria-disabled", "true");
+});
+
+it("a backup's details show its manifest, findings and restore commands", async () => {
+  routes.listBackups = () =>
+    ok({ backups: [backupRow({ verify: { state: "failed" } })] });
+  routes.getBackup = () =>
+    ok({
+      ...backupRow({ verify: { state: "failed" } }),
+      manifest: { buzzVersion: "1.2.3", keepSeparately: ["BUZZ_RELAY_KEY"] },
+      verify: {
+        state: "failed",
+        findings: [{ kind: "pointer", detail: "repo a has no pointer" }],
+        truncated: true,
+      },
+    });
+  await openBackups();
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Details for 20261229T224500Z",
+    }),
+  );
+  expect(await screen.findByText("BUZZ_RELAY_KEY")).toBeInTheDocument();
+  expect(screen.getByText("repo a has no pointer")).toBeInTheDocument();
+  expect(screen.getByText(/only the first 1 findings/)).toBeInTheDocument();
+  expect(screen.getByLabelText("Restore Compose command")).toHaveValue(
+    "./run.sh restore 20261229T224500Z",
+  );
+  expect(
+    screen.getByRole("button", { name: "Copy Restore Compose command" }),
+  ).toBeInTheDocument();
+  // Search must be on Postgres for Compose too, so it is in the shared text.
+  expect(
+    screen.getByText(/Set search to Postgres\s+before you restore/),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByText(/Buzz version that\s+made it \(1.2.3\)/),
+  ).toBeInTheDocument();
 });

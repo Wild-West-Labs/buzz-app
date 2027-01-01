@@ -14,7 +14,7 @@ import type {
   StaffRequest,
 } from "../../features/relay-staff/contract";
 import { describe, useRead, useSession, useWrite } from "./session";
-import { absoluteTime, Loaded, time } from "./ui";
+import { absoluteTime, Fact, Loaded, time } from "./ui";
 
 type Control = Extract<StaffRequest, { route: "controlBackfill" }>;
 
@@ -261,26 +261,6 @@ function LastControl({
 /** A source position as the definition records it. */
 const position = (value: unknown) =>
   value === null || value === undefined ? "—" : JSON.stringify(value);
-
-/** A labelled value in a backfill's summary strip. */
-function Fact({
-  label,
-  children,
-  mono,
-}: {
-  label: string;
-  children: ReactNode;
-  mono?: boolean;
-}) {
-  return (
-    <div className="flex min-w-0 flex-col gap-0.5">
-      <span className="text-caption text-secondary">{label}</span>
-      <span className={`text-body-sm ${mono ? "break-all font-mono" : ""}`}>
-        {children}
-      </span>
-    </div>
-  );
-}
 
 /**
  * One backfill as a settings group: its header row with the actions, a
